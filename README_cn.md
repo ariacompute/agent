@@ -268,6 +268,7 @@ cp .env.example .env
 | `A2A_DEFAULT_AGENT` | _(空)_ | 裸 `/a2a` 端点与 well-known 卡背后的智能体。留空（或填了不存在的 id）只表示「没有默认」：这两条路由回 `agent_not_found`，`/v1/agents/{id}/a2a` 仍可用。 |
 | `A2A_PUBLIC_URL` | _(空)_ → `http://127.0.0.1:<port>` | 卡里公布的源站（`url = {A2A_PUBLIC_URL}/a2a`）。卡无法从被代理的请求推断外部地址，所以真实部署必须设；回落 loopback 时启动会打 warn。 |
 | `A2A_CARDS_FILE` | _(空)_ | JSON 文件，覆盖卡的 `description` 与 `skills`（camelCase）。不配置时卡写 `"{name} (A2A agent)"` 并只提供一条中性的 `chat` 技能。文件格式错误会**启动失败**。 |
+| `A2A_PUSH_ALLOW_HOSTS` | _(空)_ → 仅公网目标 | 逗号分隔的 push 目标放行名单，仅用于**非公网**地址：`host`（任意端口）或 `host:port`（IPv6 可写 `::1` 或 `[::1]`）。留空即拒绝 loopback / 私网 / link-local / 云元数据目标，注册时判一次、每次 POST 前再判一次。只有确实要往内网推的部署才填；非空启动会打 warn。 |
 | `RUST_LOG` | `info` | Rust 日志级别：`error` \| `warn` \| `info` \| `debug` \| `trace`。 |
 | `CLOUD_PORT` | `3000` | 对 `cloud` 服务**直连**暴露的主机端口（容器内始终监听 3000）。 |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | sandbox 使用的 Docker Engine API 端点（DooD）。可改为远程 / DinD 守护进程。 |
@@ -749,7 +750,9 @@ push `get`、续看流用 `read`）。
   `-32001`…`-32008` 按 A2A 约定。
 - **推送目标必须是公网地址。** 回环、私网、链路本地与云元数据地址在注册推送配置时即被拒
   （`-32602`），每次 POST 之前还会再校验一次——持 `write` 的调用方不能把云进程指向自己的内网。
-  确实要往内网推的部署，把这些主机写进 `A2A_PUSH_ALLOW_HOSTS`（`host` 或 `host:port`）。
+  判定看的是主机**指向哪个地址**而不是写法，所以 `127.1`、`[::ffff:127.0.0.1]` 与尾点写法同样被拒；
+  `web_fetch` 对每一跳重定向（最多 5 跳）用同一道闸门复检。确实要往内网推的部署，把这些主机写进
+  `A2A_PUSH_ALLOW_HOSTS`（`host` 或 `host:port`）。
 - **卡公开但只说真话。** 只含 agent 名与 `A2A_CARDS_FILE` 的 description/skills，绝不写
   `instructions`、凭据或沙箱卷名/容器名；也不宣传 aria 的 native 工具族——默认 dsh 在容器
   里跑自己的工具。
@@ -1340,6 +1343,11 @@ docker compose up
 | [记忆后端切换](./docs/adr/0011-memory-backend-switch.md) | `cloud` / `local` / `both` 选择与合并 |
 | [浏览器 sandbox](./docs/adr/0012-browser-sandbox.md) | 六镜像 `BrowserCatalog` 与 `BrowserSandbox` |
 | [Agent–memo 集成](./docs/adr/0013-agent-memo-integration.md) | 记忆图、自动压缩、memo 工具族 |
+| [插件能力 seam](./docs/adr/0014-plugin-capability-seams.md) | capability seam、插件注册表、优先级与冻结快照 |
+| [会话事件流](./docs/adr/0015-session-event-stream.md) | append-only 会话事件、replay 投影、usage 与压缩 |
+| [工具流水线与审批](./docs/adr/0016-tool-pipeline-and-approvals.md) | resolve → 权限预设 → 审批 → dispatch → post-process |
+| [子 agent / 团队 / 定时任务](./docs/adr/0017-subagents-teams-schedule.md) | 租户隔离的子 agent、任务 DAG 与定时任务 |
+| [移除 codex](./docs/adr/0018-codex-removal.md) | 为什么移除内置 codex harness |
 | [DeepSeek Harness 运行时](./docs/adr/0019-dsh-runtime.md) | `dsh` 作为默认 `agent_loop` 提供方 |
 | [受控出站](./docs/adr/0025-governed-egress-single-boundary.md) | 单一判定/替换/审计边界，默认拒绝 |
 | [SDK 云端客户端](./docs/adr/0020-sdk-cloud-client.md) | 原生 SDK 为何不内嵌运行时 |
@@ -1407,6 +1415,6 @@ This project is [MIT](./LICENSE) licensed.
 [lastcommit-shield]: https://img.shields.io/github/last-commit/ariacompute/agent?style=flat-square&labelColor=black&color=555
 [sdks-shield]: https://img.shields.io/badge/SDKs-5_languages-555?style=flat-square&labelColor=black
 [tests-shield]: https://img.shields.io/badge/tests-cargo_test--workspace-555?style=flat-square&labelColor=black
-[docs-shield]: https://img.shields.io/badge/docs-22_ADRs-555?style=flat-square&labelColor=black
+[docs-shield]: https://img.shields.io/badge/docs-25_ADRs-555?style=flat-square&labelColor=black
 
 [back-to-top]: https://img.shields.io/badge/-BACK_TO_TOP-151515?style=flat-square

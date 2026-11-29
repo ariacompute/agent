@@ -424,10 +424,17 @@ Tracked in `docs/followups/`:
   loopback, private, link-local and cloud-metadata hosts are refused, because the
   cloud process posts from its own network namespace and a caller-chosen URL
   would otherwise be a blind SSRF probe (the container egress policy of ADR-0024
-  does not cover it). A deployment that pushes into its own network lists those
+  does not cover it). The decision is made on what the host *denotes*, not on how
+  it is spelled: IPv4-mapped / IPv4-compatible IPv6 (`::ffff:127.0.0.1`,
+  `::127.0.0.1`), the one-to-four part `inet_aton` forms (`127.1`, `0x7f.1`,
+  `0177.0.0.1`, `2130706433`) and a trailing dot are normalised before the
+  address rules run. A deployment that pushes into its own network lists those
   hosts in `A2A_PUSH_ALLOW_HOSTS`; redirects are not followed, budget is 5 s with
   one retry, `token` as `Authorization: Bearer`, delivery recorded in `push_last`,
   failure logged and never rolled back into the task.
+* The same gate guards the `web` tool family: `web_fetch` / `web_search` refuse a
+  non-public target before any request, follow at most 5 redirects, and
+  **re-check every hop** — a redirect moves the target after the initial check.
 * A restart fails every non-terminal task (`fail_orphans`, message "process
   restarted; task cannot continue"); it never looks alive.
 * Storage: `migrations/0010_a2a_tasks.sql` (`a2a_tasks` + `a2a_task_events`,

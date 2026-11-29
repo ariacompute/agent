@@ -48,6 +48,14 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+      # `web` is off by default (mobile builds must not link reqwest), so
+      # `tools/src/web.rs`'s HTTP provider would otherwise never be compiled.
+      - name: cargo clippy (web feature)
+        run: cargo clippy -p aria-agent-tools --all-targets --features web -- -D warnings
+
+      - name: cargo test (web feature)
+        run: cargo test -p aria-agent-tools --features web
+
   e2e:
     name: HTTP E2E (real socket)
     runs-on: ubuntu-latest

@@ -165,8 +165,12 @@ registration (`-32602`) and again right before the POST, so a caller with `write
 cannot aim the cloud process at its own network — the container egress policy
 (ADR-0024) does not cover this outbound call, which is what made the URL a blind
 SSRF probe before this gate. The address check is string-based (no DNS), the same
-trade-off as the web seam (`is_public_url`); a deployment that really pushes into
-its own network lists those hosts in `A2A_PUSH_ALLOW_HOSTS`. Redirects are not
+trade-off as the web seam (`is_public_url`), but it decides on what the host
+denotes rather than how it is spelled: IPv4-mapped / IPv4-compatible IPv6
+(`::ffff:127.0.0.1`, `::127.0.0.1`), the one-to-four part `inet_aton` forms
+(`127.1`, `0x7f.1`, `0177.0.0.1`, `2130706433`) and a trailing dot are normalised
+before the address rules run. A deployment that really pushes into its own
+network lists those hosts in `A2A_PUSH_ALLOW_HOSTS`. Redirects are not
 followed, 5 s connect/overall budget, exactly one retry, `token` sent as
 `Authorization: Bearer`. The outcome is recorded in `push_last`; a failure is
 logged and never rolled back into the task state. The push is awaited **after**

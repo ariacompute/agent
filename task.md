@@ -806,6 +806,118 @@ the report had flagged in an earlier round as well.
       **37296/37296 included lines (100.00%)**, 13 closing-delimiter artifacts,
       no opt-outs.
 
+## v7 review fixes (F1–F5)
+
+Following `agent-completeness-assessment-v7.md` (HEAD `13e9f8c`). The report's
+only P1/P2 pair: the SSRF gate that v6 introduced could be spelled around, and the
+`web` provider still followed redirects after checking just the first URL. No new
+feature; every item below turns a prose promise into a failing test.
+
+- [x] **F1 — the gate decides on what a host denotes, not how it is spelled.**
+      `aria-agent-core/src/seams/web.rs` now normalises before it judges:
+      `IpAddr::V6` is folded through `to_ipv4()` (covers `::ffff:a.b.c.d` **and**
+      `::a.b.c.d`; `::1` becomes `0.0.0.1` and stays refused by the existing
+      first-octet rule), a hostname goes through a new `legacy_ipv4()` parser that
+      reproduces `inet_aton` (1–4 parts, decimal / `0x` hex / leading-zero octal,
+      last part filling the remaining bytes), the trailing root dot is dropped
+      before any suffix or address test, a `[...]` literal must parse as IPv6, and
+      a `%` (zone id / percent-escaped host) is refused. The old
+      `starts_with("0x") || starts_with("0")` heuristic is replaced by a stronger
+      rule — the last label must contain a letter — so a numeric tail can never
+      fall through to the "it is a domain" branch (and `0.example.com` is no longer
+      wrongly refused). `a2a/push.rs` is untouched: it already calls the same
+      function, so both the push and the `web` paths gained the fix at once; the
+      `A2A_PUSH_ALLOW_HOSTS` path still short-circuits in `permits()`.
+      Tests: `internal_targets_are_rejected` now locks the attack-surface table
+      (`[::ffff:127.0.0.1]`, `[::ffff:169.254.169.254]`, `[::ffff:10.0.0.1]`,
+      `[::127.0.0.1]`, `127.1`, `10.1`, `127.0.0.1.`, `localhost.`,
+      `printer.local.`, `2130706433`, `0177.0.0.1`, `[example.com]`,
+      `[...%25eth0]`, `http://./`, `ex%61mple.com`),
+      `public_urls_are_allowed` keeps the positive controls (`example.com.`,
+      `93.184.216.34.`, `1.1.1.1`, `[::ffff:8.8.8.8]`), and
+      `legacy_ipv4_normalises_inet_aton_spellings` pins the parser both ways
+      (`127.1`→127.0.0.1, `0x7f.1`, `0177.0.0.1`, `1.2.65535`→1.2.255.255,
+      `2130706433`, and `1.2.3.4.5` / `1.2.65536` / `256.0.0.1` / `1..2` / `0x` /
+      `-1.2.3.4` → `None`).
+      End-to-end check (temporary probe under `crates/aria-agent-cloud/tests/`,
+      run then deleted — `git status` clean): a real `TcpListener` on
+      `127.0.0.1:<port>` received **no connection** for
+      `http://[::ffff:127.0.0.1]:<port>/hook`, `http://[::1]:…`, `http://127.1:…`,
+      `http://127.0.0.1.:…`, `http://10.1:…` and `http://127.0.0.1:…`; every one
+      failed in `PushTargets::validate` with `must be a public address`, and
+      `PushTargets::from_csv("127.1")` still admits exactly `127.1`.
+- [x] **F2 — every redirect hop is re-checked (the user chose this over
+      `Policy::none()`).** `aria-agent-tools/src/web.rs` replaces
+      `Policy::limited(5)` with `Policy::custom` driven by a pure
+      `hop_decision(taken, target)`: budget spent → `Stop`, public target →
+      `Follow`, anything else → `Refuse` with a `NonPublicRedirect` error naming
+      the URL (reqwest wraps it, and the existing `fetch`/`search` mapping hands
+      the reason to the model). Tests (need the feature):
+      `redirects_are_rechecked_on_every_hop` (all three arms, plus
+      "budget first, target second") and
+      `non_public_redirect_error_names_the_target`.
+      The feature was previously **never compiled** in CI (`web` is off by
+      default and no job passed it), so this fix adds
+      `cargo clippy -p aria-agent-tools --all-targets --features web -- -D warnings`
+      + `cargo test -p aria-agent-tools --features web` to the `test` job and a
+      matching `just test-web` recipe. Result: 63 passed.
+- [x] **F3 — the SSRF allow-list is now in the shipped template.** `.env.example`
+      gained `A2A_PUSH_ALLOW_HOSTS=` plus its contract (comma-separated
+      `host` / `host:port`, empty = public only, checked at registration and
+      before every POST, logged at boot); both READMEs gained the matching
+      environment-table row. `tests/conventions.rs` gained
+      `every_a2a_env_var_is_documented`: it scans `crates/**/*.rs` for
+      `env::var("A2A_…)` literals (currently four; `a2a/pg.rs`'s `A2A_DB` is a
+      test mutex and is not matched) and requires an actual `NAME=` assignment
+      line in `.env.example` plus a `` `NAME` `` row in each README. Verified by
+      deleting the assignment: the test fails with
+      "has no `A2A_PUSH_ALLOW_HOSTS=` line in .env.example".
+- [x] **F4 — the only two places that count ADRs are now tested.** Both badges
+      say `docs-25_ADRs` (the directory holds 25: 0002–0028 minus
+      0001/0005/0006), and both indexes gained 0014–0018 (plugin capability
+      seams, session event stream, tool pipeline & approvals, sub-agents/teams/
+      schedule, codex removal) in numbered order, Chinese mirrored line for line.
+      `tests/conventions.rs` gained `readme_badge_matches_the_adr_directory`
+      (badge number == `docs/adr/*.md` count) and
+      `every_adr_is_indexed_and_no_link_is_dead` (every file linked from both
+      READMEs, and every `./docs/adr/*.md` link resolves). Both were verified the
+      same way as the v6 sentinels: deleting the 0018 row fails the index test
+      ("does not index `0018-codex-removal.md`"), setting the badge back to 22
+      fails with "badge says `docs-22_ADRs` but docs/adr holds 25 files"; both
+      mutations were reverted.
+- [x] **F5 — the audit wording matches the implementation.** `AGENTS.md` rule 5
+      said "key whitelist"; `governance/audit.rs` is a keyword **blocklist**
+      (default allow, `authorization` / `api_key` / `apikey` / `token` / `secret`
+      / `password` / `credential` / `cookie` → `[redacted]`) applied before the
+      file write and before the in-memory ring. ADR-0021 already documented that
+      behaviour, so only the rule was wrong; it now says blocklist and spells out
+      that audit metadata is for decisions and counters, not raw user content.
+      Implementation untouched, no test (no behaviour change).
+- [x] Docs synced with the behaviour: `requirements.md §12` (normalisation before
+      the address rules + "every hop is re-checked"), `docs/adr/0028-a2a-server.md
+      §9` (same), `docs/adr/0016-…` (`web_fetch` re-runs the gate per hop, at most
+      5), both READMEs' A2A push paragraph, and `docs/coverage.md`.
+- [x] Gate on this tree: `cargo fmt --all -- --check`,
+      `cargo clippy --workspace --all-targets --locked -- -D warnings` (0
+      warnings), `cargo test --workspace --locked` (**1399 passed / 0 failed /
+      0 ignored**, 43 binaries; v6 was 1395 — the three conventions tests plus
+      one seam test), `cargo test -p agent-tests --test e2e_http` **22/22** in
+      open mode and again with `AGENT_CLOUD_API_KEY`, `cargo test -p
+      aria-agent-dsh --test stdio` **6/6**, `just test-web` **63/63**.
+      `./scripts/coverage.sh`: lines measured **37395/37408 (99.97%)**, **13**
+      closing-delimiter artifacts (same set and per-file split as before —
+      five `a2a/`, four `rsi/`, two `governance/proxy.rs`, one
+      `core/seams/tools.rs`, one `dsh/sandbox.rs`), included lines
+      **37395/37395 (100.00%)**, **0** `LCOV_EXCL_LINE` opt-outs.
+      The gate caught three genuinely uncovered early returns on the first run
+      (`%`-bearing host, a host that is only dots, and a non-last `inet_aton`
+      part above 255); tests were added instead of excluding the lines.
+- Residual, still true after this round: the gate is string-level (no DNS), so
+  DNS rebinding and NAT64 (`64:ff9b::/96`) remain out of scope; multicast
+  (`224/4`, `ff00::/8`) and `240/4` are not in the deny table (unchanged, not
+  reachable as an internal data plane); a public redirect target can still proxy
+  to an internal service, the same boundary the push path has always had.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

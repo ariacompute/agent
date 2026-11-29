@@ -274,6 +274,7 @@ cp .env.example .env
 | `A2A_DEFAULT_AGENT` | _(empty)_ | Agent behind the bare `/a2a` endpoint and the well-known card. Empty (or an id that does not exist) only means there is no default: those two routes answer `agent_not_found`, while `/v1/agents/{id}/a2a` still works. |
 | `A2A_PUBLIC_URL` | _(empty)_ → `http://127.0.0.1:<port>` | Origin the card advertises (`url = {A2A_PUBLIC_URL}/a2a`). A card cannot be derived from a proxied request, so a real deployment must set it; the loopback fallback logs a warning at boot. |
 | `A2A_CARDS_FILE` | _(empty)_ | JSON file overriding the card's `description` and `skills` (camelCase). Without it the card says `"{name} (A2A agent)"` and offers one neutral `chat` skill. A malformed file **fails boot**. |
+| `A2A_PUSH_ALLOW_HOSTS` | _(empty)_ → public targets only | Comma-separated push targets that are **not** public, as `host` (any port) or `host:port` (IPv6 `::1` or `[::1]`). Empty refuses loopback / private / link-local / cloud-metadata targets at registration and again before every POST. Only for a deployment that really pushes into its own network; a non-empty list is logged at boot. |
 | `RUST_LOG` | `info` | Rust log filter: `error` \| `warn` \| `info` \| `debug` \| `trace`. |
 | `CLOUD_PORT` | `3000` | Host port published for **direct** access to the `cloud` service (the container always listens on 3000). |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker Engine API endpoint for the sandbox (DooD). Override for a remote / DinD daemon. |
@@ -824,8 +825,11 @@ Methods: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
 - **Push targets must be public.** Loopback, private, link-local and
   cloud-metadata hosts are refused when a push config is registered (`-32602`)
   and again right before each POST, so a caller with `write` cannot aim the cloud
-  process at its own network. A deployment that pushes into its own network lists
-  those hosts in `A2A_PUSH_ALLOW_HOSTS` (`host` or `host:port`).
+  process at its own network. The check decides on what the host *denotes*, so
+  `127.1`, `[::ffff:127.0.0.1]` and a trailing dot are refused too; `web_fetch`
+  re-checks every redirect hop (at most 5) with the same gate. A deployment that
+  pushes into its own network lists those hosts in `A2A_PUSH_ALLOW_HOSTS`
+  (`host` or `host:port`).
 - **The card is public and honest.** It carries the agent name and the
   `A2A_CARDS_FILE` description/skills, never `instructions`, credentials or
   sandbox names — and it does not advertise aria's native tool families, because
@@ -1452,6 +1456,11 @@ Detailed design records live under [`docs/adr/`](./docs/adr), written in English
 | [Memory backend switch](./docs/adr/0011-memory-backend-switch.md) | `cloud` / `local` / `both` selection and merge |
 | [Browser sandbox](./docs/adr/0012-browser-sandbox.md) | Six-image `BrowserCatalog` and `BrowserSandbox` |
 | [Agent–memo integration](./docs/adr/0013-agent-memo-integration.md) | Memory graph, auto-compact, memo tool family |
+| [Plugin capability seams](./docs/adr/0014-plugin-capability-seams.md) | Capability seams, plugin registry, precedence and the frozen snapshot |
+| [Session event stream](./docs/adr/0015-session-event-stream.md) | Append-only session events, replay projection, usage and compaction |
+| [Tool pipeline & approvals](./docs/adr/0016-tool-pipeline-and-approvals.md) | Resolve → permission preset → approval → dispatch → post-process |
+| [Sub-agents, teams & schedules](./docs/adr/0017-subagents-teams-schedule.md) | Tenant-scoped sub-agents, task DAGs and scheduled jobs |
+| [Codex removal](./docs/adr/0018-codex-removal.md) | Why the vendored codex harness was removed |
 | [DeepSeek Harness runtime](./docs/adr/0019-dsh-runtime.md) | `dsh` as the default `agent_loop` provider |
 | [Governed egress](./docs/adr/0025-governed-egress-single-boundary.md) | One decide/substitute/audit boundary, deny-by-default |
 | [SDK cloud client](./docs/adr/0020-sdk-cloud-client.md) | Why the native SDK embeds no runtime |
@@ -1519,6 +1528,6 @@ This project is [MIT](./LICENSE) licensed.
 [lastcommit-shield]: https://img.shields.io/github/last-commit/ariacompute/agent?style=flat-square&labelColor=black&color=555
 [sdks-shield]: https://img.shields.io/badge/SDKs-5_languages-555?style=flat-square&labelColor=black
 [tests-shield]: https://img.shields.io/badge/tests-cargo_test--workspace-555?style=flat-square&labelColor=black
-[docs-shield]: https://img.shields.io/badge/docs-22_ADRs-555?style=flat-square&labelColor=black
+[docs-shield]: https://img.shields.io/badge/docs-25_ADRs-555?style=flat-square&labelColor=black
 
 [back-to-top]: https://img.shields.io/badge/-BACK_TO_TOP-151515?style=flat-square

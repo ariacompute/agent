@@ -144,9 +144,10 @@ family_handler!(WebToolHandler);
 /// `reqwest`-backed provider (`--features web`).
 ///
 /// Deliberately narrow: it only speaks plain HTTP(S), refuses non-public targets,
-/// caps redirects and body size, and returns `Unavailable` for `web_search` when
-/// no search endpoint is configured — the deployment must opt in explicitly,
-/// there is no "search the internet for me" default.
+/// re-checks every redirect hop against the same gate, caps body size, and
+/// returns `Unavailable` for `web_search` when no search endpoint is configured
+/// — the deployment must opt in explicitly, there is no "search the internet for
+/// me" default.
 #[cfg(feature = "web")]
 mod http_web {
     use super::*;
@@ -155,13 +156,64 @@ mod http_web {
     use async_trait::async_trait;
     use std::time::Duration;
 
-    /// Redirects are followed, but only this many times.
+    /// Redirects are followed up to this many hops, with every hop re-checked.
     pub const MAX_REDIRECTS: usize = 5;
     /// Wall-clock cap for a single request.
     pub const REQUEST_TIMEOUT_SECS: u64 = 20;
 
     /// Environment variable holding the search URL template.
     pub const SEARCH_ENDPOINT_ENV: &str = "ARIA_WEB_SEARCH_URL";
+
+    /// A redirect hop that leaves the public address space. `reqwest` wraps this
+    /// into its own error, so `fetch` / `search` report the reason to the model.
+    #[derive(Debug)]
+    struct NonPublicRedirect(reqwest::Url);
+
+    impl std::fmt::Display for NonPublicRedirect {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "refusing to follow a redirect to a non-public URL: {}",
+                self.0
+            )
+        }
+    }
+
+    impl std::error::Error for NonPublicRedirect {}
+
+    /// What to do with one redirect hop.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Hop {
+        Follow,
+        Stop,
+        Refuse,
+    }
+
+    /// The budget comes first: once it is spent a hop stops the chain whether or
+    /// not its target is public. Otherwise the hop is only followed while its own
+    /// target passes the same gate the initial URL did — a redirect moves the
+    /// target after that check.
+    fn hop_decision(taken: usize, target: &str) -> Hop {
+        if taken >= MAX_REDIRECTS {
+            Hop::Stop
+        } else if is_public_url(target) {
+            Hop::Follow
+        } else {
+            Hop::Refuse
+        }
+    }
+
+    fn redirect_policy() -> reqwest::redirect::Policy {
+        reqwest::redirect::Policy::custom(|attempt| {
+            let taken = attempt.previous().len();
+            let target = attempt.url().clone();
+            match hop_decision(taken, target.as_str()) {
+                Hop::Follow => attempt.follow(),
+                Hop::Stop => attempt.stop(),
+                Hop::Refuse => attempt.error(NonPublicRedirect(target)),
+            }
+        })
+    }
 
     /// Whether a `Content-Type` may be fed to the model as text.
     pub fn is_text_content_type(content_type: &str) -> bool {
@@ -225,7 +277,7 @@ mod http_web {
 
         pub fn new(search_endpoint: Option<String>) -> Result<Self, SeamError> {
             let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+                .redirect(redirect_policy())
                 .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
                 .user_agent(concat!("aria-agent/", env!("CARGO_PKG_VERSION")))
                 .build()
@@ -390,6 +442,32 @@ mod http_web {
                 web.fetch("http://169.254.169.254/latest").await,
                 Err(SeamError::Denied(_))
             ));
+        }
+
+        #[test]
+        fn redirects_are_rechecked_on_every_hop() {
+            assert_eq!(hop_decision(0, "https://example.com/x"), Hop::Follow);
+            assert_eq!(hop_decision(0, "http://127.0.0.1/"), Hop::Refuse);
+            assert_eq!(hop_decision(0, "http://[::ffff:127.0.0.1]/"), Hop::Refuse);
+            // The budget is decided first: a hop at the limit stops the chain
+            // whether or not its target is public, and never follows it.
+            assert_eq!(
+                hop_decision(MAX_REDIRECTS, "https://example.com/x"),
+                Hop::Stop
+            );
+            assert_eq!(hop_decision(MAX_REDIRECTS, "http://127.0.0.1/"), Hop::Stop);
+            assert_eq!(
+                hop_decision(MAX_REDIRECTS - 1, "http://10.0.0.1/"),
+                Hop::Refuse
+            );
+        }
+
+        #[test]
+        fn non_public_redirect_error_names_the_target() {
+            let url = reqwest::Url::parse("http://127.0.0.1/secret").expect("valid url");
+            let message = NonPublicRedirect(url).to_string();
+            assert!(message.contains("non-public"), "{message}");
+            assert!(message.contains("http://127.0.0.1/secret"), "{message}");
         }
 
         #[tokio::test]

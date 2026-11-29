@@ -93,8 +93,13 @@ kept as an explicit `native` fallback (ADR-0019).
 5. **Secrets/logging.** Use `tracing`. Never log the OpenAI key, raw user content,
    or embedding vectors. Credentials travel as the literal `${credential}`
    placeholder from the agent side; the plaintext only exists inside the egress
-   boundary (ADR-0025). Audit payloads are redacted by key whitelist before they
-   are written (ADR-0021).
+   boundary (ADR-0025). Audit payloads are sanitised **before** they are written
+   and before they enter the in-memory ring (ADR-0021) by a key **blocklist**, not
+   an allowlist: a metadata key whose lower-cased name contains `authorization`,
+   `api_key`, `apikey`, `token`, `secret`, `password`, `credential` or `cookie`
+   has its value replaced with `[redacted]`, and every other key passes through
+   (default allow). Audit is therefore not the place to put raw user content:
+   producers keep metadata to decisions and counters (`governance/audit.rs`).
 5b. **Governance defaults are closed, and there is exactly one source of them.**
    Egress is deny-by-default; `allowlist` with no hosts fails boot. `AgentConfig`
    (`egress_mode`, `egress_allow`, `egress_deny`, `egress_enforcement`,

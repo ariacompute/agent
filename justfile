@@ -16,6 +16,12 @@ check: build
 test:
     cargo test --workspace
 
+# The `web` feature is off by default, so its provider is never compiled by
+# `test`; this is the only command that type-checks and exercises it.
+test-web:
+    cargo clippy -p aria-agent-tools --all-targets --features web -- -D warnings
+    cargo test -p aria-agent-tools --features web
+
 # Real-socket E2E suite. DB/Docker scenarios skip when their dependency is
 # absent; set DATABASE_URL for the Postgres case and ARIA_E2E_DOCKER=1 for the
 

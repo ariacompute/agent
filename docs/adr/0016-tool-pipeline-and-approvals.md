@@ -33,7 +33,9 @@ Every tool call goes through five fixed stages, in this order:
 `SandboxPolicy` holds one root directory; `fs` canonicalises every path and
 rejects `..`/symlink escapes outside it, and `shell`/`jobs` run with that same root
 as their working directory. `web_fetch` refuses loopback/private/link-local hosts,
-limits redirects and response size, and only accepts text content types.
+re-runs the same public-target check on every redirect hop (at most 5, because a
+redirect moves the target after the initial check), caps response size, and only
+accepts text content types.
 
 Approval is **synchronous**. A real human-in-the-loop would need a bidirectional
 SSE channel and UI; until that exists, the honest answer is a refusal with a

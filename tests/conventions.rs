@@ -1,15 +1,18 @@
 //! Conventions that are documented in prose, enforced here.
 //!
-//! Three lists exist twice — once in code or manifests, once in a document —
-//! and they drifted three review rounds in a row (v4, v5, v6): a new crate that
-//! never reached `requirements.md §6`, a seam catalogue that listed 14 of 54
-//! keys, a coverage exclusion that never reached `docs/coverage.md`. Prose
-//! cannot fail a build, so these tests read the files and assert the two sides
-//! agree.
+//! Five lists exist twice — once in code or manifests, once in a document — and
+//! they drifted three review rounds in a row (v4, v5, v6) before becoming tests:
+//! a new crate that never reached `requirements.md §6`, a seam catalogue that
+//! listed 14 of 54 keys, a coverage exclusion that never reached
+//! `docs/coverage.md` (the three below), an ADR index that fell five entries
+//! behind `docs/adr/`, and a deployment knob (`A2A_PUSH_ALLOW_HOSTS`) missing
+//! from `.env.example`. Prose cannot fail a build, so these tests read the files
+//! and assert the two sides agree.
 //!
 //! They are deliberately text-level. When one fails the fix is almost always the
-//! **document** (`requirements.md`, `docs/coverage.md`), not the assertion;
-//! changing the shape of those sections means updating the readers below.
+//! **document** (`requirements.md`, `docs/coverage.md`, either README,
+//! `.env.example`), not the assertion; changing the shape of those sections
+//! means updating the readers below.
 
 use std::path::{Path, PathBuf};
 
@@ -131,4 +134,173 @@ fn every_coverage_exclusion_is_documented() {
              Add the row and its reason — do not delete this assertion."
         );
     }
+}
+
+/// Every `A2A_*` variable read anywhere under `crates/` is a deployment knob:
+/// the template and both README environment tables must name it. `A2A_PUSH_ALLOW_HOSTS`
+/// was missing from all three for a whole round, which is what made the SSRF
+/// allow-list impossible to configure from the shipped template.
+#[test]
+fn every_a2a_env_var_is_documented() {
+    let env_example = read(".env.example");
+    let readmes = [
+        ("README.md", read("README.md")),
+        ("README_cn.md", read("README_cn.md")),
+    ];
+    let mut names: Vec<String> = Vec::new();
+    for path in rust_sources(&repo().join("crates")) {
+        let source = std::fs::read_to_string(&path).expect("crate source is readable");
+        for name in env_var_literals(&source) {
+            if name.starts_with("A2A_") && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    assert!(
+        names.len() > 1,
+        "no `A2A_*` environment variable was found under crates/; the reader is broken"
+    );
+    for name in &names {
+        // An assignment, not merely a mention in a comment: the template's prose
+        // already names every knob it explains.
+        let assignment = format!("{name}=");
+        assert!(
+            env_example.lines().any(|line| {
+                line.trim_start_matches('#')
+                    .starts_with(assignment.as_str())
+            }),
+            "`{name}` is read from the environment but has no `{name}=` line in .env.example. \
+             Add it — do not delete this assertion."
+        );
+        for (readme, doc) in &readmes {
+            let row = format!("`{name}`");
+            assert!(
+                doc.contains(row.as_str()),
+                "`{name}` is read from the environment but has no row in {readme}. \
+                 Add it — do not delete this assertion."
+            );
+        }
+    }
+}
+
+/// The badge and the ADR index are the only two places that count ADRs. Both had
+/// drifted (22 vs 25, and five missing rows) without any test noticing.
+#[test]
+fn readme_badge_matches_the_adr_directory() {
+    let files = adr_files();
+    assert!(
+        files.len() > 20,
+        "only {} ADRs were found in docs/adr; the reader is broken",
+        files.len()
+    );
+    for readme in ["README.md", "README_cn.md"] {
+        let doc = read(readme);
+        let stated = badge_count(&doc, readme);
+        assert_eq!(
+            stated,
+            files.len(),
+            "{readme} badge says `docs-{stated}_ADRs` but docs/adr holds {} files. \
+             Update the badge — do not delete this assertion.",
+            files.len()
+        );
+    }
+}
+
+/// Every ADR file appears in both indexes, and no index link is dead.
+#[test]
+fn every_adr_is_indexed_and_no_link_is_dead() {
+    let files = adr_files();
+    for readme in ["README.md", "README_cn.md"] {
+        let doc = read(readme);
+        for file in &files {
+            let link = format!("./docs/adr/{file}");
+            assert!(
+                doc.contains(&link),
+                "{readme} does not index `{file}` (expected `{link}`). \
+                 Add the row — do not delete this assertion."
+            );
+        }
+        let mut rest = doc.as_str();
+        while let Some(at) = rest.find("./docs/adr/") {
+            rest = &rest[at + "./docs/adr/".len()..];
+            let end = rest
+                .find([')', '`', '"', ' ', '|', '>'])
+                .unwrap_or(rest.len());
+            let target = &rest[..end];
+            if !target.ends_with(".md") {
+                continue;
+            }
+            assert!(
+                repo().join("docs/adr").join(target).is_file(),
+                "{readme} links to `docs/adr/{target}`, which does not exist"
+            );
+        }
+    }
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn rust_sources(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("crates/ is unreadable") {
+        let path = entry.expect("crate entry").path();
+        if path.is_dir() {
+            out.extend(rust_sources(&path));
+        } else if path.extension().map(|ext| ext == "rs").unwrap_or(false) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Names passed to `env::var("…")`, exactly as spelled in the source.
+fn env_var_literals(source: &str) -> Vec<String> {
+    const NEEDLE: &str = "env::var(\"";
+    let mut names = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find(NEEDLE) {
+        let after = &rest[at + NEEDLE.len()..];
+        match after.find('"') {
+            Some(end) => {
+                names.push(after[..end].to_string());
+                rest = &after[end..];
+            }
+            None => break,
+        }
+    }
+    names
+}
+
+/// The ADR files that exist, sorted by name.
+fn adr_files() -> Vec<String> {
+    let mut files: Vec<String> = std::fs::read_dir(repo().join("docs/adr"))
+        .expect("docs/adr is unreadable")
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?.to_string();
+            let markdown = path.extension().map(|ext| ext == "md").unwrap_or(false);
+            markdown.then_some(name)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// The number the docs shield claims: `docs-<n>_ADRs`.
+fn badge_count(doc: &str, readme: &str) -> usize {
+    const MARKER: &str = "[docs-shield]";
+    let shield = doc
+        .find(MARKER)
+        .unwrap_or_else(|| panic!("{readme} has no `{MARKER}` badge"));
+    let rest = &doc[shield + MARKER.len()..];
+    let start = rest
+        .find("docs-")
+        .unwrap_or_else(|| panic!("{readme} badge is not `docs-<n>_ADRs`"));
+    let after = &rest[start + "docs-".len()..];
+    let end = after
+        .find("_ADRs")
+        .unwrap_or_else(|| panic!("{readme} badge is not `docs-<n>_ADRs`"));
+    after[..end]
+        .parse()
+        .unwrap_or_else(|_| panic!("{readme} badge count is not a number: `{}`", &after[..end]))
 }
