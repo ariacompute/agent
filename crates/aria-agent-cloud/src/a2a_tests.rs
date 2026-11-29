@@ -36,7 +36,7 @@ use crate::a2a::hitl::{
     parse_decision, HitlContext, PausingHitl, ResumeError, ResumeInput, RoutingBridge,
 };
 use crate::a2a::push::{
-    validate_push_url, HttpPushNotifier, NoopPush, PushNotifier, MAX_ATTEMPTS, PUSH_TIMEOUT,
+    HttpPushNotifier, NoopPush, PushNotifier, PushTargets, MAX_ATTEMPTS, PUSH_TIMEOUT,
 };
 use crate::a2a::runtime::{A2aRuntime, FRAME_CAPACITY};
 use crate::a2a::store::{A2aEventRecord, A2aTaskRow, A2aTaskStore, MemoryA2aTasks};
@@ -67,6 +67,7 @@ fn a2a_state(default_agent: Option<&str>) -> A2aState {
             default_agent: default_agent.map(str::to_string),
             public_url: "https://cloud.example.test/".into(),
             cards: CardOverrides::default(),
+            push_targets: PushTargets::default(),
         }),
         ..A2aState::disabled()
     }
@@ -1080,10 +1081,18 @@ async fn push_config_can_be_set_read_and_is_used_on_completion() {
         .await;
 
     let mut h = harness_a2a(None);
+    // wiremock binds loopback: this is the one test that opts it in, on both
+    // the registration policy and the notifier.
+    let loopback = PushTargets::from_csv("127.0.0.1");
     h.state.a2a = A2aState {
-        push: Arc::new(HttpPushNotifier::new().unwrap()),
+        config: Arc::new(A2aConfig {
+            push_targets: loopback.clone(),
+            ..(*h.state.a2a.config).clone()
+        }),
+        push: Arc::new(HttpPushNotifier::with_targets(loopback).unwrap()),
         ..h.state.a2a.clone()
     };
+    h.app = build_router(h.state.clone());
     let agent = create_agent(&h, "pusher").await;
     set_default(&mut h, &agent);
     let path = format!("/v1/agents/{agent}/a2a");
@@ -2735,12 +2744,50 @@ async fn a_resume_without_a_parked_channel_is_not_resumable() {
 // ------------------------------------------------------- push delivery
 
 #[tokio::test]
-async fn the_push_url_validator_only_accepts_plain_http_targets() {
-    assert!(validate_push_url("http://127.0.0.1:9/hook").is_ok());
-    assert!(validate_push_url(" https://hook.example.test/a2a ").is_ok());
-    assert!(validate_push_url("ftp://hook.test").is_err());
-    assert!(validate_push_url("https://").is_err());
-    assert!(validate_push_url("https://user:pass@hook.test/x").is_err());
+async fn push_targets_must_be_public_unless_allow_listed() {
+    // The blind-SSRF class this gate exists for: a caller with `write` cannot
+    // aim the cloud process at its own loopback, its private network or a cloud
+    // metadata endpoint.
+    let strict = PushTargets::default();
+    for url in [
+        "http://127.0.0.1:9/hook",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.1.2.3/",
+        "https://[::1]:9/",
+        "https://[::1/nohost",
+        "https://localhost/hook",
+        "https://intranet/hook",
+    ] {
+        assert!(strict.validate(url).is_err(), "{url} must be refused");
+    }
+    assert!(strict.validate(" https://hook.example.test/a2a ").is_ok());
+
+    // The structural rules are unchanged.
+    assert!(strict.validate("ftp://hook.test").is_err());
+    assert!(strict.validate("https://").is_err());
+    assert!(strict.validate("https://user:pass@hook.test/x").is_err());
+
+    // An operator can opt one host in explicitly: a bare host means any port,
+    // `host:port` means exactly that port, and an IPv6 address is spelled the
+    // same way as in the URL.
+    let onprem = PushTargets::from_csv(" 127.0.0.1 , Jenkins.Corp , [::1] ");
+    assert!(onprem.validate("http://127.0.0.1:9/hook").is_ok());
+    assert!(onprem.validate("https://jenkins.corp:8443/hook").is_ok());
+    assert!(onprem.validate("http://[::1]:9/hook").is_ok());
+    assert!(onprem.validate("https://10.1.2.3/").is_err());
+    let one_port = PushTargets::from_csv("127.0.0.1:9");
+    assert!(one_port.validate("http://127.0.0.1:9/hook").is_ok());
+    assert!(one_port.validate("http://127.0.0.1:10/hook").is_err());
+
+    // Blank entries never widen the gate, and an entry without a host cannot
+    // match a URL that has none either.
+    assert!(PushTargets::from_csv(" , ")
+        .validate("http://127.0.0.1:9/")
+        .is_err());
+    assert!(PushTargets::from_csv(":80")
+        .validate("https://:80/x")
+        .is_err());
+
     assert_eq!(MAX_ATTEMPTS, 2);
     assert_eq!(PUSH_TIMEOUT, Duration::from_secs(5));
 }
@@ -2751,9 +2798,11 @@ fn a_client_that_cannot_be_built_is_reported_not_swallowed() {
     // cannot be provoked hermetically. The mapping is ours, so it is pinned
     // directly rather than faking a broken platform: a silent no-op would turn
     // every push target into a lie.
-    let err = HttpPushNotifier::build(|| Err::<reqwest::Client, _>("no usable TLS backend"))
-        .err()
-        .expect("a failed build must be reported");
+    let err = HttpPushNotifier::build(PushTargets::default(), || {
+        Err::<reqwest::Client, _>("no usable TLS backend")
+    })
+    .err()
+    .expect("a failed build must be reported");
     assert_eq!(err, "a2a push client: no usable TLS backend");
 }
 
@@ -2768,7 +2817,10 @@ async fn the_http_notifier_posts_the_body_retries_and_reports_failure() {
         .expect(1)
         .mount(&server)
         .await;
-    let notifier = HttpPushNotifier::new().unwrap();
+    // wiremock binds loopback, so the test opts that host in — the same way a
+    // deployment with an on-prem orchestrator would.
+    let loopback = PushTargets::from_csv("127.0.0.1");
+    let notifier = HttpPushNotifier::with_targets(loopback).unwrap();
     let config = PushNotificationConfig {
         id: None,
         url: format!("{}/hook", server.uri()),
@@ -2779,6 +2831,15 @@ async fn the_http_notifier_posts_the_body_retries_and_reports_failure() {
         .notify(&config, &json!({"taskId": "task_1"}))
         .await
         .unwrap();
+
+    // The default policy refuses a loopback target before a socket is opened,
+    // so the stub below never sees a request.
+    let strict = HttpPushNotifier::new().unwrap();
+    let err = strict
+        .notify(&config, &json!({"taskId": "task_1"}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("public address"), "{err}");
 
     // A 5xx is retried once, then reported with the status.
     let server = MockServer::start().await;
@@ -3247,6 +3308,7 @@ async fn the_card_of_a_disabled_deployment_is_a_404() {
             default_agent: Some("agent-off".into()),
             public_url: "https://cloud.example.test/".into(),
             cards: CardOverrides::default(),
+            push_targets: PushTargets::default(),
         }),
         ..A2aState::disabled()
     };

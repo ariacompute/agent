@@ -24,7 +24,7 @@ SSE envelope and the SDKs are untouched, and no permission code was added (`writ
   `404 {"error":{"code":"agent_not_found"}}`; with `A2A_DEFAULT_AGENT` unset the well-known card
   answers the same code while the per-agent routes keep working.
 - **Method errors travel inside HTTP 200** — a non-2xx reads as `resource_unreachable` to the
-  caller, so `-32001`…`-32009` arrive as a JSON-RPC error object whose `error.data.code` carries the
+  caller, so `-32001`…`-32008` arrive as a JSON-RPC error object whose `error.data.code` carries the
   machine name (`task_not_found`, `invalid_state_transition`, …). Only a malformed envelope is
   `400`; a missing or bad token is `401`, a missing scope `403 insufficient_scope`.
 - **`contextId` is a session, and a context holds one live task** — it maps to `agent_sessions.id`,

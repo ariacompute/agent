@@ -673,12 +673,10 @@ fn error_codes_have_stable_names() {
         (code::INTERNAL_ERROR, "internal_error"),
         (code::TASK_NOT_FOUND, "task_not_found"),
         (code::TASK_NOT_CANCELABLE, "task_not_cancelable"),
-        (code::PUSH_NOT_SUPPORTED, "push_not_supported"),
         (code::AGENT_NOT_FOUND, "agent_not_found"),
         (code::INVALID_STATE_TRANSITION, "invalid_state_transition"),
         (code::RESOURCE_NOT_FOUND, "resource_not_found"),
         (code::TASK_NOT_RESUMABLE, "task_not_resumable"),
-        (code::UNSUPPORTED_OPERATION, "unsupported_operation"),
     ];
     for (code, name) in codes {
         assert_eq!(code_name(code), Some(name));

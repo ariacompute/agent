@@ -36,7 +36,7 @@ use crate::app::AppState;
 use crate::auth::Principal;
 
 use self::card::CardOverrides;
-use self::push::{NoopPush, PushNotifier};
+use self::push::{NoopPush, PushNotifier, PushTargets};
 use self::runtime::A2aRuntime;
 use self::store::{A2aTaskStore, MemoryA2aTasks};
 
@@ -51,6 +51,10 @@ pub struct A2aConfig {
     pub public_url: String,
     /// `A2A_CARDS_FILE` overrides.
     pub cards: CardOverrides,
+    /// `A2A_PUSH_ALLOW_HOSTS`: hosts explicitly permitted as push targets even
+    /// though they are not public. Empty means public addresses only, which is
+    /// what stops a tenant-chosen URL from becoming a blind SSRF probe.
+    pub push_targets: PushTargets,
 }
 
 /// Everything the A2A routes need.

@@ -18,14 +18,10 @@ pub mod code {
     pub const INTERNAL_ERROR: i64 = -32603;
     pub const TASK_NOT_FOUND: i64 = -32001;
     pub const TASK_NOT_CANCELABLE: i64 = -32002;
-    /// Reserved: this server never refuses push on a capability basis.
-    pub const PUSH_NOT_SUPPORTED: i64 = -32003;
     pub const AGENT_NOT_FOUND: i64 = -32004;
     pub const INVALID_STATE_TRANSITION: i64 = -32005;
     pub const RESOURCE_NOT_FOUND: i64 = -32006;
     pub const TASK_NOT_RESUMABLE: i64 = -32008;
-    /// Reserved: "unsupported operation" for a future method split.
-    pub const UNSUPPORTED_OPERATION: i64 = -32009;
 }
 
 /// The stable machine name of a code (`task_not_found`), or `None` for an
@@ -39,12 +35,10 @@ pub fn code_name(code: i64) -> Option<&'static str> {
         code::INTERNAL_ERROR => "internal_error",
         code::TASK_NOT_FOUND => "task_not_found",
         code::TASK_NOT_CANCELABLE => "task_not_cancelable",
-        code::PUSH_NOT_SUPPORTED => "push_not_supported",
         code::AGENT_NOT_FOUND => "agent_not_found",
         code::INVALID_STATE_TRANSITION => "invalid_state_transition",
         code::RESOURCE_NOT_FOUND => "resource_not_found",
         code::TASK_NOT_RESUMABLE => "task_not_resumable",
-        code::UNSUPPORTED_OPERATION => "unsupported_operation",
         _ => return None,
     })
 }

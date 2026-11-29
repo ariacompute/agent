@@ -821,6 +821,11 @@ Methods: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
   `resource_unreachable` by agenthub): `400` only for a broken envelope, `401`
   auth, `403` `insufficient_scope`, card misses `404`. Codes `-32001`…`-32008`
   follow the A2A convention.
+- **Push targets must be public.** Loopback, private, link-local and
+  cloud-metadata hosts are refused when a push config is registered (`-32602`)
+  and again right before each POST, so a caller with `write` cannot aim the cloud
+  process at its own network. A deployment that pushes into its own network lists
+  those hosts in `A2A_PUSH_ALLOW_HOSTS` (`host` or `host:port`).
 - **The card is public and honest.** It carries the agent name and the
   `A2A_CARDS_FILE` description/skills, never `instructions`, credentials or
   sandbox names — and it does not advertise aria's native tool families, because

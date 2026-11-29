@@ -3,9 +3,25 @@
 Six modules compose the agent platform. Each maps to a crate/deliverable.
 
 ## 1. Plugin registry & capability seams
-* Every capability is a seam (`llm`, `sandbox`, `fs`, `shell`, `jobs`, `storage`,
-  `sessionPersistence`, `sessionQuery`, `approvals`, `skills`, `web`,
-  `userQuestions`, `subagents`, `schedule`) with a default provider.
+* Every capability is a seam with a default provider. The authoritative list is
+  `SeamKey::ALL` in `crates/aria-agent-plugin/src/manifest.rs` (54 keys); this
+  mirrors it in declaration order, and `tests/conventions.rs` fails when the two
+  drift apart:
+  `llm`, `sandbox`, `sandbox_policy`, `fs`, `shell`, `jobs`, `terminal`,
+  `storage`, `session`, `session_persistence`, `session_query`, `session_title`,
+  `compaction`, `system_prompt`, `approvals`, `user_questions`, `skills`, `web`,
+  `browser_use`, `subagents`, `agents`, `teams`, `schedule`, `working_directory`,
+  `agent_loop`, `tools`, `token_meter`, `plugin_manager`,
+  `connection_authentication`, `forge`, `worktrees`, `mcp_resources`,
+  `computer_use`, `attachments`, `deepseek_llm_api_extensions`, `credentials`,
+  `authorization`, `session_telemetry`, `file_references`, `subprocess`,
+  `ptc_runtime`, `speech_to_text`, `spill_store`, `directory_picker`,
+  `workflow_engine`, `lsp`, `egress`, `audit`, `metering`, `rsi`, `playbook`,
+  `otel`, `product_telemetry`, `deepseek_auth`.
+  Those are the canonical (interning-table) spellings; dsh's `ctx.*` camelCase
+  (`sessionPersistence`, `userQuestions`, `browserUse`, ...) are accepted as
+  inbound aliases from `SeamKey::ALIASES`, and `otel`, `product_telemetry` and
+  `deepseek_auth` are **services** rather than swappable seams.
 * `aria-agent-plugin` assembles providers from `PluginManifest`s: one provider per
   `core` key, topo-sorted `requires`, duplicate/cycle detection, frozen snapshot.
 * Any assembly failure is a boot error (`PluginError`), never a runtime surprise.
@@ -146,14 +162,22 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   `aria-agent-tools` → `aria-agent-memo` → `aria-agent-browser` →
   `ariacompute-agent` (`secrets.CARGO_REGISTRY_TOKEN`). The workspace-internal
   `aria-agent-orchestrator`, `aria-agent-cloud`, `aria-agent-ffigen`,
-  `aria-agent-dsh`, `aria-agent-governance` and `aria-agent-egress-proxy`
-  crates are **not** published: they depend on workspace-internal crates by
-  path only (no version requirement), so `cargo package` refuses them. Each
-  carries `publish = false` in its manifest so `cargo publish` skips it
-  instead of failing the workspace release.
+  `aria-agent-dsh`, `aria-agent-governance`, `aria-agent-egress-proxy`,
+  `aria-agent-a2a` and `aria-agent-rsi` crates are **not** published: they depend
+  on workspace-internal crates by path only (no version requirement), so `cargo
+  package` refuses them. Each carries `publish = false` in its manifest so
+  `cargo publish` skips it instead of failing the workspace release. **Adding a
+  crate means adding it here or to the list above** — `tests/conventions.rs`
+  derives both sides from the manifests and fails otherwise.
 * `publish-maven.yml` publishes the Kotlin/Android binding to Maven Central
   (`com.ariacompute:agent`) via vanniktech (`secrets.SONATYPE_*`,
-  `secrets.GPG_*`).
+  `secrets.GPG_*`). Uploading is **not** publishing: Central Portal validates and
+  releases asynchronously, so after the upload the job polls
+  `repo1.maven.org/maven2/com/ariacompute/agent/<version>/` for the pom, aar,
+  sources and javadoc and fails when they never land. `publish-pypi.yml` asserts
+  the same way (`pypi.org/pypi/ariacompute-agent/<version>/json` must list both a
+  wheel and an sdist), and `publish-npm.yml` asserts the tarball contents before
+  it publishes.
 * `publish-npm.yml` publishes `@ariacompute/agent` via npm Trusted Publishing
   (OIDC; no repository secret); `publish-pypi.yml` publishes `ariacompute-agent`
   using `secrets.PYPI_TOKEN`.
@@ -396,9 +420,14 @@ Tracked in `docs/followups/`:
   parameters or sandbox volume/container names, and they do **not** advertise the
   native tool families — the default dsh harness runs its own tools in the
   container.
-* Push: `http(s)` only, no userinfo in the authority, redirects not followed, 5 s
-  budget with one retry, `token` as `Authorization: Bearer`, delivery recorded in
-  `push_last`, failure logged and never rolled back into the task.
+* Push: `http(s)` only, no userinfo in the authority, **public targets only** —
+  loopback, private, link-local and cloud-metadata hosts are refused, because the
+  cloud process posts from its own network namespace and a caller-chosen URL
+  would otherwise be a blind SSRF probe (the container egress policy of ADR-0024
+  does not cover it). A deployment that pushes into its own network lists those
+  hosts in `A2A_PUSH_ALLOW_HOSTS`; redirects are not followed, budget is 5 s with
+  one retry, `token` as `Authorization: Bearer`, delivery recorded in `push_last`,
+  failure logged and never rolled back into the task.
 * A restart fails every non-terminal task (`fail_orphans`, message "process
   restarted; task cannot continue"); it never looks alive.
 * Storage: `migrations/0010_a2a_tasks.sql` (`a2a_tasks` + `a2a_task_events`,
@@ -406,7 +435,9 @@ Tracked in `docs/followups/`:
   `principal_id`-scoped.
 * Configuration: `A2A_DEFAULT_AGENT` (agent behind `/a2a`; missing ⇒ card 404 and
   `-32004`), `A2A_PUBLIC_URL` (origin the card advertises; missing ⇒ loopback +
-  warning), `A2A_CARDS_FILE` (card overrides; malformed ⇒ boot failure).
+  warning), `A2A_CARDS_FILE` (card overrides; malformed ⇒ boot failure),
+  `A2A_PUSH_ALLOW_HOSTS` (comma-separated `host` / `host:port` push targets that
+  are not public; empty ⇒ public only, and a non-empty list is logged at boot).
 * Verification: the pure protocol crate has its own serde/alias/transition/SSE
   tests; `a2a_tests.rs` drives the real router for every method's normal and
   failure path (public card without Bearer, `403` scope, tenant isolation, push

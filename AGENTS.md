@@ -75,10 +75,12 @@ kept as an explicit `native` fallback (ADR-0019).
    cannot honour them (cube) fail closed; `proxy_env` lives in
    `aria-agent-sandbox` and is the single source of the proxy variable set
    (ADR-0024).
-4. **Capability seams + plugin registry.** Every capability is a seam
-   (`llm`, `sandbox`, `fs`, `shell`, `jobs`, `storage`, `sessionPersistence`,
-   `sessionQuery`, `approvals`, `skills`, `web`, `userQuestions`, `subagents`,
-   `schedule`, `egress`, `credentials`, `audit`, `metering`, `agent_loop`).
+4. **Capability seams + plugin registry.** Every capability is a seam. The
+   authoritative list is `SeamKey::ALL` in
+   `crates/aria-agent-plugin/src/manifest.rs` (54 keys, roles included) — do not
+   copy it here. `requirements.md §1` mirrors it and `tests/conventions.rs` fails
+   when either side drifts; a new seam must land in `SeamKey::ALL`, in the
+   `aria-agent-plugin` registration, and in `requirements.md §1`.
    Roles follow dsh's four kinds (`core` / `seam` /
    `bundle` / `service`); keys accept dsh's spellings as aliases, resolution order
    is registration order (precedence), and `service` keys reject providers.
@@ -118,6 +120,12 @@ kept as an explicit `native` fallback (ADR-0019).
    (`bun test`), Python SDK via `just sdk-py-test`. Cross-crate behavior belongs
    in `tests/`. DB-backed tests are gated on `DATABASE_URL` (skip when unset,
    never fabricate results). New features need normal + abnormal path coverage.
+   **Negative IO assertions must not depend on DAC permissions**: root (a root
+   container, a root CI image, `unshare -r`) holds `CAP_DAC_OVERRIDE` and writes
+   into a `chmod 0o555` directory, so such a test is green for a normal user and
+   red for root. Provoke the error with something uid-independent instead — read
+   a directory, or make the target path itself a directory (EISDIR), the way
+   `core/src/seams/skills.rs` and `rsi/src/skill.rs` do.
 7. **Cloud auth + multi-tenancy.** `aria-agent-cloud` resolves each caller to a
    `Principal` (tenant) from `Authorization: Bearer <key>` / `ApiKey <key>`,
    looked up (sha256) in Postgres `api_keys` (`AGENT_CLOUD_API_KEY` is the
@@ -358,12 +366,11 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   opt-out (both counted separately; the summary prints the measured percentage and
   the included-line percentage the gate enforces). CI runs fmt +
   `clippy -D warnings` + `cargo test --workspace` + the gate.
-* **Exclusions are a budget, not a habit**: `aria-agent-ffigen`, cloud `main.rs`,
-  `store/pg.rs`, `store/pg_orchestration.rs`, `context/pg.rs`,
-  `store/governance.rs`, the `pty`/`web` tool providers, `agent-dsh`
-  `transport.rs`, the egress-proxy `main.rs` and `sandbox/egress_net.rs`. Prefer a
-  per-line opt-out; whole-file exclusion requires editing `docs/coverage.md` with
-  a reason that is not "hard".
+* **Exclusions are a budget, not a habit**: the authoritative list is the table
+  in `docs/coverage.md`, and `scripts/coverage.sh`'s `IGNORE` regex must match it
+  item for item (`tests/conventions.rs` fails otherwise, so a new exclusion needs
+  a row and a reason there first). Prefer a per-line opt-out; whole-file
+  exclusion requires editing `docs/coverage.md` with a reason that is not "hard".
 * **No live dependencies**: `wiremock`/loopback for HTTP, an in-crate TCP stub for
   the Docker Engine API (`DockerSandbox::with_client`), `store/memory.rs` for the
   metadata store. `DATABASE_URL` tests and the memo `cli-interop` tests stay gated
@@ -395,7 +402,15 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   browser → ariacompute-agent; orchestrator/cloud/ffigen are not published),
   `publish-maven.yml` (Maven Central), `publish-npm.yml` (OIDC),
   `publish-pypi.yml` (`PYPI_TOKEN`); Swift via CocoaPods
-  `bindings/swift/AriaComputeAgent.podspec`.
+  `bindings/swift/AriaComputeAgent.podspec`. **A green publish job is not
+  evidence that a consumer can install the package**: Central Portal validates
+  and releases asynchronously after the upload, and there is no callback. Both
+  `publish-maven.yml` and `publish-pypi.yml` therefore end with a registry
+  assertion (poll `repo1.maven.org` for the pom/aar/sources/javadoc, poll
+  `pypi.org/pypi/...` for a wheel and an sdist) — that step is the gate, and
+  `publish-npm.yml` asserts the tarball contents before it publishes. When an
+  assertion goes red with a green upload, read the deployment report at
+  `central.sonatype.com/publishing/deployments` instead of re-running.
 
 Windows build (release matrix `windows-x86_64`, plus the CI `test` matrix): a
 previous release failure was caused by unused-variable warnings in

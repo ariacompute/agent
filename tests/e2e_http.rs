@@ -2618,6 +2618,47 @@ async fn a2a_task_lifecycle_and_console_mirror_over_a_real_socket() {
         .await;
     assert_eq!(rpc_error(&bad_send), -32602, "{bad_send}");
 
+    // A caller cannot turn the push notifier into an SSRF probe: an internal
+    // target is refused at registration, before anything is stored or posted.
+    let (_, internal_push) = h
+        .api
+        .send(
+            Method::POST,
+            "/a2a",
+            auth,
+            Some(rpc_call(
+                10,
+                "tasks/pushNotification/set",
+                json!({
+                    "id": second_id,
+                    "pushNotificationConfig": {
+                        "url": "http://169.254.169.254/latest/meta-data",
+                    },
+                }),
+            )),
+        )
+        .await;
+    assert_eq!(rpc_error(&internal_push), -32602, "{internal_push}");
+    let (_, internal_send) = h
+        .api
+        .send(
+            Method::POST,
+            "/a2a",
+            auth,
+            Some(rpc_call(
+                10,
+                "message/send",
+                json!({
+                    "message": a2a_msg("hi"),
+                    "configuration": {
+                        "pushNotification": {"url": "http://127.0.0.1:3000/hook"},
+                    },
+                }),
+            )),
+        )
+        .await;
+    assert_eq!(rpc_error(&internal_send), -32602, "{internal_send}");
+
     // A task that finished cannot be cancelled, an unknown one is `-32001`, and
     // an unknown method is `-32601` — all inside a 200 so the code is readable.
     let (_, cancelled) = h

@@ -127,19 +127,18 @@ mod tests {
         assert_eq!(rewritten.matches("# Stop retrying").count(), 1);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn an_unwritable_skill_directory_is_an_explicit_error() {
-        use std::os::unix::fs::PermissionsExt;
+    async fn a_skill_that_cannot_be_written_is_an_explicit_error() {
         let dir = tempfile::tempdir().unwrap();
         let sink = FilesystemSkillSink::new(dir.path().join("skills"));
         let skill_dir = sink.dir_for("locked").unwrap();
         std::fs::create_dir_all(&skill_dir).unwrap();
-        // The directory exists but cannot be written into: `create_dir_all`
-        // succeeds and the write itself fails.
-        std::fs::set_permissions(&skill_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // `SKILL.md` is a directory, so `create_dir_all` succeeds and the write
+        // itself fails with EISDIR. That is a real IO error on every platform
+        // and under every uid — unlike a chmod'ed directory, which root writes
+        // into anyway thanks to CAP_DAC_OVERRIDE.
+        std::fs::create_dir_all(skill_dir.join("SKILL.md")).unwrap();
         let result = sink.write_skill("locked", "t", "b").await;
-        std::fs::set_permissions(&skill_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(result, Err(SeamError::Io(_))), "{result:?}");
     }
 

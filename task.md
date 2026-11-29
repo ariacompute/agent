@@ -433,7 +433,8 @@ just cov-check           # 100% lines outside docs/coverage.md exclusions
 - [x] Core kernel, no I/O: `session::insight` folds the existing record stream
       into `EfficiencyReport` / `TurnInsight` / `Pathology` with per-finding
       evidence (`seq`, tool, turn), `max_records` / `max_turns` caps and an
-      explicit `truncated` flag; `RsiConfig` (default `enabled = false`) and
+      explicit `truncated` flag; `RsiConfig` (default `enabled = true` — ledger
+      and diagnosis are on, only the paid real re-run is off) and
       `session::ChainPersistence` (authoritative first sink, best-effort rest).
 - [x] Event contract stayed additive: `ItemDone` gained
       `latency_ms: Option<u64>` with `#[serde(default)]`; **no** new
@@ -726,6 +727,84 @@ just cov-check           # 100% lines outside docs/coverage.md exclusions
       Integration test binaries stay outside the coverage report, and the gate
       re-run after them is still 100% of included lines (37227/37227, 13
       closing-delimiter artifacts, no opt-outs).
+
+## v6 review fixes (P1-1 / P2-1 / P2-2 / P3-1..P3-5)
+
+Following `agent-completeness-assessment-v6.md` (HEAD `f39b278`). None of these
+adds a feature: each closes a "CI green ≠ usable" gap or a documentation drift
+the report had flagged in an earlier round as well.
+
+- [x] **P1-1 — the negative IO test is root-safe.** `aria-agent-rsi/src/skill.rs`
+      no longer `chmod 0o555`s the skill directory (root holds
+      `CAP_DAC_OVERRIDE` and writes into it anyway) — it makes `SKILL.md` itself
+      a **directory**, so the write fails with `EISDIR` under every uid. That
+      keeps the `write …` error branch's only coverage: the "parent is a plain
+      file" (ENOTDIR) variant would fail in `create_dir_all` instead and leave
+      `SeamError::Io("write …")` unreachable. Reproduced first on the unmodified
+      tree:
+      `unshare -r cargo test -p aria-agent-rsi --lib` →
+      `panicked at skill.rs:143: Ok("/tmp/…/skills/locked/SKILL.md")`; after the
+      change the same command is **57 passed** as uid 0 and as a normal user.
+      `#[cfg(unix)]` is gone, so the assertion now also runs on the Windows CI
+      job. `AGENTS.md` rule 6 records the rule ("negative IO assertions must not
+      depend on DAC permissions").
+- [x] **P2-1 — A2A push targets must be public.** `a2a/push.rs` gained
+      `PushTargets`, built on the existing `agent_core::seams::web::is_public_url`
+      (loopback / private / link-local / `.local` / `.internal` / single-label),
+      plus an explicit `A2A_PUSH_ALLOW_HOSTS` list (`host` or `host:port`, IPv6 as
+      `::1` or `[::1]`) for on-prem deployments. The gate runs at registration
+      (`tasks/pushNotification/set`, `message/send`, `message/stream` → `-32602`)
+      **and** again inside `HttpPushNotifier::notify`, before any socket opens;
+      `A2aConfig::push_targets` carries the deployment list, `main.rs` reads the
+      env var and `warn!`s when it is non-empty. Tests: default-deny for
+      `127.0.0.1` / `169.254.169.254` / `10.0.0.1` / `[::1]` / `localhost` /
+      `intranet`, allow-list admission (host, host:port, IPv6), blank and
+      hostless entries ignored, the delivery test opts `127.0.0.1` in explicitly,
+      and `tests/e2e_http.rs` asserts `-32602` over a real socket for both an
+      internal `set` and an internal `message/send` configuration. Documented in
+      `requirements.md §12`, ADR-0028 §9, `docs/followups/agenthub-a2a.md` and
+      both READMEs, including the residual risk (the check is string-based, no
+      DNS rebinding protection — the same trade-off as the web seam).
+- [x] **P2-2 — publishing is asserted, not assumed.** `publish-maven.yml` now
+      ends with a poll of `repo1.maven.org/.../com/ariacompute/agent/<version>/`
+      for the `.pom`, `.aar`, `-sources.jar` and `-javadoc.jar` (40 × 30 s, then
+      `::error::` pointing at the Central Portal deployment report);
+      `publish-pypi.yml` polls `pypi.org/pypi/ariacompute-agent/<version>/json`
+      and requires both a wheel and an sdist. The step exists because Central
+      Portal validates and releases **asynchronously**: the Gradle upload exits 0
+      either way, which is how eight green runs shipped nothing after 1.10.0.
+      Both scripts were run locally: `ARIA_VERSION=1.10.0` → exit 0,
+      `ARIA_VERSION=1.13.9` → exit 1 (`repo1.maven.org` still answers 404 for
+      1.11.x–1.13.x); PyPI: `1.13.3` → exit 0, `1.13.9` → exit 1.
+- [x] **P3-1 / P3-2 / P3-4 — the drift is now a failing test.** New
+      `tests/conventions.rs` (an `agent-tests` target, so it stays outside the
+      coverage report) derives both sides from the files: every crate whose
+      manifest says `publish = false` must be named in `requirements.md §6`;
+      every `SeamKey::ALL` key (and the stated key count) must appear in §1; every
+      `IGNORE=` entry of `scripts/coverage.sh` needs a row in `docs/coverage.md`.
+      Each was verified to fail when the document is mutated. §1 now lists all 54
+      keys in declaration order (`requirements.md §1`), §6 gains
+      `aria-agent-a2a`/`aria-agent-rsi`, `docs/coverage.md` gains
+      `store/governance.rs` and `egress-proxy/src/main.rs`, and `AGENTS.md` no
+      longer enumerates either list — it points at `SeamKey::ALL` and
+      `docs/coverage.md` instead.
+- [x] **P3-3 — one default.** `task.md`'s milestone-19 line said
+      `RsiConfig` defaulted to `enabled = false`; it now says `true` (ledger and
+      diagnosis on, only the paid real re-run off), matching
+      `core/src/seams/rsi.rs`, `main.rs` (`AGENT_RSI_ENABLED`, default true),
+      `requirements.md §11` and the same file's other milestone entry.
+- [x] **P3-5 — no reserved-but-unreachable codes.** `-32003 push_not_supported`
+      and `-32009 unsupported_operation` were never returned by any path (and
+      `-32009` means `unauthenticated` in agenthub, so the number was actively
+      misleading); both constants and their `code_name` arms are gone, the
+      protocol test row set matches, and the release notes now say
+      `-32001`…`-32008` in `releasenotes.md` / `_cn` / `_emoji`.
+- [x] Gate: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+      -- -D warnings` and `cargo test --workspace` are green on this tree; both
+      workflow files parse (`python3 -c 'import yaml…'`) and every `run:` block
+      passes `bash -n`. `./scripts/coverage.sh` reports
+      **37296/37296 included lines (100.00%)**, 13 closing-delimiter artifacts,
+      no opt-outs.
 
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process

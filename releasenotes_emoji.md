@@ -9,7 +9,7 @@
 - 🪪 `aria-agent-a2a` 是纯协议 crate（无 axum / sqlx、无 I/O）：卡片、JSON-RPC 信封与错误码、`Last-Event-ID` 解析与 RFC 3339 辅助，`protocolVersion` 钉在 `1.0.0`。
 - 🌐 `/.well-known/agent-card.json`（别名 `agent.json`、`/a2a/agent-card`）与 `/v1/agents/{id}/agent-card.json` 像 `/healthz` 一样在鉴权之后合并 —— 先发现、后持钥。
 - 🙈 卡片只带名字与 `A2A_CARDS_FILE` 的描述/技能，不带 instructions、凭据、主体、沙箱名，也不冒称原生工具族。
-- 📮 方法级错误装在 HTTP 200 里（非 2xx 会被读成 `resource_unreachable`），`-32001`…`-32009` 的机器名放在 `error.data.code`；只有坏信封是 400，缺令牌 401，缺 scope 403。
+- 📮 方法级错误装在 HTTP 200 里（非 2xx 会被读成 `resource_unreachable`），`-32001`…`-32008` 的机器名放在 `error.data.code`；只有坏信封是 400，缺令牌 401，缺 scope 403。
 
 ### 🧠 任务语义
 

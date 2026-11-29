@@ -228,13 +228,15 @@ fn dsh_permission_mode(preset: PermissionPreset) -> &'static str {
 }
 
 /// A2A deployment configuration (`A2A_DEFAULT_AGENT` / `A2A_PUBLIC_URL` /
-/// `A2A_CARDS_FILE`).
+/// `A2A_CARDS_FILE` / `A2A_PUSH_ALLOW_HOSTS`).
 ///
 /// A card's `url` cannot be inferred from the request, so a missing
 /// `A2A_PUBLIC_URL` falls back to a loopback origin and says so: discovery still
 /// works on this host, and the operator is told why a remote orchestrator would
 /// be given an unreachable address. A malformed `A2A_CARDS_FILE` is a boot error
-/// rather than a silently ignored one.
+/// rather than a silently ignored one. Push targets must be public; an operator
+/// that pushes into its own network lists those hosts in
+/// `A2A_PUSH_ALLOW_HOSTS` and hears about it at boot.
 fn a2a_config_from_env(port: u16) -> Result<aria_agent_cloud::A2aConfig, String> {
     let default_agent = std::env::var("A2A_DEFAULT_AGENT")
         .ok()
@@ -266,10 +268,21 @@ fn a2a_config_from_env(port: u16) -> Result<aria_agent_cloud::A2aConfig, String>
              answer agent_not_found (the per-agent routes still work)"
         );
     }
+    let push_raw = std::env::var("A2A_PUSH_ALLOW_HOSTS").unwrap_or_default();
+    let push_targets = aria_agent_cloud::a2a::push::PushTargets::from_csv(&push_raw);
+    if !push_raw.trim().is_empty() {
+        // An escape hatch, not a default: say so once at boot.
+        tracing::warn!(
+            allow = %push_raw.trim(),
+            "a2a: A2A_PUSH_ALLOW_HOSTS lets push notifications reach these \
+             non-public targets"
+        );
+    }
     Ok(aria_agent_cloud::A2aConfig {
         default_agent,
         public_url,
         cards,
+        push_targets,
     })
 }
 
@@ -584,8 +597,10 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::warn!(error = ?e, "a2a: could not close orphaned tasks"),
     }
     let a2a_push: Arc<dyn aria_agent_cloud::a2a::push::PushNotifier> = Arc::new(
-        aria_agent_cloud::a2a::push::HttpPushNotifier::new()
-            .map_err(|e| format!("a2a push notifications: {e}"))?,
+        aria_agent_cloud::a2a::push::HttpPushNotifier::with_targets(
+            a2a_config.push_targets.clone(),
+        )
+        .map_err(|e| format!("a2a push notifications: {e}"))?,
     );
     let a2a = aria_agent_cloud::A2aState {
         runtime: a2a_runtime.clone(),

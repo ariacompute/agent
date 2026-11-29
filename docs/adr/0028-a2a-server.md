@@ -159,11 +159,19 @@ that reconnects sees a terminal task, not one that looks alive forever.
 
 ### 9. Push notifications are best-effort
 
-`http(s)` only, no `user:pass@` in the authority, redirects not followed, 5 s
-connect/overall budget, exactly one retry, `token` sent as `Authorization:
-Bearer`. The outcome is recorded in `push_last`; a failure is logged and never
-rolled back into the task state. The push is awaited **after** the terminal frame
-is published, so a slow callback cannot delay a caller's completion.
+`http(s)` only, no `user:pass@` in the authority, **public targets only**:
+loopback, private, link-local and cloud-metadata addresses are refused at
+registration (`-32602`) and again right before the POST, so a caller with `write`
+cannot aim the cloud process at its own network — the container egress policy
+(ADR-0024) does not cover this outbound call, which is what made the URL a blind
+SSRF probe before this gate. The address check is string-based (no DNS), the same
+trade-off as the web seam (`is_public_url`); a deployment that really pushes into
+its own network lists those hosts in `A2A_PUSH_ALLOW_HOSTS`. Redirects are not
+followed, 5 s connect/overall budget, exactly one retry, `token` sent as
+`Authorization: Bearer`. The outcome is recorded in `push_last`; a failure is
+logged and never rolled back into the task state. The push is awaited **after**
+the terminal frame is published, so a slow callback cannot delay a caller's
+completion.
 
 ## Consequences
 

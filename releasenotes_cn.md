@@ -20,7 +20,7 @@ push `set`；`read` 覆盖 `get`、push `get` 与重放流）。
   再做一次 scope 判定。未知 agent 返回 `404 {"error":{"code":"agent_not_found"}}`；
   `A2A_DEFAULT_AGENT` 留空时 well-known 卡片返回同一机器码，而按 agent 的路由照常可用。
 - **方法级错误装在 HTTP 200 里** —— 非 2xx 会被调用方读成 `resource_unreachable`，所以
-  `-32001`…`-32009` 以 JSON-RPC error 对象返回，机器名放在 `error.data.code`
+  `-32001`…`-32008` 以 JSON-RPC error 对象返回，机器名放在 `error.data.code`
   （`task_not_found`、`invalid_state_transition`…）。只有信封损坏是 `400`；缺令牌或令牌错误是
   `401`，缺 scope 是 `403 insufficient_scope`。
 - **`contextId` 就是会话，一个 context 只跑一个任务** —— 它映射到 `agent_sessions.id`，因此 A2A

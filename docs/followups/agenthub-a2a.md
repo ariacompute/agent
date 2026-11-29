@@ -74,9 +74,16 @@ resource_not_found`, `-32008 task_not_resumable`.
 
 Body: `{"taskId","contextId","state","status","config"}`, sent for
 `input-required`, `completed`, `failed` and `canceled`. `config.token` arrives as
-`Authorization: Bearer <token>`. Targets must be `http(s)` without userinfo,
-redirects are not followed, budget is 5 s with one retry, and a delivery failure
-never changes the task state (it is recorded in `push_last`).
+`Authorization: Bearer <token>`. Redirects are not followed, budget is 5 s with
+one retry, and a delivery failure never changes the task state (it is recorded in
+`push_last`).
+
+**Targets must be public.** Loopback, private, link-local and cloud-metadata
+addresses are refused with `-32602` when the config is set, so a local
+orchestrator cannot be reached by a cloud deployment unless the operator lists it
+in `A2A_PUSH_ALLOW_HOSTS` (`host` or `host:port`, comma-separated). The check is
+string-based — no DNS resolution — so a name that resolves to a private address
+is only caught when the operator leaves it out of the list on purpose.
 
 ## Operational notes
 

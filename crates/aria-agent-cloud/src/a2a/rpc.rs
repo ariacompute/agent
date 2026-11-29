@@ -38,7 +38,6 @@ use crate::AppError;
 
 use super::executor::{self, StartError, StartRequest, TaskFailure};
 use super::hitl::{parse_decision, ResumeInput};
-use super::push::validate_push_url;
 
 /// `POST /a2a` — the deployment's default agent.
 pub async fn handle_default(
@@ -151,7 +150,7 @@ async fn message_send(
         .as_ref()
         .and_then(|cfg| cfg.push_notification.clone());
     if let Some(config) = &push {
-        if let Err(reason) = validate_push_url(&config.url) {
+        if let Err(reason) = state.a2a.config.push_targets.validate(&config.url) {
             return method_error(id, code::INVALID_PARAMS, reason);
         }
     }
@@ -208,7 +207,7 @@ async fn message_stream(
         .as_ref()
         .and_then(|cfg| cfg.push_notification.clone());
     if let Some(config) = &push {
-        if let Err(reason) = validate_push_url(&config.url) {
+        if let Err(reason) = state.a2a.config.push_targets.validate(&config.url) {
             return method_error(id, code::INVALID_PARAMS, reason);
         }
     }
@@ -369,7 +368,7 @@ async fn push_set(
             "tasks/pushNotification/set needs `pushNotificationConfig`",
         );
     };
-    if let Err(reason) = validate_push_url(&config.url) {
+    if let Err(reason) = state.a2a.config.push_targets.validate(&config.url) {
         return method_error(id, code::INVALID_PARAMS, reason);
     }
     match state.a2a.tasks.set_push(principal, &task_id, config).await {

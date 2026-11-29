@@ -747,6 +747,9 @@ push `get`、续看流用 `read`）。
 - **方法级错误走 HTTP 200**（非 2xx 会被 agenthub 判成 `resource_unreachable`）：只有信封
   解析失败是 `400`，鉴权 `401`、作用域不足 `403` `insufficient_scope`、卡 404。错误码
   `-32001`…`-32008` 按 A2A 约定。
+- **推送目标必须是公网地址。** 回环、私网、链路本地与云元数据地址在注册推送配置时即被拒
+  （`-32602`），每次 POST 之前还会再校验一次——持 `write` 的调用方不能把云进程指向自己的内网。
+  确实要往内网推的部署，把这些主机写进 `A2A_PUSH_ALLOW_HOSTS`（`host` 或 `host:port`）。
 - **卡公开但只说真话。** 只含 agent 名与 `A2A_CARDS_FILE` 的 description/skills，绝不写
   `instructions`、凭据或沙箱卷名/容器名；也不宣传 aria 的 native 工具族——默认 dsh 在容器
   里跑自己的工具。

@@ -9,9 +9,9 @@ statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
 opt-outs (see below). A run with no opt-outs reads:
 
 ```
-lines measured: 37227/37240 (99.97%)
+lines measured: 37296/37309 (99.97%)
 closing-delimiter artifacts: 13 (no statement; not counted)
-lines included: 37227/37227 (100.00%)
+lines included: 37296/37296 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 
@@ -73,6 +73,8 @@ needs a reason that does not depend on "it was hard":
 | `crates/aria-agent-cloud/src/store/pg_rsi.rs` | Postgres RSI backends (reports, pending proposals, revision-guarded playbooks, insert-only re-run receipts); the real-database suite exercises the `409` revision guard, the `422` adaptation rule and the unique-index conflict mapping |
 | `crates/aria-agent-cloud/src/pg_testkit.rs` | the fixture those tests share (one pool per test, schema applied once behind a process-wide lock). Its skip arms only run without a database, so it travels with the group above |
 | `crates/aria-agent-cloud/src/a2a/pg.rs` | Postgres A2A task store: the SQL needs `DATABASE_URL`, so it joins the group above rather than the offline gate. It is **not** unpinned: the module has DB-gated tests for the column round-trip, the CAS transition, the per-task event sequence, tenant scoping, push config/receipt and `fail_orphans`, and `MemoryA2aTasks` pins the same contract offline |
+| `crates/aria-agent-cloud/src/store/governance.rs` | Postgres half of the governance store (policy revisions, audit sink, usage); same category as `store/pg.rs`, exercised by the real-database suite |
+| `crates/aria-agent-egress-proxy/src/main.rs` | bin entry point of the ADR-0024 sidecar (clap wiring, `listen`), same category as the cloud `main.rs` |
 | `crates/aria-agent-tools/src/terminal.rs` (`pty`) | optional `pty` provider needs a real terminal device; `scripts/coverage.sh` excludes this file so enabling the feature cannot make the gate depend on a TTY. The default build keeps `pty` off. |
 | `crates/aria-agent-dsh/src/transport.rs` | child-process plumbing: piped stdio "unavailable" is unreachable with `Stdio::piped`, and write/flush/read `EIO` plus `start_kill`/`try_wait` failures cannot be produced hermetically. Exercised end-to-end by `just dsh-smoke` (scripted child) and `just dsh-e2e` (real dsh). |
 

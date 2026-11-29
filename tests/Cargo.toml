@@ -17,6 +17,11 @@ path = "integration.rs"
 name = "e2e_http"
 path = "e2e_http.rs"
 
+# Document/code drift guards (requirements §1/§6, docs/coverage.md).
+[[test]]
+name = "conventions"
+path = "conventions.rs"
+
 [dev-dependencies]
 aria-agent-memo.workspace = true
 aria-agent-sandbox.workspace = true
