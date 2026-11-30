@@ -72,6 +72,20 @@ pub struct GovernanceConfig {
 impl GovernanceConfig {
     /// Build from the single source of defaults, then apply env overrides.
     pub fn from_agent_config(cfg: &AgentConfig) -> Result<Self, CoreError> {
+        Self::from_env_reader(cfg, env_non_empty)
+    }
+
+    /// [`Self::from_agent_config`] with an injected environment reader.
+    ///
+    /// One deployment must have **one** env view: the control plane passes the
+    /// same getter it uses for every other knob, so the bootstrap egress policy
+    /// handed to the egress sidecar cannot come from a second parse of
+    /// `AGENT_EGRESS_*` (ADR-0025). Tests inject a map instead of mutating the
+    /// process environment.
+    pub fn from_env_reader(
+        cfg: &AgentConfig,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, CoreError> {
         cfg.validate_governance()?;
         let mut resolved = Self {
             egress: cfg.egress_policy()?,
@@ -91,18 +105,15 @@ impl GovernanceConfig {
             rotate_after_secs: cfg.credential_rotate_secs,
             env_overrides: Vec::new(),
         };
-        resolved.apply_env();
+        resolved.apply_from(&get);
         resolved.validate()?;
         Ok(resolved)
     }
 
-    fn apply_env(&mut self) {
-        self.apply_from(env_non_empty);
-    }
-
-    /// Testable half of [`Self::apply_env`]: `get` returns a trimmed, non-empty
-    /// value, or `None` when unset. Keeping it injected means the tests do not
-    /// have to mutate process-global state.
+    /// The env-override half of [`Self::from_env_reader`]: `get` returns a
+    /// trimmed, non-empty value, or `None` when unset. Keeping it injected means
+    /// neither the tests nor the control plane's second consumer has to mutate
+    /// process-global state.
     fn apply_from(&mut self, get: impl Fn(&str) -> Option<String>) {
         if let Some(raw) = get("AGENT_EGRESS_MODE") {
             if let Some(mode) = EgressMode::parse(&raw) {
@@ -581,6 +592,29 @@ mod tests {
             err.to_string().contains("invalid governance environment"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn the_injected_env_reader_is_the_whole_env_view() {
+        let c = cfg();
+        let values = std::collections::HashMap::from([
+            ("AGENT_EGRESS_MODE", "allowlist"),
+            ("AGENT_EGRESS_ALLOW", "example.com"),
+        ]);
+        let resolved =
+            GovernanceConfig::from_env_reader(&c, |key| values.get(key).map(|v| v.to_string()))
+                .expect("overrides from the injected reader resolve");
+        assert_eq!(resolved.egress.mode, EgressMode::Allowlist);
+        assert!(resolved.egress.decide("example.com").is_allowed());
+        assert!(resolved.describe().contains("AGENT_EGRESS_ALLOW"));
+
+        // A bad value fails closed through the same reader, with no process
+        // environment involved (the control plane's second consumer relies on
+        // exactly this).
+        let bad = std::collections::HashMap::from([("AGENT_EGRESS_ALLOW", "https://a.com")]);
+        let err = GovernanceConfig::from_env_reader(&c, |key| bad.get(key).map(|v| v.to_string()))
+            .expect_err("an unparsable host list is a configuration error");
+        assert!(err.to_string().contains("AGENT_EGRESS_ALLOW"), "{err}");
     }
 
     #[test]

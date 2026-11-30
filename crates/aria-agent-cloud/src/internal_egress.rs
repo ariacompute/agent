@@ -16,6 +16,7 @@
 use crate::governance::GovernanceStore;
 use crate::{AppError, AppResult};
 use agent_core::seams::{AuditEvent, CredentialsSeam, EgressPolicy, SecretStub};
+use agent_core::AgentConfig;
 use agent_sandbox::{DockerSandbox, EgressConfig, EgressNetwork, PeerIdentity, SandboxError};
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -134,6 +135,11 @@ impl PeerLookup for PeerIndex {
 pub struct InternalEgressState {
     pub token: String,
     pub store: Arc<dyn GovernanceStore>,
+    /// The policy for a tenant that has no stored row yet: the deployment's
+    /// `AGENT_EGRESS_*` values (ADR-0025). Same fallback `build_agent` applies,
+    /// so the sidecar and the in-process tools cannot disagree about a tenant
+    /// with no row (v11 F1).
+    pub bootstrap: EgressPolicy,
     pub credentials: Option<Arc<dyn CredentialsSeam>>,
     pub peers: Arc<dyn PeerLookup>,
 }
@@ -278,9 +284,27 @@ fn state_from(get: &dyn Fn(&str) -> Option<String>) -> Option<InternalEgressStat
     Some(InternalEgressState {
         token,
         store: crate::governance::global_store(),
+        bootstrap: bootstrap_policy(get),
         credentials: crate::governance::credentials_from_env(),
         peers,
     })
+}
+
+/// The policy a tenant with no stored row falls back to: the deployment's egress
+/// configuration plus its `AGENT_EGRESS_*` overrides. Parsed through the **same**
+/// reader the request path uses (`state_from`'s getter), never a second scan of
+/// the process environment.
+///
+/// An invalid override is a configuration error; the sidecar then fails closed
+/// (`deny_all`) and says so, rather than serving a half-applied allowlist.
+fn bootstrap_policy(get: &dyn Fn(&str) -> Option<String>) -> EgressPolicy {
+    match agent_governance::GovernanceConfig::from_env_reader(&AgentConfig::default(), get) {
+        Ok(config) => config.egress,
+        Err(error) => {
+            tracing::warn!(error = %error, "egress bootstrap policy is invalid; the sidecar falls back to deny_all");
+            EgressPolicy::deny_all()
+        }
+    }
 }
 
 /// Mount only when network enforcement is on; otherwise the proxy has nothing to
@@ -385,7 +409,13 @@ pub async fn policy(
 ) -> AppResult<Json<EgressPolicy>> {
     authorise(&headers, &state)?;
     bind_principal(&state, &body.principal_id, &body.peer_ip).await?;
-    Ok(Json(state.store.policy(&body.principal_id).await?))
+    // A stored row (including a stored `deny_all`) wins; otherwise the env
+    // bootstrap is the deployment's answer for this tenant (ADR-0025).
+    let policy = match state.store.stored_policy(&body.principal_id).await? {
+        Some(stored) => stored,
+        None => state.bootstrap.clone(),
+    };
+    Ok(Json(policy))
 }
 
 pub async fn stubs(
@@ -602,9 +632,18 @@ mod tests {
     }
 
     async fn state(peers: Option<PeerIdentity>, credentials: bool) -> InternalEgressState {
+        state_with(peers, credentials, EgressPolicy::deny_all())
+    }
+
+    fn state_with(
+        peers: Option<PeerIdentity>,
+        credentials: bool,
+        bootstrap: EgressPolicy,
+    ) -> InternalEgressState {
         InternalEgressState {
             token: "tok".into(),
             store: Arc::new(MemoryGovernanceStore::new()),
+            bootstrap,
             credentials: if credentials {
                 Some(Arc::new(OneSecret))
             } else {
@@ -691,6 +730,65 @@ mod tests {
             .await,
             Err(AppError::Forbidden(_))
         ));
+    }
+
+    /// v11 F1: a tenant with no stored row must read the deployment's
+    /// `AGENT_EGRESS_*` policy, not `deny_all`; a stored row still wins.
+    #[tokio::test]
+    async fn a_tenant_without_a_row_reads_the_env_bootstrap_policy() {
+        use agent_core::seams::HostPattern;
+
+        let bootstrap = EgressPolicy::new(
+            1,
+            EgressMode::Allowlist,
+            vec![HostPattern::parse("example.com").unwrap()],
+            Vec::new(),
+        );
+        let state = state_with(Some(identity("tenant-a")), false, bootstrap);
+        let body = || PrincipalBody {
+            principal_id: "tenant-a".into(),
+            peer_ip: "10.0.0.5".into(),
+        };
+        let read = policy(State(state.clone()), headers("tok"), Json(body()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(read.mode, EgressMode::Allowlist, "no row → env bootstrap");
+        assert!(read.decide("example.com").is_allowed());
+
+        // A stored row (even a stored deny_all) is authoritative.
+        state
+            .store
+            .replace_policy("tenant-a", None, EgressPolicy::deny_all())
+            .await
+            .unwrap();
+        let stored = policy(State(state), headers("tok"), Json(body()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(stored.mode, EgressMode::DenyAll, "a row always wins");
+    }
+
+    #[test]
+    fn an_invalid_bootstrap_override_fails_closed() {
+        let map = std::collections::HashMap::from([("AGENT_EGRESS_ALLOW", "https://a.com")]);
+        let bootstrap = bootstrap_policy(&|key| map.get(key).map(|v| v.to_string()));
+        assert_eq!(
+            bootstrap.mode,
+            EgressMode::DenyAll,
+            "an unparsable allowlist must not become an open policy"
+        );
+    }
+
+    #[test]
+    fn the_bootstrap_policy_reads_the_same_overrides_as_the_request_path() {
+        let map = std::collections::HashMap::from([
+            ("AGENT_EGRESS_MODE", "allowlist"),
+            ("AGENT_EGRESS_ALLOW", "example.com"),
+        ]);
+        let bootstrap = bootstrap_policy(&|key| map.get(key).map(|v| v.to_string()));
+        assert_eq!(bootstrap.mode, EgressMode::Allowlist);
+        assert!(bootstrap.decide("example.com").is_allowed());
     }
 
     #[tokio::test]

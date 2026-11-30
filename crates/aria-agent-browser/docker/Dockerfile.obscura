@@ -8,6 +8,7 @@ FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_TAG}-noble
 
 WORKDIR /runner
 COPY runner.mjs /runner/runner.mjs
+COPY address-rules.json /runner/address-rules.json
 
 ENV STEALTH_PATCH_URL=
 RUN if [ -n "$STEALTH_PATCH_URL" ]; then \

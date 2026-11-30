@@ -12,6 +12,7 @@ ARG ENGINE=chromium
 
 WORKDIR /runner
 COPY runner.mjs /runner/runner.mjs
+COPY address-rules.json /runner/address-rules.json
 
 # camoufox support (firefox-based anti-detect) — optional, falls back to firefox.
 RUN if [ "$ENGINE" = "camoufox" ]; then \

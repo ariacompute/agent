@@ -3042,6 +3042,68 @@ async fn cloud_builds_agents_with_the_web_family() {
     assert!(names.contains(&"web_fetch"), "{names:?}");
 }
 
+/// v11 F1: a tenant with **no** stored row must keep the `AGENT_EGRESS_*`
+/// policy resolved at assembly. v10 seeded `deny_all` over it, which made the
+/// documented env path unreachable — this test is the regression guard.
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn an_env_bootstrap_policy_serves_the_web_family_without_a_stored_row() {
+    use agent_core::seams::{EgressMode, EgressPolicy};
+
+    let _env = env_admin().await;
+    let h = harness();
+    let principal = Principal::admin();
+    assert!(
+        h.state
+            .governance
+            .stored_policy(&principal.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the harness starts with no stored row"
+    );
+
+    let mut cfg = crate::app::agent_config("webby", "look things up", "sess-bootstrap");
+    cfg.egress_mode = "allowlist".into();
+    cfg.egress_allow = vec!["example.com".into()];
+    let agent = crate::app::build_agent_with_config(&h.state, cfg.clone(), &principal)
+        .await
+        .expect("agent");
+    let names: Vec<&str> = agent.tools().iter().map(|t| t.name.as_str()).collect();
+    assert!(names.contains(&"web_fetch"), "{names:?}");
+    assert!(names.contains(&"web_search"), "{names:?}");
+    assert!(
+        h.state
+            .governance
+            .stored_policy(&principal.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "building an agent must not write a policy row"
+    );
+
+    // A stored row is still authoritative: a stored deny_all removes the family
+    // even though the env bootstrap would serve it.
+    h.state
+        .governance
+        .replace_policy(&principal.id, None, EgressPolicy::deny_all())
+        .await
+        .expect("tenant deny_all");
+    let stored = h
+        .state
+        .governance
+        .stored_policy(&principal.id)
+        .await
+        .unwrap();
+    assert_eq!(stored.unwrap().mode, EgressMode::DenyAll);
+    let agent = crate::app::build_agent_with_config(&h.state, cfg, &principal)
+        .await
+        .expect("agent");
+    let names: Vec<&str> = agent.tools().iter().map(|t| t.name.as_str()).collect();
+    assert!(!names.contains(&"web_fetch"), "{names:?}");
+    assert!(!names.contains(&"web_search"), "{names:?}");
+}
+
 /// v10 F5: tightening `/v1/governance/policy` at runtime must reach the next
 /// agent's `web_*` family, not just the egress proxy's decision.
 #[cfg(feature = "web")]

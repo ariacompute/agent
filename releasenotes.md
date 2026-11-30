@@ -1,5 +1,42 @@
 # Release notes
 
+## The env egress path works again, and the browser runner must prove its protocol
+
+Two halves of the previous round were still open. The documented `AGENT_EGRESS_*` path was
+dead: a tenant with no stored policy row had `deny_all` seeded over the env policy, so
+"add your hosts here" did nothing. And the browser re-check was only as good as the runner
+inside the image — which no test, no CI build and no version field could vouch for. Both are
+closed here; image *building* in CI stays out of scope, the handshake makes a stale image
+loud instead of silent.
+
+### Highlights
+
+- **No row means the env policy** — `GovernanceStore::stored_policy()` distinguishes "no
+  row" from "a stored `deny_all`". `build_agent` seeds only when a row exists,
+  `/internal/egress/policy` applies the same bootstrap (shared env reader, invalid override
+  fails closed), and the startup log names the source (`tenant_store` / `env_bootstrap`).
+  `GET /v1/governance/policy` still reports the stored row, because its revision is what a
+  guarded `PATCH` must echo.
+- **The runner protocol is versioned** — every answer carries `protocol`; a `version`
+  handshake runs **before the first op** and every response is re-checked. An image that
+  cannot prove `>= 1`, or a Playwright result without `data.url`, is refused with its
+  container destroyed instead of silently skipping the re-check. Errors name
+  `crates/aria-agent-browser/docker/`: rebuild images when you upgrade.
+- **`runner.mjs` can start at all** — it was a `.mjs` full of `require`, which `node`
+  refuses (`ReferenceError: require is not defined`). Rewritten as ESM with an
+  import-guarded entry point, so `node --test` can exercise its helpers. `runNative` no
+  longer interpolates a model-supplied URL into a shell command (`execFileSync` argv).
+- **One address rule** — `docker/address-rules.json` is the only table (v4 CIDR denies plus
+  the v6 loopback / unspecified / unique-local / link-local set, with an IPv4-mapped fold
+  that reproduces `Ipv6Addr::to_ipv4`); the runner uses `net.BlockList` and implements no
+  address logic of its own. One corpus is asserted from both sides by
+  `tests/runner_rules.rs` (cargo) and `docker/runner.test.mjs` (`just runner-test`, CI job
+  `browser-runner`), so the 7-of-30 divergences cannot come back.
+- **The `evaluate` guard is documented as an early failure** — `location['href']`,
+  `window['open']`, `eval("loc"+"ation…")` pass it by design. The boundaries are the
+  navigate gate, the runner's post-op URL re-check (now guaranteed by the protocol) and the
+  control-plane re-check; never grow the lexical list expecting a boundary (ADR-0012).
+
 ## The outbound gate judges the address, and every listed tool can be served
 
 The SSRF gate used to be a spelling check: `is_public_url` refused `http://127.0.0.1/` but
@@ -22,8 +59,10 @@ second pass so the feature-gated half is measured instead of assumed.
   and *which* URL was refused. `Display` alone stops at
   `error following redirect for url (…)`, which is the shape the old test was asserting.
 - **`web_*` is offered only when a fetch can succeed** — `app.rs::web_family_is_servable`
-  reads the *resolved* egress policy (so `AGENT_EGRESS_MODE` / `_ALLOW` / `_DENY` count):
-  `deny_all` registers nothing, `allowlist` needs at least one entry, `denylist` is
+  reads the policy **in force**: the tenant row when one exists, otherwise the
+  `AGENT_EGRESS_*` bootstrap (v11 F1 — the env path was unreachable when this note was
+  first written): `deny_all` registers nothing, `allowlist` needs at least one public-spelling
+  entry, `denylist` is
   registered. Registering opens no egress by itself; every call still goes through the policy,
   and `web_search` stays unavailable until `ARIA_WEB_SEARCH_URL` is set.
 - **`browser_*` is servable on every sandbox provider** — the browser container always comes
@@ -31,10 +70,12 @@ second pass so the feature-gated half is measured instead of assumed.
   agent's *shell* sandbox. The `BrowserToolHandler` is injected for docker / kata / cube /
   browser alike, which makes the table and the handlers agree (ADR-0016 §4); `browser` stays
   a valid value for compatibility but no longer gates the family.
-- **`browser_navigate` accepts public `http(s)` targets only** — the spelling gate runs in
-  `BrowserSandbox::navigate` before the container is spawned, so `browser_extract` cannot
-  read an internal page back to the model. Name resolution happens *inside* the container,
-  so that half remains the governed sandbox network's job (ADR-0024 / ADR-0025).
+- **`browser_navigate` accepts public `http(s)` targets only** — both halves run in
+  `BrowserSandbox::navigate` before the container is spawned: the spelling gate and the
+  address the name resolves to (`ensure_public_resolution`, shared with `web_fetch`), so
+  `browser_extract` cannot read an internal page back to the model. Name resolution moved
+  **into the control plane** in the next round; the governed sandbox network remains a third
+  layer (ADR-0024 / ADR-0025).
 - **`--all-features` is part of the gate** — `just check` and the Linux CI job run
   `cargo test --workspace --all-features`. The `pty` test that asserted the feature-off error
   shape is now `#[cfg(not(feature = "pty"))]`; before, it failed only outside the gate, where

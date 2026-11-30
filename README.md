@@ -630,8 +630,17 @@ implicit navigation from `browser_evaluate` / `click` / `fill` — and reports t
 URL back for a second control-plane check, so `browser_extract` cannot read an
 internal page back to the model. A DNS rebind between the pre-spawn check and the
 container's own resolution is not eliminated; the governed sandbox network stays
-a third layer. Browser images must be rebuilt from
-`crates/aria-agent-browser/docker/` for the runner-side check to be active.
+a third layer.
+
+The runner protocol is **versioned**: every answer carries `protocol`, the control
+plane performs a `version` handshake before the first op and re-checks the field
+on every response. An image that cannot prove a protocol this build executes (or a
+Playwright result without `data.url`) is **refused and its container destroyed**
+instead of silently skipping the re-check — rebuild browser images from
+`crates/aria-agent-browser/docker/` when you upgrade (the error says so). The
+container's address rule is one table, `docker/address-rules.json`, pinned from
+both sides by `tests/runner_rules.rs` (cargo) and `docker/runner.test.mjs`
+(`just runner-test`).
 
 The family is available on **every** sandbox provider, not just `browser`: the
 browser container always comes from the Docker backend, while
@@ -1382,6 +1391,11 @@ scripts/check-emudhra.sh /etc/ssl/certs/ca-certificates.crt
 Every outbound request crosses one boundary that decides, substitutes and records.
 Defaults are closed and come from `AgentConfig` only, so a CLI and a
 cloud deployment cannot disagree about what the default is.
+
+In the cloud a **tenant policy row** (`PUT /v1/governance/policy`) is authoritative
+once it exists — including a stored `deny_all`. A tenant with **no row** keeps the
+`AGENT_EGRESS_*` policy below, and the egress sidecar applies the same fallback, so
+adding a host here is enough to open the family for a fresh tenant (v11 F1).
 
 | Variable | Default | Meaning |
 |---|---|---|

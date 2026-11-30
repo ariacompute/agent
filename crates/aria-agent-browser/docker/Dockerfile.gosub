@@ -13,4 +13,5 @@ WORKDIR /opt/gosub
 RUN echo "build gosub here or COPY a prebuilt gosub binary into PATH" > /opt/gosub/README
 
 COPY runner.mjs /runner/runner.mjs
+COPY address-rules.json /runner/address-rules.json
 ENTRYPOINT ["sleep", "infinity"]

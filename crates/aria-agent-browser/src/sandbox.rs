@@ -24,10 +24,17 @@ pub const RUNNER_PATH: &str = "/runner/runner.mjs";
 /// Keep the browser container alive between operations.
 const KEEPALIVE_CMD: &[&str] = &["sleep", "infinity"];
 
-/// A conservative backstop for `browser_evaluate`: a JS string that writes a
-/// location or opens a window is a URL-carrying channel the navigate gate
-/// cannot see (v10 F2). The runner still checks the actual URL after every op;
-/// this refuses the obvious form before the container is touched.
+/// A conservative **early failure** for `browser_evaluate`: a JS string that
+/// writes a location or opens a window is a URL-carrying channel the navigate
+/// gate cannot see (v10 F2).
+///
+/// This is an optimisation, **not** a security boundary: `location['href']`,
+/// `window['open']`, `eval("loc"+"ation…")` and `innerHTML` injection all pass
+/// this lexical check. The boundaries that hold are (1) the spelling +
+/// resolution gate at navigate time, (2) [`check_runner_protocol`]'s runner,
+/// which re-checks the page after every op, and (3) the same re-check on this
+/// side in [`BrowserSandbox::op`]. Do not add more needles here expecting one
+/// to become a boundary — see ADR-0012 §"the evaluate backstop".
 fn contains_navigation_write(js: &str) -> bool {
     let compact: String = js
         .to_ascii_lowercase()
@@ -45,6 +52,30 @@ fn contains_navigation_write(js: &str) -> bool {
     ]
     .iter()
     .any(|needle| compact.contains(needle))
+}
+
+/// Enforce [`RUNNER_PROTOCOL_MIN`] on a response.
+///
+/// A missing version is the shape a pre-versioning image produces; an older one
+/// is a downgraded runner. Both are refused with the rebuild instruction,
+/// because a runner that cannot prove its protocol also cannot be trusted to
+/// report the page it ended on (v11 F2).
+fn check_runner_protocol(reported: Option<u32>, kind: BrowserKind) -> Result<(), BrowserError> {
+    match reported {
+        Some(version) if version >= RUNNER_PROTOCOL_MIN => Ok(()),
+        other => {
+            let found = other
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".into());
+            Err(BrowserError::Protocol(format!(
+                "the `{}` runner reports protocol {found}; this build executes protocol \
+                 {RUNNER_PROTOCOL_MIN} or newer. Rebuild the image from \
+                 crates/aria-agent-browser/docker/ (older images omit the page URL, so their \
+                 results cannot be re-checked).",
+                kind.as_str()
+            )))
+        }
+    }
 }
 
 /// An address lookup, injected so tests can answer without touching DNS.
@@ -176,7 +207,14 @@ impl BrowserSandbox {
         Ok(handle)
     }
 
-    /// Spawn a fresh browser container from the active image.
+    /// Spawn a fresh browser container from the active image, then prove the
+    /// runner inside it speaks a protocol this build may execute.
+    ///
+    /// The probe runs **before any op**, so an image built before the version
+    /// existed is refused while nothing has been navigated to yet — a stale
+    /// runner's `url`-less results would otherwise be impossible to re-check
+    /// (v11 F2). A failed probe tears the container down; it must never be
+    /// reused.
     async fn spawn_browser(&self) -> Result<SandboxHandle, BrowserError> {
         let spec = ExecSpec {
             image: Some(self.image()),
@@ -194,10 +232,64 @@ impl BrowserSandbox {
             hardening: agent_sandbox::SandboxHardening::default(),
             resources: None,
         };
-        self.inner
+        let handle = self
+            .inner
             .spawn(&spec)
             .await
-            .map_err(|e| BrowserError::Spawn(e.to_string()))
+            .map_err(|e| BrowserError::Spawn(e.to_string()))?;
+        match self.handshake(&handle).await {
+            Ok(()) => Ok(handle),
+            Err(error) => {
+                let _ = self.inner.destroy(handle).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Ask the runner which protocol it speaks. [`Self::execute`] enforces the
+    /// same rule on the answer, so a runner that lies about the handshake is
+    /// still caught per result.
+    async fn handshake(&self, handle: &SandboxHandle) -> Result<(), BrowserError> {
+        let req = BrowserRequest {
+            engine: self.kind(),
+            op: BrowserOp::Version {},
+        };
+        let res = self.execute(handle, &req).await?;
+        if !res.ok {
+            return Err(BrowserError::Protocol(format!(
+                "the `{}` runner refused the version probe: {} — rebuild the image from \
+                 crates/aria-agent-browser/docker/",
+                self.kind().as_str(),
+                res.error.unwrap_or_else(|| "no reason given".into())
+            )));
+        }
+        Ok(())
+    }
+
+    /// Send one request and parse the answer, enforcing the protocol version on
+    /// every response (not just the handshake).
+    async fn execute(
+        &self,
+        handle: &SandboxHandle,
+        req: &BrowserRequest,
+    ) -> Result<BrowserResponse, BrowserError> {
+        let json = serde_json::to_string(req)?;
+        let cmd = vec!["node".to_string(), RUNNER_PATH.to_string(), json];
+        let out: ExecOutput = self
+            .inner
+            .exec(handle, &cmd)
+            .await
+            .map_err(|e| BrowserError::Exec(e.to_string()))?;
+        if out.exit_code != 0 {
+            return Err(BrowserError::Exec(format!(
+                "runner exited {}: {}",
+                out.exit_code,
+                out.stderr.trim()
+            )));
+        }
+        let res: BrowserResponse = serde_json::from_str(&out.stdout).map_err(BrowserError::Json)?;
+        check_runner_protocol(res.protocol, self.kind())?;
+        Ok(res)
     }
 
     /// Tear down the active browser container (if any).
@@ -215,21 +307,7 @@ impl BrowserSandbox {
             engine: self.kind(),
             op,
         };
-        let json = serde_json::to_string(&req)?;
-        let cmd = vec!["node".to_string(), RUNNER_PATH.to_string(), json];
-        let out: ExecOutput = self
-            .inner
-            .exec(&handle, &cmd)
-            .await
-            .map_err(|e| BrowserError::Exec(e.to_string()))?;
-        if out.exit_code != 0 {
-            return Err(BrowserError::Exec(format!(
-                "runner exited {}: {}",
-                out.exit_code,
-                out.stderr.trim()
-            )));
-        }
-        let res: BrowserResponse = serde_json::from_str(&out.stdout).map_err(BrowserError::Json)?;
+        let res = self.execute(&handle, &req).await?;
         if !res.ok {
             let reason = res.error.unwrap_or_else(|| "unknown browser error".into());
             if reason.to_ascii_lowercase().contains("unsupported") {
@@ -243,14 +321,28 @@ impl BrowserSandbox {
         // The runner reports the page it actually ended on after every op. If
         // that URL is non-public, the op reached an internal page through a
         // click / evaluate / fill and its content must never reach the model.
-        // Older runner images omit `url`; a missing field stays compatible
-        // with the spelling + resolution checks at navigate time.
-        if let Some(url) = res.data.get("url").and_then(|v| v.as_str()) {
-            if !agent_core::seams::is_public_url(url) {
-                return Err(BrowserError::Engine(format!(
-                    "refusing a browser result from a non-public URL: {url}"
-                )));
+        //
+        // A Playwright-backed result **without** `url` is a protocol violation,
+        // not an old-but-compatible runner: the version handshake already proved
+        // the image is current, so the missing field means the re-check would be
+        // skipped — exactly the v10 F2 hole. Native engines (servo / gosub) keep
+        // no page across calls and are exempt.
+        match res.data.get("url").and_then(|v| v.as_str()) {
+            Some(url) => {
+                if !agent_core::seams::is_public_url(url) {
+                    return Err(BrowserError::Engine(format!(
+                        "refusing a browser result from a non-public URL: {url}"
+                    )));
+                }
             }
+            None if self.kind().is_playwright() => {
+                return Err(BrowserError::Protocol(format!(
+                    "the `{}` runner returned a result without `url`; the page cannot be \
+                     re-checked, so the result is refused",
+                    self.kind().as_str()
+                )))
+            }
+            None => {}
         }
         Ok(BrowserResult {
             ok: true,

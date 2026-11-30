@@ -21,7 +21,7 @@ mod tools;
 
 pub use engine::{
     BrowserCatalog, BrowserEngine, BrowserError, BrowserKind, BrowserOp, BrowserRequest,
-    BrowserResponse, BrowserResult, BrowserSpec,
+    BrowserResponse, BrowserResult, BrowserSpec, RUNNER_PROTOCOL_MIN,
 };
 pub use sandbox::{ensure_public_resolution, BrowserSandbox, Lookup};
 pub use tools::{browser_tools, BrowserToolHandler};

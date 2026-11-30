@@ -42,6 +42,26 @@ impl FakeSandbox {
     fn spawns(&self) -> Arc<AtomicUsize> {
         self.calls.clone()
     }
+
+    /// The JSON a compliant runner would print: the fixture plus the protocol
+    /// version, and a page URL when the fixture is a success without one (a
+    /// Playwright success that omits `url` is refused by the sandbox).
+    fn payload(&self) -> String {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&self.response) else {
+            return self.response.clone();
+        };
+        if let Some(object) = value.as_object_mut() {
+            object.insert("protocol".into(), agent_browser::RUNNER_PROTOCOL_MIN.into());
+            let ok = object.get("ok").and_then(|v| v.as_bool()) == Some(true);
+            if ok {
+                if let Some(data) = object.get_mut("data").and_then(|d| d.as_object_mut()) {
+                    data.entry("url")
+                        .or_insert_with(|| json!("https://example.com/"));
+                }
+            }
+        }
+        value.to_string()
+    }
 }
 
 #[async_trait::async_trait]
@@ -57,11 +77,22 @@ impl Sandbox for FakeSandbox {
     async fn exec(
         &self,
         _handle: &SandboxHandle,
-        _cmd: &[String],
+        cmd: &[String],
     ) -> Result<ExecOutput, SandboxError> {
+        let asks_for_version = cmd.iter().any(|arg| arg.contains(r#""op":"version""#));
+        let stdout = if asks_for_version {
+            json!({
+                "ok": true,
+                "data": {},
+                "protocol": agent_browser::RUNNER_PROTOCOL_MIN,
+            })
+            .to_string()
+        } else {
+            self.payload()
+        };
         Ok(ExecOutput {
             exit_code: 0,
-            stdout: self.response.clone(),
+            stdout,
             stderr: String::new(),
         })
     }

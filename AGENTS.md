@@ -110,9 +110,13 @@ kept as an explicit `native` fallback (ADR-0019).
    place defaults are defined — env vars (`AGENT_EGRESS_*`, ...) may override a
    value but never introduce a different default, and the resolved values are
    logged at startup. In the cloud the **tenant governance store is
-   authoritative**: `build_agent` seeds from it with `PolicyStore::seed` (keeping
-   its revision), so `/v1/governance/policy` tightening reaches `web_*` on the
-   next agent; env values only bootstrap a tenant with no stored row (v10 F5).
+   authoritative once a row exists**: `build_agent` seeds from it with
+   `PolicyStore::seed` (keeping its revision), so `/v1/governance/policy`
+   tightening reaches `web_*` on the next agent. A tenant with **no row** keeps
+   the `AGENT_EGRESS_*` policy — the fallback is implemented through
+   `GovernanceStore::stored_policy() -> None` (env bootstrap, v11 F1) and is
+   shared with `/internal/egress/policy`, so the sidecar and the in-process tools
+   agree. The startup log names the source (`tenant_store` / `env_bootstrap`).
    Policy mutations are revision-guarded: a stale write gets
    `409 Conflict`, never a last-writer-wins overwrite. `SandboxLifecycle` and task
    state are orthogonal — never report one as the other. Credential rotation has
@@ -129,7 +133,9 @@ kept as an explicit `native` fallback (ADR-0019).
    does not own the calling peer IP is rejected. Publish the sidecar port nowhere
    and do not route `/internal/egress/*` through nginx.
 6. **Tests.** `cargo test --workspace` must pass; JS SDK via `just sdk-js-test`
-   (`bun test`), Python SDK via `just sdk-py-test`. Cross-crate behavior belongs
+   (`bun test`), the browser runner via `just runner-test` (`node --test`, no
+   dependencies — CI job `browser-runner`), Python SDK via `just sdk-py-test`.
+   Cross-crate behavior belongs
    in `tests/`. DB-backed tests are gated on `DATABASE_URL` (skip when unset,
    never fabricate results). New features need normal + abnormal path coverage.
    **Negative IO assertions must not depend on DAC permissions**: root (a root
@@ -193,8 +199,17 @@ kept as an explicit `native` fallback (ADR-0019).
     URL spelling and the address it resolves to (injected `Lookup`, shared
     `PublicResolver` rule) before spawning; the runner re-checks the actual page
     URL after every op and reports it for a control-plane re-check, closing the
-    `browser_evaluate` / `click` / `fill` bypass. Native engines (servo, gosub)
-    gracefully degrade unsupported ops to `BrowserError::Unsupported`. See
+    `browser_evaluate` / `click` / `fill` bypass. The runner protocol is
+    **versioned** (`docker/runner.mjs` prints `protocol`, `RUNNER_PROTOCOL_MIN`
+    in `engine.rs` gates it): a `version` handshake runs before the first op and
+    every response is re-checked, so a stale image is refused instead of
+    silently skipping the re-check; a Playwright result without `data.url` is a
+    protocol violation. The container's address rule is one table
+    (`docker/address-rules.json`) with one corpus, asserted from both sides by
+    `tests/runner_rules.rs` (cargo) and `docker/runner.test.mjs`
+    (`just runner-test`). The lexical guard in `browser_evaluate` is an early
+    failure only — never grow it expecting a boundary. Native engines (servo,
+    gosub) gracefully degrade unsupported ops to `BrowserError::Unsupported`. See
     `docs/adr/0012-browser-sandbox.md`.
 13. **Memo is fully wired into the run loop.** The `aria-agent-memo` store is not
     just a recall/memorize backend — the agent (a) supplements vector `recall`
@@ -443,6 +458,7 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   exclusions in `docs/coverage.md` (CI job `coverage`)
 * `just cov` — report only (writes `lcov.info`)
 * `just sdk-js-test` / `just sdk-py-test` — SDK tests
+* `just runner-test` — browser runner unit tests (`node --test`, no deps)
 * `just ffi` — regenerate Swift/Kotlin bindings
 * `just cloud` — run the cloud service (needs Postgres **with pgvector**;
   `aria-agent serve` is the default subcommand). `aria-agent serve --port <n>`

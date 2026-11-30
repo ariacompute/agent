@@ -1132,6 +1132,9 @@ the tenant governance store becomes authoritative for `web_*`.
       and `evaluate` rejects obvious location / `window.open` writes. Images
       must be rebuilt from `docker/` for the runner half to be active; older
       images omit `url` and stay compatible with the control-plane checks.
+      *(v11 F2: "older images stay compatible" was the hole — a stale image
+      silently skipped the re-check. v11 adds the `protocol` handshake and
+      refuses such an image instead; see the v11 section below.)*
 - [x] **3 / F3 — servability asks about hosts.** `web_family_is_servable` now
       requires a public-spelling allowlist entry (wildcard base included)
       instead of counting entries. Cases for `localhost`, `127.0.0.1`, private
@@ -1146,6 +1149,9 @@ the tenant governance store becomes authoritative for `web_*`.
       governance store; `build_agent` seeds from it before deciding the `web_*`
       family. A runtime `deny_all` therefore removes the family on the next
       agent. `AGENT_EGRESS_*` now only bootstrap a tenant with no stored row.
+      *(v11 F1: the bootstrap fallback was **not** implemented here — v10 seeded
+      `deny_all` over the env policy for every tenant without a row. See the v11
+      section below.)*
 - [x] **6 / F6 — FFI docs match the client.** ADR-0013 §4 and the three FFI
       paragraphs in `task.md` describe the thin HTTP client, with no embedded
       runtime or SDK-side tool family; a conventions test pins the manifest's
@@ -1164,6 +1170,70 @@ failed**. `./scripts/coverage.sh` two passes green: both
 `lines included 38256/38256 (100.00%)`, **0** `LCOV_EXCL_LINE` opt-outs.
 `cargo build -p ariacompute-agent` + `cargo run -p aria-agent-ffigen` regenerate
 Swift/Kotlin with **0** binding diffs — the FFI surface is unchanged.
+
+## v11 review fixes (F1–F5)
+
+Following `agent-completeness-assessment-v11.md` (HEAD `3511da3`). The v10
+findings all held up, but two halves stayed open: the env egress path was dead
+(F1) and the browser re-check lived outside the deliverable (F2/F3). Doc sync
+(F4 of the *assessment's* list) and the `evaluate` boundary (F5) close the rest.
+Image **building** in CI stays out of scope by request — the protocol handshake
+is what makes a stale image loud instead of silent.
+
+- [x] **1 / F1 — the env bootstrap path is real.** `GovernanceStore` gains
+      `stored_policy()` (`None` = no row; `policy()` keeps returning `deny_all`
+      for a row-less tenant). `build_agent` seeds **only** when a row exists, so
+      a tenant with no row keeps the `AGENT_EGRESS_*` policy; the startup log
+      names the source (`tenant_store` / `env_bootstrap`).
+      `/internal/egress/policy` applies the same fallback through
+      `InternalEgressState::bootstrap`, computed with the *same* env reader
+      (`GovernanceConfig::from_env_reader`, new) instead of a second scan of the
+      process environment; an invalid override fails closed to `deny_all`.
+      End-to-end guard:
+      `an_env_bootstrap_policy_serves_the_web_family_without_a_stored_row`.
+- [x] **2 / F2 — the runner proves its protocol.** `RUNNER_PROTOCOL_MIN = 1`,
+      `BrowserOp::Version`, `BrowserResponse::protocol`,
+      `BrowserError::Protocol`. `BrowserSandbox::spawn_browser` runs the `version`
+      handshake **before the first op** and destroys the container on refusal;
+      `execute` re-checks every response. A Playwright success without `data.url`
+      is now a protocol violation (`if let Some(url)` no longer skips the
+      re-check); native engines stay exempt. `docker/runner.mjs` was rewritten as
+      real ESM — it used `require` in a `.mjs` file and could not start under
+      `node` at all — and answers `{"op":"version"}` without loading a browser.
+      `runNative` no longer builds a shell string from a model-supplied URL
+      (`execFileSync` argv; `nativeArgs` is unit-tested).
+- [x] **3 / F3 — one address rule.** `docker/address-rules.json` is the only
+      runtime source (CIDR denies mirroring `is_public_ip`, plus a
+      `fold_ipv4_mapped` that reproduces `Ipv6Addr::to_ipv4`); the runner uses
+      `net.BlockList` and implements no address logic. One corpus
+      (`docker/address-corpus.json`) is asserted from both sides:
+      `tests/runner_rules.rs` (Rust, table ⟺ `is_public_ip`, plus a per-CIDR
+      "must not cover public space" check and "every Dockerfile ships the table")
+      and `docker/runner.test.mjs`. The 7 divergences in the assessment go to 0;
+      alignment follows ADR-0028 §9's recorded terrain.
+- [x] **4 / F5 (assessment) — the coverage description was stale.**
+      `requirements.md` §9.1 says the second pass is workspace-wide with
+      `--features aria-agent-tools/web`, matching `scripts/coverage.sh` and
+      `docs/coverage.md`.
+- [x] **5 / F4 (assessment) — `browser_evaluate`'s lexical guard is named for
+      what it is.** ADR-0012 gains "Runner protocol", "One address rule" and
+      "The `evaluate` backstop is an early failure, not a boundary"; the
+      `contains_navigation_write` doc comment points there and says not to grow
+      the list expecting a boundary.
+
+Doc sync: ADR-0012, ADR-0025, `requirements.md` §4/§9.1, both READMEs,
+`AGENTS.md` rules 5b/6/12 and the command list, `justfile`, `ci.yml`
+(new `browser-runner` job, no image build), `docs/coverage.md` (new numbers).
+
+Gate on this tree: `cargo fmt --all -- --check` clean;
+`cargo clippy --workspace --all-targets -- -D warnings` and the `--all-features`
+variant both 0 warnings; `cargo test --workspace` **1473 passed / 0 failed**
+(v11 as assessed was 1455); `cargo test --workspace --all-features` **1474
+passed / 0 failed**; `cargo test -p agent-tests --test e2e_http` **22 / 22**;
+`node --test crates/aria-agent-browser/docker/runner.test.mjs` **11 / 11**.
+`./scripts/coverage.sh` two passes green: both
+`lines measured 38412/38425 (99.97%)`, **13** closing-delimiter artifacts,
+`lines included 38412/38412 (100.00%)`, **0** `LCOV_EXCL_LINE` opt-outs.
 
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process

@@ -132,7 +132,18 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   every browser op and reports it back for a second control-plane check, so an
   implicit navigation through `browser_evaluate` / `browser_click` /
   `browser_fill` cannot make `browser_extract` read an internal page (v10 F2).
-  A DNS rebind between the pre-spawn check and the container's own resolution
+  The runner protocol is **versioned**: `docker/runner.mjs` prints
+  `"protocol": 1` on every answer, `BrowserSandbox` sends a `version` handshake
+  before the first op and re-checks the field on every response, and a runner
+  that cannot prove `>= RUNNER_PROTOCOL_MIN` — or a Playwright-backed result
+  without `data.url` — is refused with its container destroyed, so an image
+  built before the re-check existed cannot silently skip it (v11 F2). The
+  address rule inside the container comes from one table,
+  `docker/address-rules.json`, pinned against `is_public_ip` and the runner's
+  matcher by `tests/runner_rules.rs` + `docker/runner.test.mjs` (v11 F3). The
+  lexical guard in `browser_evaluate` is an early failure only, not a boundary
+  (v11 F4, ADR-0012). A DNS rebind between the pre-spawn check and the
+  container's own resolution
   is not eliminated; the governed sandbox network (ADR-0024 / ADR-0025) remains
   a third layer. The family is **not tied to the provider**: the browser container
   always comes from the Docker backend, while `sandbox_provider` only picks the
@@ -219,9 +230,13 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   which are printed separately. CI runs it as a required job
   (`.github/workflows/ci.yml`, `coverage gate (no uncovered lines)`).
 * The gate runs **two passes**: the workspace under its default features, then
-  `cargo llvm-cov -p aria-agent-tools --features web`. The second pass exists
-  because feature-gated code is not compiled by the default set — "not measured"
-  must never look like "fully covered".
+  the workspace again with `aria-agent-tools/web` enabled
+  (`cargo llvm-cov --workspace --features aria-agent-tools/web`). The second pass
+  exists because feature-gated code is not compiled by the default set — "not
+  measured" must never look like "fully covered". It selects the **workspace**,
+  not a single package: enabling `tools/web` also enables
+  `aria-agent-core/dns-guard`, and a `-p` selection compiles that module without
+  reporting it (v9 F3, v11 F5).
 * The toolchain is pinned by `rust-toolchain.toml` (`channel = "stable"`), and
   `scripts/coverage.sh` refuses to run with `cargo-llvm-cov < 0.9.0` (Rust 1.100
   moved build artifacts out of `target/debug/deps`; older releases fail at report

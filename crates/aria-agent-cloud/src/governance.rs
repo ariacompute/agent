@@ -29,7 +29,25 @@ use tokio::sync::Mutex;
 /// Persistence for governance state. One implementation per deployment.
 #[async_trait::async_trait]
 pub trait GovernanceStore: Send + Sync {
-    async fn policy(&self, principal_id: &str) -> AppResult<EgressPolicy>;
+    /// The tenant's stored policy, or `None` when it has no row yet.
+    ///
+    /// The distinction is the whole point of ADR-0025's bootstrap rule: a row
+    /// is authoritative (including a stored `deny_all`), while **no row** means
+    /// the deployment's `AGENT_EGRESS_*` policy is still the answer. Returning
+    /// `deny_all` for "no row" made the documented env path unreachable (v11 F1),
+    /// so the absence is now visible to both consumers — `build_agent` and
+    /// `/internal/egress/policy`.
+    async fn stored_policy(&self, principal_id: &str) -> AppResult<Option<EgressPolicy>>;
+
+    /// The policy alone, for callers that only need a decision. A tenant with no
+    /// stored row reads as `deny_all`; use [`Self::stored_policy`] when the
+    /// bootstrap fallback matters.
+    async fn policy(&self, principal_id: &str) -> AppResult<EgressPolicy> {
+        Ok(self
+            .stored_policy(principal_id)
+            .await?
+            .unwrap_or_else(EgressPolicy::deny_all))
+    }
 
     /// Replace the policy, guarded by `expected_revision` (`None` = create only).
     async fn replace_policy(
@@ -76,14 +94,8 @@ impl MemoryGovernanceStore {
 
 #[async_trait::async_trait]
 impl GovernanceStore for MemoryGovernanceStore {
-    async fn policy(&self, principal_id: &str) -> AppResult<EgressPolicy> {
-        Ok(self
-            .policies
-            .lock()
-            .await
-            .get(principal_id)
-            .cloned()
-            .unwrap_or_else(EgressPolicy::deny_all))
+    async fn stored_policy(&self, principal_id: &str) -> AppResult<Option<EgressPolicy>> {
+        Ok(self.policies.lock().await.get(principal_id).cloned())
     }
 
     async fn replace_policy(
@@ -1467,6 +1479,44 @@ mod tests {
         assert_eq!(
             global_store().policy("x").await.unwrap().mode,
             EgressMode::DenyAll
+        );
+    }
+
+    /// v11 F1: "no row" must be distinguishable from "a stored deny_all", or the
+    /// env bootstrap can never apply. `policy()` keeps the old deny_all answer
+    /// for callers that only need a decision.
+    #[tokio::test]
+    async fn a_missing_row_is_not_the_same_as_a_stored_deny_all() {
+        use agent_core::seams::{EgressMode, EgressPolicy, HostPattern};
+
+        let store = MemoryGovernanceStore::new();
+        assert!(store.stored_policy("tenant").await.unwrap().is_none());
+        assert_eq!(
+            store.policy("tenant").await.unwrap().mode,
+            EgressMode::DenyAll
+        );
+
+        let row = store
+            .replace_policy(
+                "tenant",
+                None,
+                EgressPolicy::new(
+                    0,
+                    EgressMode::Allowlist,
+                    vec![HostPattern::parse("example.com").unwrap()],
+                    Vec::new(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.stored_policy("tenant").await.unwrap().unwrap(),
+            row,
+            "a row keeps its revision and contents"
+        );
+        assert_eq!(
+            store.policy("tenant").await.unwrap().mode,
+            EgressMode::Allowlist
         );
     }
 

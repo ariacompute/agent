@@ -91,6 +91,10 @@ pub enum BrowserError {
     Json(#[from] serde_json::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// The runner could not prove a protocol this build may execute, or it
+    /// produced a result the control plane cannot re-check.
+    #[error("browser runner protocol: {0}")]
+    Protocol(String),
 }
 
 /// A structured result returned by a browser operation. `data` carries the
@@ -130,17 +134,39 @@ impl BrowserResult {
     }
 }
 
+/// The oldest `runner.mjs` protocol this control plane will execute.
+///
+/// Protocol 1 is the first versioned runner: every response carries
+/// `"protocol": 1` and every success from a Playwright-backed engine carries
+/// `data.url`, the page the op actually ended on. An image built before that
+/// reports no protocol and omits `url` — its results cannot be re-checked, so
+/// the sandbox refuses it instead of handing an unverified page to the model
+/// (v11 F2). Bump this when a breaking change makes old results unsafe.
+pub const RUNNER_PROTOCOL_MIN: u32 = 1;
+
 /// A single browser operation. Serialized as the `op` field of [`BrowserRequest`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BrowserOp {
-    Navigate { url: String },
+    Navigate {
+        url: String,
+    },
     Extract {},
-    Click { selector: String },
-    Fill { selector: String, text: String },
+    Click {
+        selector: String,
+    },
+    Fill {
+        selector: String,
+        text: String,
+    },
     Screenshot {},
-    Evaluate { js: String },
+    Evaluate {
+        js: String,
+    },
     SolveCaptcha {},
+    /// Handshake: the runner answers with its protocol version and touches no
+    /// browser. Sent once per container, before the first real op.
+    Version {},
 }
 
 /// The request envelope the runner receives as its first CLI argument.
@@ -159,6 +185,10 @@ pub struct BrowserResponse {
     pub data: serde_json::Value,
     #[serde(default)]
     pub error: Option<String>,
+    /// Which `runner.mjs` protocol produced this line. `None` means the image
+    /// predates versioning (see [`RUNNER_PROTOCOL_MIN`]).
+    #[serde(default)]
+    pub protocol: Option<u32>,
 }
 
 /// Capability/metadata descriptor for one browser engine.

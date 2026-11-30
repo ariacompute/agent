@@ -1,5 +1,21 @@
 # 发布说明 ✨
 
+## 🔁 env 出网路径恢复，runner 必须自证协议版本
+
+上一轮有两半没闭合：有文档的 `AGENT_EGRESS_*` 路径是死的（无行租户被 `deny_all` 覆盖），浏览器复查只取决于镜像里的 runner，而它没有任何版本字段、也没有一条测试。这次都补上——镜像构建不进 CI（按需求排除），握手的作用是让旧镜像**大声失败**。
+
+### 🧾 出网
+
+- 🪪 `stored_policy()` 把「没有租户行」与「存了 `deny_all`」分开：无行时 env 策略生效，sidecar 用同一个回落；非法覆盖 fail closed。启动日志写明来源（`tenant_store` / `env_bootstrap`）。
+- 🧪 端到端用例：无行租户 + `AGENT_EGRESS_ALLOW=example.com` → `web_fetch` / `web_search` 重新出现。
+
+### 🌐 浏览器
+
+- 🏷️ 每条回答带 `protocol`；第一个操作前先 `version` 握手，每条回答再复查。旧镜像或 Playwright 结果缺 `data.url` → **拒绝执行并销毁容器**（错误里点名重建目录）。
+- 🔧 `runner.mjs` 以前是 `.mjs` + `require`，`node` 根本起不来；现已改写为 ESM，`node --test` 可直接测。
+- 📏 地址规则只剩 `docker/address-rules.json`（含 IPv4 映射折叠），runner 用 `net.BlockList`；同一份语料由 cargo 与 node 两侧钉住，7/30 处差异归零。
+- 🚧 `browser_evaluate` 的词法检查被写明只是「提前失败」：`location['href']` 之类本来就能过，真正的边界是 navigate 闸门 + runner 复查 + 控制面复查。
+
 ## 🛡️ 出站闸门按地址判定，工具表只列真能服务的工具
 
 以前闸门只看拼写：`http://127.0.0.1/` 被拒，解析到 `10.0.0.7` 的公共域名却能过。现在两半都判，而且批准的就是 hyper 实际去连的那个地址。同一轮里，工具面不再宣传部署服务不了的能力，覆盖率也把特性开关后面那一半量了进来。
@@ -14,7 +30,7 @@
 
 - 🌐 `web_*` 只在出站策略真能服务 fetch 时挂载：`deny_all` 不挂、`allowlist` 至少一条、`denylist` 挂；挂载不开出站，调用仍过策略。
 - 🖥️ `browser_*` 在所有 sandbox provider 下都可用：浏览器容器始终由 Docker 拉起，`sandbox_provider` 只挑 shell 后端，工具表与 handler 终于对齐。
-- 🛑 `browser_navigate` 只接受公网 `http(s)`：拼写闸门在容器拉起前执行，解析那一半交给受治理的沙箱网络。
+- 🛑 `browser_navigate` 只接受公网 `http(s)`：拼写闸门与解析出的地址都在容器拉起前判（v11 起解析半在控制面 `ensure_public_resolution`），受治理的沙箱网络是第三层。
 
 ### 🧪 门禁
 

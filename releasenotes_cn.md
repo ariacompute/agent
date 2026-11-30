@@ -1,5 +1,34 @@
 # 发布说明
 
+## env 出网路径恢复，浏览器 runner 必须自证协议版本
+
+上一轮有两半没闭合：有文档的 `AGENT_EGRESS_*` 路径其实是死的（无行租户被 `deny_all` 覆盖，
+写「在这里加主机」毫无作用）；浏览器复查只取决于镜像里的 runner，而没有测试、没有 CI 构建、
+也没有任何版本字段能证明它在。这次两半都补上——**把镜像构建纳入 CI 不在本轮范围**，
+握手的作用是让旧镜像大声失败，而不是静默跳过。
+
+### 主要变更
+
+- **无行即 env 策略** —— `GovernanceStore::stored_policy()` 把「没有行」与「存了 `deny_all`」
+  分开：`build_agent` 只在有行时 seed，`/internal/egress/policy` 用同一个回落（同一个 env
+  reader；非法覆盖 fail closed 到 `deny_all`），启动日志写明来源
+  （`tenant_store` / `env_bootstrap`）。`GET /v1/governance/policy` 仍返回存储行——它的
+  revision 正是带守卫的 `PATCH` 要回填的那个。
+- **runner 协议带版本号** —— 每条回答都带 `protocol`；第一个操作之前先做 `version` 握手，
+  每条回答再复查。无法自证 `>= 1` 的镜像、或 Playwright 结果缺 `data.url`，一律**拒绝执行
+  并销毁容器**，绝不静默跳过复查。报错里点名 `crates/aria-agent-browser/docker/`：升级请重建镜像。
+- **`runner.mjs` 以前根本起不来** —— 它是 `.mjs` 却满是 `require`，`node` 直接
+  `ReferenceError: require is not defined`。改写为 ESM + 入口守卫，`node --test` 才能直接
+  测它的纯函数。`runNative` 也不再把手（模型）给的 URL 拼进 shell 命令（改 `execFileSync` argv）。
+- **地址规则只剩一份** —— `docker/address-rules.json`（v4 CIDR + v6 loopback / unspecified /
+  unique-local / link-local，外加复刻 `Ipv6Addr::to_ipv4` 的映射折叠）；runner 用
+  `net.BlockList`，自己不再实现任何地址逻辑。同一份语料由
+  `tests/runner_rules.rs`（cargo）与 `docker/runner.test.mjs`（`just runner-test`，CI job
+  `browser-runner`）两侧钉住，评估里那 7/30 处差异回不来。
+- **`evaluate` 的词法兜底被如实写明** —— `location['href']`、`window['open']`、
+  `eval("loc"+"ation…")` 本来就能过。真正的边界是 navigate 闸门、runner 操作后的 URL 复查
+  （现在由协议保证）与控制面复查；不要再往黑名单里堆（ADR-0012）。
+
 ## 出站闸门改按解析后的地址判定，工具表只列真能服务的工具
 
 过去的 SSRF 闸门只是拼写检查：`is_public_url` 会拒绝 `http://127.0.0.1/`，却放行解析到
@@ -17,17 +46,18 @@ hyper 实际去连的地址。同一轮里，工具面不再宣传部署服务�
 - **拒绝原因能到模型** —— 两个客户端都用同一个 `describe_error` 拼接 `source()` 链，所以一次被拒
   的重定向会说明**哪一跳**、**哪个 URL** 被拒；只打 `Display` 会停在
   `error following redirect for url (…)`，而那正是旧测试在断言的东西。
-- **`web_*` 只在 fetch 真能成功时挂载** —— `app.rs::web_family_is_servable` 读的是*解析后*的
-  出站策略（因此 `AGENT_EGRESS_MODE` / `_ALLOW` / `_DENY` 都算数）：`deny_all` 不注册，
-  `allowlist` 至少要有一条，`denylist` 注册。挂载本身不开出站，每次调用仍过策略；
-  `web_search` 仍需 `ARIA_WEB_SEARCH_URL`。
+- **`web_*` 只在 fetch 真能成功时挂载** —— `app.rs::web_family_is_servable` 读的是**生效**的
+  出站策略：有租户行时读行，没有行时读 `AGENT_EGRESS_*` 引导值（v11 F1——本段最初写的时候
+  env 路径其实不可达）：`deny_all` 不注册，`allowlist` 至少要有一个公网拼写条目，`denylist` 注册。
+  挂载本身不开出站，每次调用仍过策略；`web_search` 仍需 `ARIA_WEB_SEARCH_URL`。
 - **`browser_*` 在所有 sandbox provider 下都能服务** —— 浏览器容器始终由 Docker 后端拉起
   （ADR-0012），`sandbox_provider` 只决定 agent *shell* 沙箱的后端，因此
   docker / kata / cube / browser 都会注入 `BrowserToolHandler`，工具表与 handler 对齐
   （ADR-0016 §4）；`browser` 仍可作为合法取值（兼容），但不再决定该族是否挂载。
-- **`browser_navigate` 只接受公网 `http(s)` 目标** —— 拼写闸门在
-  `BrowserSandbox::navigate` 里、容器拉起之前执行，`browser_extract` 因此读不回内网页面。
-  域名解析发生在**容器内**，那一半仍由受治理的沙箱网络负责（ADR-0024 / ADR-0025）。
+- **`browser_navigate` 只接受公网 `http(s)` 目标** —— 两半都在 `BrowserSandbox::navigate`
+  里、容器拉起之前执行：拼写闸门与域名解析出的地址（`ensure_public_resolution`，与
+  `web_fetch` 共用规则），`browser_extract` 因此读不回内网页面。下一轮把解析那一半搬进了
+  **控制面**；受治理的沙箱网络仍是第三层（ADR-0024 / ADR-0025）。
 - **`--all-features` 进了门禁** —— `just check` 与 Linux CI job 都跑
   `cargo test --workspace --all-features`；断言「关掉 pty 时报 Unsupported」的那条用例改为
   `#[cfg(not(feature = "pty"))]`，此前它只在门禁之外失败。

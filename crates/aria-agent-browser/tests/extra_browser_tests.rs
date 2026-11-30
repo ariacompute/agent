@@ -15,35 +15,111 @@ use std::sync::{Arc, Mutex};
 
 /// A sandbox double that answers every exec with a canned `runner.mjs` payload
 /// and records the images it was asked to spawn.
+///
+/// It models a **compliant** runner by default: the `version` probe answers with
+/// `RUNNER_PROTOCOL_MIN` and successful payloads carry `data.url`, exactly like
+/// a freshly built image. `legacy` / `stale` / `no_url` model the images the
+/// protocol gate exists to refuse.
 struct FakeSandbox {
     response: String,
+    /// The protocol the fake advertises. `None` = an image built before the
+    /// version field existed.
+    protocol: Option<u32>,
+    /// Whether a successful payload carries `data.url`.
+    reports_url: bool,
     exit_code: i32,
     stderr: String,
+    /// `Some(reason)` makes the version probe fail with that reason.
+    probe_error: Option<String>,
     spawned_images: Mutex<Vec<Option<String>>>,
     calls: AtomicUsize,
+    execs: AtomicUsize,
     exec_error: bool,
 }
 
 impl FakeSandbox {
     fn new(response: &str) -> Arc<Self> {
+        Self::with(
+            response,
+            Some(agent_browser::RUNNER_PROTOCOL_MIN),
+            true,
+            0,
+            "",
+        )
+    }
+
+    /// An image built before the runner was versioned: no `protocol`, no `url`.
+    fn legacy(response: &str) -> Arc<Self> {
+        Self::with(response, None, false, 0, "")
+    }
+
+    /// A runner that reports a protocol older than this build accepts.
+    fn stale(response: &str) -> Arc<Self> {
+        Self::with(
+            response,
+            Some(agent_browser::RUNNER_PROTOCOL_MIN - 1),
+            true,
+            0,
+            "",
+        )
+    }
+
+    /// A current runner that forgot to report the page URL.
+    fn no_url(response: &str) -> Arc<Self> {
+        Self::with(
+            response,
+            Some(agent_browser::RUNNER_PROTOCOL_MIN),
+            false,
+            0,
+            "",
+        )
+    }
+
+    fn with(
+        response: &str,
+        protocol: Option<u32>,
+        reports_url: bool,
+        exit_code: i32,
+        stderr: &str,
+    ) -> Arc<Self> {
         Arc::new(Self {
             response: response.to_string(),
-            exit_code: 0,
-            stderr: String::new(),
+            protocol,
+            reports_url,
+            exit_code,
+            stderr: stderr.to_string(),
+            probe_error: None,
             spawned_images: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
+            execs: AtomicUsize::new(0),
             exec_error: false,
         })
     }
 
     /// A runner that exits non-zero and reports on stderr.
     fn failing(stderr: &str) -> Arc<Self> {
+        Self::with(
+            "",
+            Some(agent_browser::RUNNER_PROTOCOL_MIN),
+            true,
+            2,
+            stderr,
+        )
+    }
+
+    /// A current runner that answers the version probe with an error (e.g. an
+    /// image whose runner predates the op and says `unsupported`).
+    fn probe_refused(reason: &str) -> Arc<Self> {
         Arc::new(Self {
             response: String::new(),
-            exit_code: 2,
-            stderr: stderr.to_string(),
+            protocol: Some(agent_browser::RUNNER_PROTOCOL_MIN),
+            reports_url: true,
+            exit_code: 0,
+            stderr: String::new(),
+            probe_error: Some(reason.to_string()),
             spawned_images: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
+            execs: AtomicUsize::new(0),
             exec_error: false,
         })
     }
@@ -52,16 +128,42 @@ impl FakeSandbox {
     fn exec_broken() -> Arc<Self> {
         Arc::new(Self {
             response: String::new(),
+            protocol: Some(agent_browser::RUNNER_PROTOCOL_MIN),
+            reports_url: true,
             exit_code: 0,
             stderr: String::new(),
+            probe_error: None,
             spawned_images: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
+            execs: AtomicUsize::new(0),
             exec_error: true,
         })
     }
 
     fn images(&self) -> Vec<Option<String>> {
         self.spawned_images.lock().unwrap().clone()
+    }
+
+    /// The JSON a real runner would print for this fixture, normalised to the
+    /// protocol this fake advertises.
+    fn payload(&self) -> String {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&self.response) else {
+            return self.response.clone();
+        };
+        let Some(object) = value.as_object_mut() else {
+            return self.response.clone();
+        };
+        if let Some(protocol) = self.protocol {
+            object.insert("protocol".into(), protocol.into());
+        }
+        let ok = object.get("ok").and_then(|v| v.as_bool()) == Some(true);
+        if ok && self.reports_url {
+            if let Some(data) = object.get_mut("data").and_then(|d| d.as_object_mut()) {
+                data.entry("url")
+                    .or_insert_with(|| serde_json::json!("https://example.com/"));
+            }
+        }
+        value.to_string()
     }
 }
 
@@ -75,16 +177,32 @@ impl Sandbox for FakeSandbox {
     async fn exec(
         &self,
         _handle: &SandboxHandle,
-        _cmd: &[String],
+        cmd: &[String],
     ) -> Result<ExecOutput, SandboxError> {
+        self.execs.fetch_add(1, Ordering::SeqCst);
         if self.exec_error {
             return Err(SandboxError::Io(std::io::Error::other(
                 "exec transport broke",
             )));
         }
+        let asks_for_version = cmd.iter().any(|arg| arg.contains(r#""op":"version""#));
+        let stdout = if asks_for_version {
+            match &self.probe_error {
+                Some(error) => serde_json::json!({
+                    "ok": false,
+                    "error": error,
+                    "protocol": self.protocol,
+                })
+                .to_string(),
+                None => serde_json::json!({ "ok": true, "data": {}, "protocol": self.protocol })
+                    .to_string(),
+            }
+        } else {
+            self.payload()
+        };
         Ok(ExecOutput {
             exit_code: self.exit_code,
-            stdout: self.response.clone(),
+            stdout,
             stderr: self.stderr.clone(),
         })
     }
@@ -121,8 +239,12 @@ fn public_lookup() -> Lookup {
 }
 
 fn sandbox(response: &str, kind: BrowserKind) -> Arc<BrowserSandbox> {
+    sandbox_with(FakeSandbox::new(response), kind)
+}
+
+fn sandbox_with(inner: Arc<FakeSandbox>, kind: BrowserKind) -> Arc<BrowserSandbox> {
     Arc::new(BrowserSandbox::with_catalog_and_lookup(
-        Box::new(Shared(FakeSandbox::new(response))),
+        Box::new(Shared(inner)),
         BrowserCatalog::builtin(),
         kind,
         public_lookup(),
@@ -426,6 +548,124 @@ async fn browser_sandbox_delegates_the_sandbox_trait() {
     assert_eq!(inner.images().len(), 1);
     // `Default` builds the same lazily-connected sandbox as `new`.
     let _ = BrowserSandbox::default();
+}
+
+/// v11 F2: an image built before the runner carried a protocol version omits
+/// both `protocol` and `url`. Its results cannot be re-checked, so the control
+/// plane must refuse it **before** the first op — not skip the re-check.
+#[tokio::test]
+async fn a_legacy_runner_is_refused_before_any_op_runs() {
+    let inner = FakeSandbox::legacy(r#"{"ok":true,"data":{"title":"internal","text":"secret"}}"#);
+    let bs = sandbox_with(inner.clone(), BrowserKind::Chromium);
+
+    let err = bs
+        .navigate("https://example.com")
+        .await
+        .expect_err("a versionless runner must be refused");
+    assert!(
+        matches!(&err, BrowserError::Protocol(m)
+            if m.contains("protocol") && m.contains("crates/aria-agent-browser/docker/")),
+        "{err}"
+    );
+    assert_eq!(
+        inner.execs.load(Ordering::SeqCst),
+        1,
+        "only the version probe ran; the op never reached the page"
+    );
+    // The container was destroyed, so a retry cannot reuse it.
+    let err = bs.extract().await.expect_err("still refused");
+    assert!(matches!(err, BrowserError::Protocol(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_runner_that_refuses_the_version_probe_is_refused() {
+    let inner = FakeSandbox::probe_refused("unsupported op: version");
+    let bs = sandbox_with(inner.clone(), BrowserKind::Chromium);
+    let err = bs
+        .navigate("https://example.com")
+        .await
+        .expect_err("a runner that cannot answer the handshake must not run an op");
+    assert!(
+        matches!(&err, BrowserError::Protocol(m)
+            if m.contains("version probe") && m.contains("unsupported op: version")),
+        "{err}"
+    );
+    assert_eq!(
+        inner.execs.load(Ordering::SeqCst),
+        1,
+        "the probe was the only exec"
+    );
+}
+
+#[tokio::test]
+async fn a_downgraded_protocol_is_refused() {
+    let inner = FakeSandbox::stale(r#"{"ok":true,"data":{"title":"internal"}}"#);
+    let bs = sandbox_with(inner, BrowserKind::Chromium);
+    let err = bs
+        .extract()
+        .await
+        .expect_err("an old protocol must be refused");
+    assert!(
+        matches!(&err, BrowserError::Protocol(m) if m.contains("protocol 0")),
+        "{err}"
+    );
+}
+
+/// A current runner that reports success without the page URL would make the
+/// control-plane re-check silently skip — the exact v10 F2 hole. It is a
+/// protocol violation now, not "an older image staying compatible".
+#[tokio::test]
+async fn a_playwright_result_without_a_page_url_is_refused() {
+    let inner = FakeSandbox::no_url(r#"{"ok":true,"data":{"title":"internal","text":"secret"}}"#);
+    let bs = sandbox_with(inner, BrowserKind::Chromium);
+    let err = bs
+        .extract()
+        .await
+        .expect_err("an unre-checkable result must be refused");
+    assert!(
+        matches!(&err, BrowserError::Protocol(m) if m.contains("without `url`")),
+        "{err}"
+    );
+}
+
+/// Native engines keep no page across calls, so they legitimately report no
+/// URL; the protocol handshake still applies to them.
+#[tokio::test]
+async fn a_native_engine_result_needs_no_page_url() {
+    let inner = FakeSandbox::no_url(r#"{"ok":true,"data":{"title":"servo","text":"body"}}"#);
+    let bs = sandbox_with(inner, BrowserKind::Servo);
+    assert_eq!(bs.extract().await.unwrap().data()["text"], "body");
+}
+
+/// A non-public URL in the runner's report is still refused (v10 F2), and a
+/// stale runner cannot be switched to: the previous engine stays active.
+#[tokio::test]
+async fn a_non_public_page_url_is_refused_and_a_stale_switch_rolls_back() {
+    let bs = sandbox(
+        r#"{"ok":true,"data":{"title":"admin","url":"http://127.0.0.1:8080/admin"}}"#,
+        BrowserKind::Chromium,
+    );
+    let err = bs
+        .extract()
+        .await
+        .expect_err("loopback content must never reach the model");
+    assert!(
+        matches!(&err, BrowserError::Engine(m) if m.contains("non-public") && m.contains("127.0.0.1")),
+        "{err}"
+    );
+
+    let inner = FakeSandbox::legacy(r#"{"ok":true,"data":{}}"#);
+    let bs = sandbox_with(inner, BrowserKind::Chromium);
+    let err = bs
+        .switch_to(BrowserKind::Camoufox, Some("custom/old:1".into()))
+        .await
+        .expect_err("a stale image must not become the active engine");
+    assert!(matches!(err, BrowserError::Protocol(_)), "{err:?}");
+    assert_eq!(
+        bs.kind(),
+        BrowserKind::Chromium,
+        "the failed switch restores the previous engine"
+    );
 }
 
 #[test]

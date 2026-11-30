@@ -36,16 +36,38 @@ resolved once at assembly and never per tool call.
 
 ### One store, two consumers
 
-The tenant `egress_policies` row is the single source of truth. `/v1/governance/policy`
-reads and writes it with revision guards; the egress sidecar asks about it through
-`/internal/egress/*`; and `build_agent` seeds the resolved per-agent policy stack
-from the same row (`PolicyStore::seed`, which keeps the store's revision). So
-`web_fetch` / `web_search` — and whether they are offered at all — follow a
-runtime tightening on the next agent, instead of silently keeping the
-assembly-time decision (v10 F5). `AGENT_EGRESS_*` environment values bootstrap a
-tenant that has no stored row yet; they do not override an existing tenant policy.
-The revision reported by the governance API is therefore the same one in the
-agent's audit records.
+The tenant `egress_policies` row is the single source of truth **once it
+exists**. `/v1/governance/policy` reads and writes it with revision guards; the
+egress sidecar asks about it through `/internal/egress/*`; and `build_agent`
+seeds the resolved per-agent policy stack from the same row (`PolicyStore::seed`,
+which keeps the store's revision). So `web_fetch` / `web_search` — and whether
+they are offered at all — follow a runtime tightening on the next agent, instead
+of silently keeping the assembly-time decision (v10 F5). The revision reported by
+the governance API is therefore the same one in the agent's audit records.
+
+The bootstrap rule is about the **absence** of that row:
+
+| Tenant state | Policy in force |
+|---|---|
+| a row exists (including a stored `deny_all`) | the row, verbatim |
+| no row | the deployment's `AGENT_EGRESS_MODE` / `_ALLOW` / `_DENY` (the "env bootstrap") |
+
+Both consumers apply the same fallback through
+`GovernanceStore::stored_policy()` → `None`, so the sidecar and the in-process
+tools cannot disagree: `/internal/egress/policy` returns the bootstrap for a
+tenant with no row, and `build_agent` only calls `seed` when a row exists. The
+startup log names the source (`source = "tenant_store"` or `"env_bootstrap"`),
+so an operator can tell which policy is actually in force.
+
+`GET /v1/governance/policy` still reports the **stored** row (no row reads as
+`deny_all`): its revision is what a guarded `PATCH` must echo, and inventing a
+revision for a row that does not exist would make that guard meaningless.
+
+> v11 F1: v10 seeded `deny_all` over the env policy for every tenant without a
+> row, which made the documented env path unreachable. The fallback above is the
+> fix, and `crates/aria-agent-cloud/src/api_tests.rs`
+> (`an_env_bootstrap_policy_serves_the_web_family_without_a_stored_row`) is its
+> end-to-end guard.
 
 `CONNECT` requests (HTTPS) are **decided and audited, then blind-tunnelled**.
 There is deliberately no TLS interception:

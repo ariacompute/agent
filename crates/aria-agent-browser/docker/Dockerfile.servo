@@ -16,4 +16,5 @@ WORKDIR /opt/servo
 RUN echo "build servo here (./mach build --release) or COPY a prebuilt binary" > /opt/servo/README
 
 COPY runner.mjs /runner/runner.mjs
+COPY address-rules.json /runner/address-rules.json
 ENTRYPOINT ["sleep", "infinity"]

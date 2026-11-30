@@ -577,8 +577,14 @@ bind 源路径会在守护进程那台机器上解析；正因如此，会话既
 解析出的地址：公网拼写但指向 loopback 的域名和字面私网地址一样被拒绝。容器侧 runner
 在每次操作后复查页面**实际停下**的 URL（包括 `browser_evaluate` / `click` / `fill`
 引发的隐式导航），并回报给控制面再查一次，因此 `browser_extract` 读不回内网页面。
-预检与容器自行解析之间仍可能发生 DNS rebinding，受治理的沙箱网络是第三层。runner
-侧检查需要按 `crates/aria-agent-browser/docker/` 重建浏览器镜像后才会生效。
+预检与容器自行解析之间仍可能发生 DNS rebinding，受治理的沙箱网络是第三层。
+
+runner 协议带**版本号**：runner 的每条回答都带 `protocol`，控制面在第一个操作之前先做
+`version` 握手、每条回答再复查一次；无法自证版本（或 Playwright 结果缺 `data.url`）的镜像
+会被**拒绝执行并销毁容器**，而不是静默跳过复查——升级后请按
+`crates/aria-agent-browser/docker/` 重建浏览器镜像（错误信息里也这么写）。容器内的地址规则
+只有一份 `docker/address-rules.json`，由 `tests/runner_rules.rs`（cargo）与
+`docker/runner.test.mjs`（`just runner-test`）用同一份语料从两侧钉住。
 
 该族在**所有** sandbox provider 下都可用，不限于 `browser`：浏览器容器始终由 Docker 后端
 拉起，`sandbox_provider` 只决定 agent 的 *shell* sandbox 用哪个后端，因此
@@ -1271,6 +1277,10 @@ scripts/check-emudhra.sh /etc/ssl/certs/ca-certificates.crt
 
 每个出站请求都经过同一条边界：判定、替换、记录。默认值一律收紧，且只来自
 `AgentConfig`，因此 CLI 与云端部署不会对「默认是什么」产生分歧。
+
+云端一旦存在**租户策略行**（`PUT /v1/governance/policy`），该行就是权威（包括存下来的
+`deny_all`）。**没有行**的租户继续沿用下面这套 `AGENT_EGRESS_*` 策略，出网 sidecar 用的是
+同一个回落，所以新租户只要在这里加主机就能开出网（v11 F1）。
 
 | 变量 | 默认值 | 含义 |
 |---|---|---|

@@ -106,6 +106,22 @@ jobs:
         working-directory: sdk/python
         run: python3 -m unittest discover -s tests
 
+  browser-runner:
+    name: Browser runner unit tests (node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      # Same command as `just runner-test`. The runner executes under `node`
+      # inside the image, so it is tested under `node` here; `runner.mjs` has no
+      # npm dependencies. This job does **not** build or push an image.
+      - name: Runner protocol + address-rule tests
+        run: node --test crates/aria-agent-browser/docker/runner.test.mjs
+
   ffi-drift:
     name: FFI bindings drift check
     runs-on: ubuntu-latest

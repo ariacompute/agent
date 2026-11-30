@@ -88,6 +88,13 @@ cloud:
 sdk-js-test:
     cd sdk/js && bun test
 
+# Browser runner unit tests (node --test, no dependencies). Covers the runner
+# protocol handshake the control plane enforces and the address rule, against
+# the same corpus `crates/aria-agent-browser/tests/runner_rules.rs` feeds to the
+# Rust gate.
+runner-test:
+    node --test crates/aria-agent-browser/docker/runner.test.mjs
+
 # Run the Python SDK tests (stdlib unittest).
 sdk-py-test:
     cd sdk/python && python3 -m unittest discover -s tests

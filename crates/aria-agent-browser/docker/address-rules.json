@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "comment": "The single runtime source of the browser runner's address rule. Mirrors `is_public_v4` / the v6 arm of `is_public_ip` in crates/aria-agent-core/src/seams/web.rs; `crates/aria-agent-browser/tests/runner_rules.rs` fails when the two drift. `fold_ipv4_mapped` reproduces `Ipv6Addr::to_ipv4`, so `::ffff:127.0.0.1` and `::7f00:1` are judged as 127.0.0.1.",
+  "fold_ipv4_mapped": true,
+  "deny_v4": [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.2.0/24",
+    "192.168.0.0/16",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "255.255.255.255/32"
+  ],
+  "deny_v6": ["::/128", "::1/128", "fc00::/7", "fe80::/10"]
+}

@@ -351,11 +351,23 @@ pub(crate) async fn build_agent_inner_with(
     // proxy: seed the resolved stack from the same store the governance routes
     // write, so `PATCH /v1/governance/policy` also tightens `web_fetch` (v10 F5).
     // `seed` keeps the store's revision, so audit records and the governance API agree.
-    let tenant_policy = state.governance.policy(tenant).await?;
-    governance
-        .policy_store()
-        .seed(tenant_policy)
-        .map_err(config_error)?;
+    //
+    // A tenant with **no** stored row keeps the `AGENT_EGRESS_*` policy resolved
+    // above — seeding `deny_all` over it made the documented env path unreachable
+    // (v11 F1). The log names which source is in force, because the line printed
+    // by `from_resolved` only describes the config/env half.
+    let bootstrap = governance.policy_store().snapshot();
+    let (in_force, source) = match state.governance.stored_policy(tenant).await? {
+        Some(tenant_policy) => (
+            governance
+                .policy_store()
+                .seed(tenant_policy)
+                .map_err(config_error)?,
+            "tenant_store",
+        ),
+        None => (bootstrap, "env_bootstrap"),
+    };
+    tracing::info!(tenant, egress = %in_force.describe(), source, "tenant egress policy in force");
     let projector = governance.projector();
 
     // Network enforcement: every sandbox joins an internal network (no default
@@ -1164,6 +1176,7 @@ mod tests {
         let internal = crate::internal_egress::InternalEgressState {
             token: "t".into(),
             store: crate::governance::global_store(),
+            bootstrap: agent_core::seams::EgressPolicy::deny_all(),
             credentials: None,
             peers: Arc::new(crate::internal_egress::DockerPeerLookup::new(
                 Arc::new(agent_sandbox::DockerSandbox::new()),

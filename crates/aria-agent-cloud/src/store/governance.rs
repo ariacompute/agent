@@ -44,7 +44,7 @@ fn hosts_from_json(raw: &str) -> AppResult<Vec<HostPattern>> {
 
 #[async_trait::async_trait]
 impl GovernanceStore for PgGovernanceStore {
-    async fn policy(&self, principal_id: &str) -> AppResult<EgressPolicy> {
+    async fn stored_policy(&self, principal_id: &str) -> AppResult<Option<EgressPolicy>> {
         let row = sqlx::query(
             "SELECT revision, mode, allowed, denied FROM egress_policies WHERE principal_id = $1",
         )
@@ -52,18 +52,20 @@ impl GovernanceStore for PgGovernanceStore {
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
-            return Ok(EgressPolicy::deny_all());
+            // `None`, not `deny_all`: the caller decides whether the deployment's
+            // env bootstrap applies (v11 F1).
+            return Ok(None);
         };
         let mode_raw: String = row.try_get("mode")?;
         let mode = EgressMode::parse(&mode_raw)
             .ok_or_else(|| AppError::BadRequest(format!("stored egress mode: {mode_raw}")))?;
         let revision: i64 = row.try_get("revision")?;
-        Ok(EgressPolicy::new(
+        Ok(Some(EgressPolicy::new(
             revision.max(0) as u64,
             mode,
             hosts_from_json(&row.try_get::<String, _>("allowed")?)?,
             hosts_from_json(&row.try_get::<String, _>("denied")?)?,
-        ))
+        )))
     }
 
     async fn replace_policy(
