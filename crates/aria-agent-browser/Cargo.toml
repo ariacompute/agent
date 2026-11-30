@@ -9,7 +9,7 @@ description = "Browser capability for the agent platform: pluggable engine (serv
 name = "agent_browser"
 
 [dependencies]
-aria-agent-core.workspace = true
+aria-agent-core = { workspace = true, features = ["dns-guard"] }
 aria-agent-sandbox.workspace = true
 tokio.workspace = true
 serde.workspace = true

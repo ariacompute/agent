@@ -286,9 +286,11 @@ cp .env.example .env
 > `.env` 做变量替换，且 `cloud` 服务通过 `env_file` 直接读取它，因此容器进程能
 > 拿到每一个变量。
 
-> **Web 工具、出网策略与代理。** 只有 egress 策略确实能到达某个主机时（`allowlist`
-> 有条目，或 `denylist`），才会挂载 `web_fetch` / `web_search`；默认的 `deny_all`
-> 下整族不注册，因为每次调用都只会被拒。web provider 与 A2A push 都调用
+> **Web 工具、出网策略与代理。** 只有租户 egress 策略确实能到达某个**公网**主机时
+> （`allowlist` 有公网拼写的条目，或 `denylist`），才会挂载 `web_fetch` /
+> `web_search`；默认的 `deny_all` 下整族不注册，因为每次调用都只会被拒。agent
+> 组装会从 `/v1/governance/policy` 的存储播种该策略，运行时收紧同样作用于下一个
+> agent。web provider 与 A2A push 都调用
 > `no_proxy()`：**有意忽略 `HTTP(S)_PROXY`**，否则代理会替进程解析目标域名，把目标
 > 挪到公网闸门之外。经代理出网的企业部署必须放行这两条直连。
 
@@ -571,10 +573,12 @@ bind 源路径会在守护进程那台机器上解析；正因如此，会话既
 { "name": "browser_extract",   "arguments": { "mode": "markdown" } }
 ```
 
-`browser_navigate` 只接受**公网 http(s) 目标**：loopback / 私有 / link-local 拼写（以及非
-`http(s)` scheme）会在容器拉起**之前**被拒绝，`browser_extract` 因此读不回内网页面。域名
-解析发生在**容器内**，那一半由受治理的沙箱网络负责，控制面不注入
-resolver。
+`browser_navigate` 只接受**公网 http(s) 目标**，且在容器拉起**之前**同时检查拼写与目标
+解析出的地址：公网拼写但指向 loopback 的域名和字面私网地址一样被拒绝。容器侧 runner
+在每次操作后复查页面**实际停下**的 URL（包括 `browser_evaluate` / `click` / `fill`
+引发的隐式导航），并回报给控制面再查一次，因此 `browser_extract` 读不回内网页面。
+预检与容器自行解析之间仍可能发生 DNS rebinding，受治理的沙箱网络是第三层。runner
+侧检查需要按 `crates/aria-agent-browser/docker/` 重建浏览器镜像后才会生效。
 
 该族在**所有** sandbox provider 下都可用，不限于 `browser`：浏览器容器始终由 Docker 后端
 拉起，`sandbox_provider` 只决定 agent 的 *shell* sandbox 用哪个后端，因此

@@ -165,36 +165,116 @@ fn the_cloud_binary_ships_the_web_tool_family() {
     );
 }
 
+/// Prefixes that mark a string literal as a server-deployment knob. Test seams
+/// (`ARIA_TEST_*`, `ARIA_MEMO_BIN`, `ARIA_E2E_DOCKER`, …), child-process
+/// variables (`DSH_HOME`, `PATH`) and OS variables (`HOME`, `XDG_RUNTIME_DIR`)
+/// deliberately carry none of them.
+const ENV_PREFIXES: &[&str] = &[
+    "A2A_",
+    "AGENT_",
+    "ARIACOMPUTE_",
+    "ARIA_WEB_",
+    "ARIA_AGENT_",
+    "ARIA_COMPUTE_",
+    "ARIA_DOCKER_",
+    "DSH_",
+    "SANDBOX_",
+    "EGRESS_",
+    "CONTROL_PLANE_",
+    "CLOUD_",
+    "DATABASE_",
+    "DOCKER_",
+    "API_KEY_",
+];
+
+/// Is this literal a concrete deployment knob? Names built with `format!`
+/// (`ARIACOMPUTE_BROWSER_IMAGE_{}`) are a per-engine family and stay out; so do
+/// prose, defaults and test-only variables that happen to carry a prefix.
+fn is_env_name(candidate: &str) -> bool {
+    ENV_PREFIXES
+        .iter()
+        .any(|prefix| candidate.starts_with(prefix))
+        && candidate
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Names read through an env reader, plus names introduced by an `*_ENV`
+/// constant. v9 F2 was a missing template row; v10 F4 was a reader that only
+/// looked inside `env::var("…")` and `get("…")`, so `tools`'s
+/// `const SEARCH_ENDPOINT_ENV = "ARIA_WEB_SEARCH_URL"` was invisible. Scanning
+/// every literal would also pick up `env_u64` pricing knobs and test-only
+/// `set_var` calls that were never part of this contract, so the reader stays
+/// on its two established shapes and adds the const declaration form.
+fn deployment_env_literals(source: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for candidate in literals_after(source, "env::var(\"") {
+        if is_env_name(&candidate) && !names.contains(&candidate) {
+            names.push(candidate);
+        }
+    }
+    // `get` is also the spelling of arbitrary map lookups (`env.get("DSH_HOME")`
+    // in the dsh runtime). Only the governance config's `AGENT_*` reader is a
+    // deployment knob; the caller says so and the old sentinel did too.
+    for candidate in literals_after(source, "get(\"") {
+        if candidate.starts_with("AGENT_") && is_env_name(&candidate) && !names.contains(&candidate)
+        {
+            names.push(candidate);
+        }
+    }
+    for line in source.lines() {
+        let line = line.trim();
+        let Some(decl) = line
+            .strip_prefix("const ")
+            .or_else(|| line.strip_prefix("pub const "))
+        else {
+            continue;
+        };
+        let Some((name, value)) = decl.split_once('=') else {
+            continue;
+        };
+        if !name.to_ascii_uppercase().contains("ENV") {
+            continue;
+        }
+        let Some(candidate) = value
+            .trim()
+            .strip_prefix('"')
+            .and_then(|rest| rest.split_once('"').map(|(value, _)| value))
+        else {
+            continue;
+        };
+        if is_env_name(candidate) && !names.iter().any(|n| n == candidate) {
+            names.push(candidate.to_string());
+        }
+    }
+    names
+}
+
+/// Every double-quoted name that directly follows `needle`.
+fn literals_after(source: &str, needle: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find(needle) {
+        let after = &rest[at + needle.len()..];
+        match after.find('"') {
+            Some(end) => {
+                names.push(after[..end].to_string());
+                rest = &after[end..];
+            }
+            None => break,
+        }
+    }
+    names
+}
+
 /// Every **server-deployment knob** read anywhere under `crates/` is in the
 /// template and in both README environment tables. `A2A_PUSH_ALLOW_HOSTS` was
 /// missing from all three for a whole round, which is what made the SSRF
 /// allow-list impossible to configure from the shipped template; v9 F2 found the
 /// same gap for `AGENT_EGRESS_MODE` / `_ALLOW` / `_DENY` (the only way to make
 /// the shipped `web_*` family usable) and for `ARIACOMPUTE_BROWSER_ENGINE`.
-///
-/// A name counts as a deployment knob when it starts with one of the prefixes
-/// below. Test seams (`ARIA_TEST_*`, `ARIA_MEMO_BIN`, `ARIA_E2E_DOCKER`, …),
-/// child-process variables (`DSH_HOME`, `PATH`) and OS variables (`HOME`,
-/// `XDG_RUNTIME_DIR`) deliberately carry none of them.
 #[test]
 fn every_deployment_env_var_is_documented() {
-    const PREFIXES: &[&str] = &[
-        "A2A_",
-        "AGENT_",
-        "ARIACOMPUTE_",
-        "ARIA_WEB_",
-        "ARIA_AGENT_",
-        "ARIA_COMPUTE_",
-        "ARIA_DOCKER_",
-        "DSH_",
-        "SANDBOX_",
-        "EGRESS_",
-        "CONTROL_PLANE_",
-        "CLOUD_",
-        "DATABASE_",
-        "DOCKER_",
-        "API_KEY_",
-    ];
     let env_example = read(".env.example");
     let readmes = [
         ("README.md", read("README.md")),
@@ -203,17 +283,8 @@ fn every_deployment_env_var_is_documented() {
     let mut names: Vec<String> = Vec::new();
     for path in rust_sources(&repo().join("crates")) {
         let source = std::fs::read_to_string(&path).expect("crate source is readable");
-        for name in env_var_literals(&source) {
-            if PREFIXES.iter().any(|prefix| name.starts_with(prefix)) && !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        // `aria-agent-governance/src/config.rs` reads its knobs through an
-        // injected `get`, so those literals never appear inside `env::var(...)`.
-        // Only `AGENT_*` uses that indirection today; restricting the reader to
-        // that prefix keeps `get` calls on unrelated maps out of the scan.
-        for name in injected_get_literals(&source) {
-            if name.starts_with("AGENT_") && !names.contains(&name) {
+        for name in deployment_env_literals(&source) {
+            if !names.contains(&name) {
                 names.push(name);
             }
         }
@@ -315,34 +386,61 @@ fn rust_sources(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Names passed to `env::var("…")`, exactly as spelled in the source.
-fn env_var_literals(source: &str) -> Vec<String> {
-    literals_after(source, "env::var(\"")
+#[test]
+fn the_env_literal_reader_sees_consts_but_not_templates() {
+    let source = r#"
+        pub const SEARCH_ENDPOINT_ENV: &str = "ARIA_WEB_SEARCH_URL";
+        std::env::var(SEARCH_ENDPOINT_ENV);
+        std::env::var("AGENT_EGRESS_MODE");
+        let key = format!("ARIACOMPUTE_BROWSER_IMAGE_{}", kind);
+        std::env::var(&key);
+        let note = "a prose string mentioning AGENT_EGRESS_ALLOW";
+    "#;
+    let names = deployment_env_literals(source);
+    assert!(
+        names.contains(&"ARIA_WEB_SEARCH_URL".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"AGENT_EGRESS_MODE".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("ARIACOMPUTE_BROWSER_IMAGE_")),
+        "a format! template is a family, not a knob: {names:?}"
+    );
+    assert_eq!(names.len(), 2, "one mention per concrete knob: {names:?}");
 }
 
-/// Names passed to an injected `get("…")` reader — the shape
-/// `aria-agent-governance/src/config.rs` uses so its tests need not touch
-/// process-global state. The caller narrows the result to `AGENT_*`, because
-/// `get` also names map keys and child-process variables.
-fn injected_get_literals(source: &str) -> Vec<String> {
-    literals_after(source, "get(\"")
-}
-
-/// Every double-quoted name that directly follows `needle`.
-fn literals_after(source: &str, needle: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut rest = source;
-    while let Some(at) = rest.find(needle) {
-        let after = &rest[at + needle.len()..];
-        match after.find('"') {
-            Some(end) => {
-                names.push(after[..end].to_string());
-                rest = &after[end..];
-            }
-            None => break,
+/// v10 F6: the FFI crate became a thin HTTP client. ADR-0013 and `task.md`
+/// still described `make_agent` / `sdk_tools` injecting an embedded runtime
+/// long after that code was deleted. Text-level guard: both docs must stop
+/// naming those functions and the manifest must not link the runtime crates.
+#[test]
+fn ffi_docs_describe_the_http_client_not_an_embedded_runtime() {
+    for (doc, body) in [
+        (
+            "docs/adr/0013-agent-memo-integration.md",
+            read("docs/adr/0013-agent-memo-integration.md"),
+        ),
+        ("task.md", read("task.md")),
+    ] {
+        for stale in ["sdk_tools", "make_agent"] {
+            assert!(
+                !body.contains(stale),
+                "{doc} still names `{stale}` in the FFI/SDK section; the crate is a thin HTTP client"
+            );
         }
     }
-    names
+    let manifest = read("crates/ariacompute-agent/Cargo.toml");
+    for dep in ["aria-agent-core", "aria-agent-browser", "aria-agent-memo"] {
+        assert!(
+            !manifest.contains(dep),
+            "ariacompute-agent must not link `{dep}` (no embedded runtime)"
+        );
+    }
 }
 
 /// The ADR files that exist, sorted by name.

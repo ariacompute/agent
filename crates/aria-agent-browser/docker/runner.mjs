@@ -27,9 +27,70 @@ const { chromium, firefox } = (() => {
 })();
 
 const child_process = require("child_process");
+const dns = require("dns");
+const net = require("net");
 
 function send(result) {
   process.stdout.write(JSON.stringify(result) + "\n");
+}
+
+// The control plane checks the URL it was handed and the address that name
+// resolves to before the container starts. A page can still leave that URL via
+// `location` in evaluate, a click or a form submit, so every op re-checks the
+// page it actually ended on. Keep the address rules in step with
+// `core/src/seams/web.rs::is_public_ip`.
+function isPublicAddress(addr) {
+  const kind = net.isIP(addr);
+  if (kind === 4) {
+    const b = addr.split(".").map(Number);
+    if (b[0] === 0 || b[0] === 10 || b[0] === 127) return false;
+    if (b[0] === 169 && b[1] === 254) return false;
+    if (b[0] === 172 && b[1] >= 16 && b[1] <= 31) return false;
+    if (b[0] === 192 && b[1] === 168) return false;
+    if (b[0] === 100 && b[1] >= 64 && b[1] <= 127) return false;
+    if (b[0] === 192 && b[1] === 0 && b[2] === 0) return false;
+    if (b[0] === 198 && (b[1] === 18 || b[1] === 19)) return false;
+    return b[0] < 224;
+  }
+  if (kind === 6) {
+    const v6 = addr.toLowerCase();
+    const mapped = v6.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isPublicAddress(mapped[1]);
+    if (v6 === "::" || v6 === "::1") return false;
+    if (/^(fc|fd|fe[89ab])/.test(v6)) return false;
+    if (v6.startsWith("64:ff9b::") || v6.startsWith("2002:")) return false;
+    return true;
+  }
+  return false;
+}
+
+async function isPublicTarget(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) return false;
+  if (net.isIP(host)) return isPublicAddress(host);
+  const addresses = await new Promise((resolve) => {
+    dns.lookup(host, { all: true }, (err, addrs) => resolve(err ? [] : addrs || []));
+  });
+  return addresses.length > 0 && addresses.some((a) => isPublicAddress(a.address));
+}
+
+async function denialFor(page) {
+  const url = page.url();
+  if (await isPublicTarget(url)) return null;
+  return { ok: false, error: `refusing non-public page URL: ${url}` };
+}
+
+async function pageResult(page, data) {
+  return { ok: true, data: { ...data, url: page.url() } };
 }
 
 async function runPlaywright(engine, op) {
@@ -86,32 +147,44 @@ async function dispatch(page, op) {
     case "navigate": {
       if (!op.url) return { ok: false, error: "unsupported: navigate requires url" };
       await page.goto(op.url, { waitUntil: "load", timeout: 30000 });
-      return { ok: true, data: { title: await page.title() } };
+      const denial = await denialFor(page);
+      if (denial) return denial;
+      return pageResult(page, { title: await page.title() });
     }
     case "extract": {
+      const denial = await denialFor(page);
+      if (denial) return denial;
       const text = await page.evaluate(() => document.body?.innerText || "");
       const html = await page.content();
-      return { ok: true, data: { title: await page.title(), text, html } };
+      return pageResult(page, { title: await page.title(), text, html });
     }
     case "click": {
       if (!op.selector) return { ok: false, error: "unsupported: click requires selector" };
       await page.click(op.selector, { timeout: 10000 });
-      return { ok: true, data: { title: await page.title() } };
+      const denial = await denialFor(page);
+      if (denial) return denial;
+      return pageResult(page, { title: await page.title() });
     }
     case "fill": {
       if (!op.selector || op.text === undefined)
         return { ok: false, error: "unsupported: fill requires selector + text" };
       await page.fill(op.selector, op.text);
-      return { ok: true, data: {} };
+      const denial = await denialFor(page);
+      if (denial) return denial;
+      return pageResult(page, {});
     }
     case "screenshot": {
+      const denial = await denialFor(page);
+      if (denial) return denial;
       const buf = await page.screenshot({ type: "png" });
-      return { ok: true, data: { screenshot: buf.toString("base64") } };
+      return pageResult(page, { screenshot: buf.toString("base64") });
     }
     case "evaluate": {
       if (!op.js) return { ok: false, error: "unsupported: evaluate requires js" };
       const value = await page.evaluate(op.js);
-      return { ok: true, data: { value } };
+      const denial = await denialFor(page);
+      if (denial) return denial;
+      return pageResult(page, { value });
     }
     case "solve_captcha": {
       // Hook for the playwright-captcha integration. Returns a no-op result when
@@ -120,12 +193,16 @@ async function dispatch(page, op) {
         const cap = require("playwright-captcha");
         if (cap && typeof cap.solve === "function") {
           const res = await cap.solve(page);
-          return { ok: true, data: { solved: true, detail: res } };
+          const denial = await denialFor(page);
+          if (denial) return denial;
+          return pageResult(page, { solved: true, detail: res });
         }
       } catch {
         /* integration absent */
       }
-      return { ok: true, data: { solved: false, detail: "no captcha solver configured" } };
+      const denial = await denialFor(page);
+      if (denial) return denial;
+      return pageResult(page, { solved: false, detail: "no captcha solver configured" });
     }
     default:
       return { ok: false, error: `unsupported op: ${op.op}` };
@@ -138,7 +215,7 @@ async function runNative(engine, op) {
   if (op.op === "navigate") {
     if (!op.url) return { ok: false, error: "unsupported: navigate requires url" };
     child_process.execSync(`${bin} ${JSON.stringify(op.url)}`, { stdio: "ignore" });
-    return { ok: true, data: { title: op.url } };
+    return { ok: true, data: { title: op.url, url: op.url } };
   }
   if (op.op === "extract") {
     const out = child_process

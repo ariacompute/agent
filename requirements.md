@@ -123,13 +123,18 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   capabilities (navigate / extract / click / fill / screenshot / evaluate /
   solve_captcha) are exposed as a browser tool family routed through a
   `ToolHandler` before the shell fallback; native engines degrade unsupported ops
-  to `BrowserError::Unsupported` (ADR-0012). `browser_navigate` accepts **public
-  `http(s)` targets only**: the spelling gate (`agent_core::seams::is_public_url`)
-  runs in `BrowserSandbox::navigate` before the container is spawned, so
-  `browser_extract` cannot read a loopback / private / link-local page back to the
-  model. Name resolution happens *inside* the container, so that half stays the
-  governed sandbox network's job (ADR-0024 / ADR-0025) rather than a control-plane
-  resolver. The family is **not tied to the provider**: the browser container
+  to `BrowserError::Unsupported` (ADR-0012).   `browser_navigate` accepts **public
+  `http(s)` targets only**, on both halves: the spelling gate
+  (`agent_core::seams::is_public_url`) and a control-plane address lookup judged
+  by `dns_guard::PublicResolver` both run in `BrowserSandbox::navigate` before
+  the container is spawned, so a public-spelling name that resolves to a private
+  address is refused (v10 F1). The runner re-checks the actual page URL after
+  every browser op and reports it back for a second control-plane check, so an
+  implicit navigation through `browser_evaluate` / `browser_click` /
+  `browser_fill` cannot make `browser_extract` read an internal page (v10 F2).
+  A DNS rebind between the pre-spawn check and the container's own resolution
+  is not eliminated; the governed sandbox network (ADR-0024 / ADR-0025) remains
+  a third layer. The family is **not tied to the provider**: the browser container
   always comes from the Docker backend, while `sandbox_provider` only picks the
   backend for the agent's *shell* sandbox, so the handler is injected for every
   provider (docker / kata / cube / browser) and the table never advertises a
@@ -472,10 +477,13 @@ Tracked in `docs/followups/`:
   `--features web` explicitly (a default alone is too easy to flip for something
   a document promises). `aria-agent-tools`' own default build stays network-free,
   so the native SDK carriers are unaffected. It is **offered only when the
-  governed egress policy can serve a fetch** — an `allowlist` with at least one
-  host, or a `denylist` — so the default `deny_all` deployment never gets two
-  tools whose every call would be refused (`app.rs::web_family_is_servable`,
-  ADR-0016). `web_fetch` / `web_search` refuse a non-public target before any
+  tenant egress policy can serve a fetch** — an `allowlist` with at least one
+  *publicly spelt* host (not just any entry), or a `denylist` — so the default
+  `deny_all` deployment never gets two tools whose every call would be refused
+  (`app.rs::web_family_is_servable`, ADR-0016; v10 F3). `build_agent` seeds that
+  policy from the tenant governance store used by `/v1/governance/policy`, so a
+  runtime tightening also removes the family from the next agent (v10 F5).
+  `web_fetch` / `web_search` refuse a non-public target before any
   request — spelling *and* resolution, as above — follow at most 5 redirects and
   **re-check every hop**, and a refused hop hands the model both the reason and
   the refused URL. Registering the family does **not** open egress: every fetch

@@ -316,6 +316,21 @@ impl PolicyStore {
         Ok(slot.clone())
     }
 
+    /// Install an authoritative policy verbatim, keeping its revision.
+    ///
+    /// `replace` is a mutation and bumps the revision. Seeding from the tenant
+    /// governance store is not: the revision already belongs to that store and
+    /// every audit record must agree with it (v10 F5).
+    pub fn seed(&self, next: EgressPolicy) -> Result<EgressPolicy, agent_core::seams::SeamError> {
+        next.validate()?;
+        let mut slot = self
+            .policy
+            .write()
+            .map_err(|_| agent_core::seams::SeamError::Io("egress policy lock poisoned".into()))?;
+        *slot = next;
+        Ok(slot.clone())
+    }
+
     /// Incremental patch bound to `expected_revision`.
     ///
     /// A mismatch is a conflict (`SeamError::Invalid`), never a last-writer-wins
@@ -655,6 +670,32 @@ mod tests {
             store.patch(1, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             Err(agent_core::seams::SeamError::Io(_))
         ));
+        assert!(matches!(
+            store.seed(EgressPolicy::deny_all()),
+            Err(agent_core::seams::SeamError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn seeding_keeps_the_tenant_revision_and_refuses_an_invalid_policy() {
+        let store = PolicyStore::new(EgressPolicy::deny_all());
+        let tenant = EgressPolicy::new(
+            17,
+            EgressMode::Allowlist,
+            vec![HostPattern::parse("example.com").unwrap()],
+            Vec::new(),
+        );
+        assert_eq!(store.seed(tenant.clone()).unwrap(), tenant);
+        assert_eq!(store.snapshot().revision, 17);
+        assert!(store
+            .seed(EgressPolicy::new(
+                99,
+                EgressMode::Allowlist,
+                Vec::new(),
+                Vec::new()
+            ))
+            .is_err());
+        assert_eq!(store.snapshot().revision, 17, "a refused seed is a no-op");
     }
 
     #[test]

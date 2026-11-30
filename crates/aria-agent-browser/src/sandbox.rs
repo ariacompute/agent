@@ -11,7 +11,10 @@
 
 use agent_sandbox::{DockerSandbox, ExecOutput, ExecSpec, Sandbox, SandboxError, SandboxHandle};
 use async_trait::async_trait;
-use std::sync::RwLock;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
 use crate::engine::*;
 
@@ -20,6 +23,88 @@ pub const RUNNER_PATH: &str = "/runner/runner.mjs";
 
 /// Keep the browser container alive between operations.
 const KEEPALIVE_CMD: &[&str] = &["sleep", "infinity"];
+
+/// A conservative backstop for `browser_evaluate`: a JS string that writes a
+/// location or opens a window is a URL-carrying channel the navigate gate
+/// cannot see (v10 F2). The runner still checks the actual URL after every op;
+/// this refuses the obvious form before the container is touched.
+fn contains_navigation_write(js: &str) -> bool {
+    let compact: String = js
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    [
+        "location=",
+        "location.href=",
+        "location.assign(",
+        "location.replace(",
+        "window.location",
+        "document.location",
+        "window.open(",
+    ]
+    .iter()
+    .any(|needle| compact.contains(needle))
+}
+
+/// An address lookup, injected so tests can answer without touching DNS.
+/// Production uses [`system_lookup`]; the address rule itself is shared with
+/// `web_fetch` through [`agent_core::seams::dns_guard::PublicResolver`].
+pub type Lookup = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+fn system_lookup() -> Lookup {
+    Arc::new(|host: String| {
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            Ok(addrs)
+        })
+    })
+}
+
+/// The host of a URL that already passed `is_public_url`. `None` only for a
+/// malformed URL, which the caller treats as a refusal.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = match authority.strip_prefix('[') {
+        Some(stripped) => stripped.split_once(']')?.0,
+        None => authority.split(':').next()?,
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.trim_end_matches('.').to_ascii_lowercase())
+    }
+}
+
+/// The resolution half of the browser public-target gate. A literal address is
+/// already judged by `is_public_url`; a name must resolve to at least one
+/// address the shared `PublicResolver` accepts, otherwise the container is
+/// never spawned. A DNS failure is a refusal, never a "try anyway".
+pub async fn ensure_public_resolution(url: &str, lookup: &Lookup) -> Result<(), BrowserError> {
+    let Some(host) = url_host(url) else {
+        return Err(BrowserError::InvalidParam(format!(
+            "refusing to navigate to a malformed URL: {url}"
+        )));
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let addrs = lookup(host.clone())
+        .await
+        .map_err(|e| BrowserError::Engine(format!("DNS lookup for `{host}` failed: {e}")))?;
+    agent_core::seams::dns_guard::PublicResolver::public_only()
+        .filter(&host, addrs)
+        .map_err(|reason| {
+            BrowserError::InvalidParam(format!("refusing to navigate to {url}: {reason}"))
+        })?;
+    Ok(())
+}
 
 /// Manages a single browser container and translates browser operations into
 /// `runner.mjs` invocations.
@@ -30,6 +115,8 @@ pub struct BrowserSandbox {
     override_image: RwLock<Option<String>>,
     /// The live browser container handle (lazy; `None` until first op).
     handle: tokio::sync::Mutex<Option<SandboxHandle>>,
+    /// Resolution gate for navigation targets (injectable in tests).
+    lookup: Lookup,
 }
 
 impl BrowserSandbox {
@@ -49,12 +136,23 @@ impl BrowserSandbox {
         catalog: BrowserCatalog,
         kind: BrowserKind,
     ) -> Self {
+        Self::with_catalog_and_lookup(inner, catalog, kind, system_lookup())
+    }
+
+    /// [`Self::with_catalog`] with an injected address lookup for tests.
+    pub fn with_catalog_and_lookup(
+        inner: Box<dyn Sandbox>,
+        catalog: BrowserCatalog,
+        kind: BrowserKind,
+        lookup: Lookup,
+    ) -> Self {
         Self {
             inner,
             catalog,
             kind: RwLock::new(kind),
             override_image: RwLock::new(None),
             handle: tokio::sync::Mutex::new(None),
+            lookup,
         }
     }
 
@@ -142,6 +240,18 @@ impl BrowserSandbox {
             }
             return Err(BrowserError::Engine(reason));
         }
+        // The runner reports the page it actually ended on after every op. If
+        // that URL is non-public, the op reached an internal page through a
+        // click / evaluate / fill and its content must never reach the model.
+        // Older runner images omit `url`; a missing field stays compatible
+        // with the spelling + resolution checks at navigate time.
+        if let Some(url) = res.data.get("url").and_then(|v| v.as_str()) {
+            if !agent_core::seams::is_public_url(url) {
+                return Err(BrowserError::Engine(format!(
+                    "refusing a browser result from a non-public URL: {url}"
+                )));
+            }
+        }
         Ok(BrowserResult {
             ok: true,
             data: res.data,
@@ -197,17 +307,17 @@ impl BrowserEngine for BrowserSandbox {
         if url.trim().is_empty() {
             return Err(BrowserError::InvalidParam("url must not be empty".into()));
         }
-        // The same public-target gate `web_fetch` runs (v9 F8). The browser
-        // container resolves the name itself, so the control plane cannot
-        // install `dns_guard`'s resolver here — but a loopback / private /
-        // link-local spelling never reaches the container at all, and
-        // `browser_extract` would otherwise read an internal page back to the
-        // model. Resolution stays the governed sandbox network's job (ADR-0024).
+        // Both halves of the public-target gate run before the container is
+        // spawned: the spelling (`web_fetch` shares this one) and the address
+        // it resolves to (the same `dns_guard` rule the HTTP client uses).
+        // Neither half alone is enough: `localtest.me` is a public spelling
+        // that points at loopback (v10 F1).
         if !agent_core::seams::is_public_url(url) {
             return Err(BrowserError::InvalidParam(format!(
                 "refusing to navigate to a non-public URL: {url}"
             )));
         }
+        ensure_public_resolution(url, &self.lookup).await?;
         self.op(BrowserOp::Navigate {
             url: url.to_string(),
         })
@@ -251,6 +361,11 @@ impl BrowserEngine for BrowserSandbox {
         if js.trim().is_empty() {
             return Err(BrowserError::InvalidParam("js must not be empty".into()));
         }
+        if contains_navigation_write(js) {
+            return Err(BrowserError::InvalidParam(
+                "browser_evaluate must not navigate; use browser_navigate".into(),
+            ));
+        }
         self.op(BrowserOp::Evaluate { js: js.to_string() }).await
     }
 
@@ -284,5 +399,89 @@ impl BrowserEngine for BrowserSandbox {
 
     fn kind(&self) -> BrowserKind {
         *self.kind.read().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixed(addrs: Vec<SocketAddr>) -> Lookup {
+        Arc::new(move |_host: String| {
+            let addrs = addrs.clone();
+            Box::pin(async move { Ok(addrs) })
+        })
+    }
+
+    #[test]
+    fn host_extraction_covers_bracketed_and_malformed_urls() {
+        assert_eq!(
+            url_host("https://Example.COM.:8443/path?q=1"),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            url_host("http://[2001:4860:4860::8888]/"),
+            Some("2001:4860:4860::8888".into())
+        );
+        assert_eq!(url_host("not a url"), None);
+        assert_eq!(url_host("https:///missing"), None);
+        assert_eq!(url_host("http://[broken/"), None);
+    }
+
+    #[test]
+    fn navigation_write_detector_ignores_whitespace_and_case() {
+        assert!(contains_navigation_write(
+            "window . location . href = 'http://10.0.0.5/'"
+        ));
+        assert!(contains_navigation_write("window.open('http://10.0.0.5/')"));
+        assert!(!contains_navigation_write("document.title"));
+    }
+
+    #[tokio::test]
+    async fn literal_addresses_skip_the_lookup() {
+        // An empty answer would be refused if called; the literal never reaches it.
+        let lookup = fixed(Vec::new());
+        ensure_public_resolution("http://127.0.0.1:8080", &lookup)
+            .await
+            .expect("a literal is judged by the spelling gate instead");
+    }
+
+    #[tokio::test]
+    async fn resolution_refuses_private_and_accepts_mixed_answers() {
+        let private = fixed(vec!["127.0.0.1:443".parse().unwrap()]);
+        assert!(matches!(
+            ensure_public_resolution("https://example.com", &private).await,
+            Err(BrowserError::InvalidParam(_))
+        ));
+        let mixed = fixed(vec![
+            "10.0.0.5:443".parse().unwrap(),
+            "93.184.216.34:443".parse().unwrap(),
+        ]);
+        ensure_public_resolution("https://example.com", &mixed)
+            .await
+            .expect("one public address is enough");
+    }
+
+    #[tokio::test]
+    async fn lookup_failures_and_malformed_urls_are_refusals() {
+        let broken: Lookup =
+            Arc::new(|_host: String| Box::pin(async move { Err(std::io::Error::other("no dns")) }));
+        assert!(matches!(
+            ensure_public_resolution("https://example.com", &broken).await,
+            Err(BrowserError::Engine(_))
+        ));
+        assert!(matches!(
+            ensure_public_resolution("not a url", &broken).await,
+            Err(BrowserError::InvalidParam(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_default_lookup_uses_the_shared_public_address_rule() {
+        // `localhost` is answered by the host's resolver; no external DNS.
+        let err = ensure_public_resolution("https://localhost", &system_lookup())
+            .await
+            .expect_err("loopback is not a public target");
+        assert!(err.to_string().contains("non-public addresses"));
     }
 }

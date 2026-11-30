@@ -64,12 +64,18 @@ and its resource limits.
    / browser_fill / browser_screenshot / browser_evaluate / browser_solve_captcha /
    browser_use) is appended to `agent_tools()` (cloud). No new FFI exports are
    introduced, so `just ffi` regeneration is **not** required.
-   `browser_navigate` accepts **public `http(s)` targets only**: `BrowserSandbox::navigate`
-   applies `agent_core::seams::is_public_url` before the container is spawned, so a
-   loopback / private / link-local spelling is refused and `browser_extract` cannot
-   read an internal page back to the model. Name resolution happens inside the
-   container, so that half stays the governed sandbox network's job (ADR-0024 /
-   ADR-0025) rather than a control-plane resolver.
+   `browser_navigate` accepts **public `http(s)` targets only**, on both halves:
+   `BrowserSandbox::navigate` applies `agent_core::seams::is_public_url` and a
+   control-plane address lookup judged by `dns_guard::PublicResolver` before the
+   container is spawned (v10 F1). A loopback / private / link-local spelling — or
+   a public name that resolves to one — is refused before any image is pulled.
+   The runner re-checks the actual page URL after every op and includes it in the
+   response for a control-plane re-check, so implicit navigation through
+   `browser_evaluate` / `click` / `fill` cannot make `browser_extract` read an
+   internal page back to the model (v10 F2). A DNS rebind between the pre-spawn
+   lookup and the container's own resolution is not eliminated; the governed
+   sandbox network (ADR-0024 / ADR-0025) remains a third layer. Images must be
+   rebuilt from `docker/runner.mjs` for the runner-side check to be active.
 
 ## Consequences
 

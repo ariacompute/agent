@@ -46,11 +46,14 @@ accepts text content types.
 The `web` family ships with the cloud binary: `aria-agent-cloud`'s `web` feature
 is on by default and the image/release builds pass `--features web` explicitly.
 `aria-agent-tools`' own default build stays network-free for the SDK carriers.
-It is registered only when the governed egress policy can actually serve a fetch
-— an `allowlist` with entries, or a `denylist` — so the default `deny_all`
-deployment never offers two tools whose every call would end in a denial
-(`app.rs::web_family_is_servable`, v9 F1). Registering the family opens no egress
-by itself — every fetch still goes through that policy (ADR-0025) — and
+It is registered only when the tenant egress policy can actually serve a fetch
+— an `allowlist` with a public-spelling host, or a `denylist` — so neither a
+`deny_all` nor a list of only internal names offers two tools whose every call
+would end in a denial (`app.rs::web_family_is_servable`, v9 F1 / v10 F3). Agent
+assembly seeds the resolved policy from the tenant governance store, so a
+runtime policy change also decides servability for the next agent (v10 F5).
+Registering the family opens no egress by itself — every fetch still goes
+through that policy (ADR-0025) — and
 `web_search` stays `Unavailable` until `ARIA_WEB_SEARCH_URL` is set.
 
 The gate is both lexical and resolved: `is_public_url` judges the spelling, and
@@ -64,14 +67,17 @@ model, because the mapping walks the `reqwest` error's `source()` chain —
 terrain outside the gate (NAT64, 6to4, multicast, `240/4`, …) is listed in
 `docs/adr/0028-a2a-server.md` §9.
 
-The **other** way onto the network is the browser. `browser_navigate` runs the
-same spelling gate (`BrowserSandbox::navigate`) before the container is spawned,
-so a loopback / private / link-local URL never reaches it and `browser_extract`
-cannot read an internal page back to the model. The container resolves names
-itself, so only that half is enforced here; the rest is the governed sandbox
-network (ADR-0024 / ADR-0025). A provider registered on the `web` seam elsewhere
-(for example in the dsh runtime) must install **both** halves — the spelling
-check alone is the v8 N1 hole.
+The **other** way onto the network is the browser. `BrowserSandbox::navigate`
+runs both halves before the container is spawned: the spelling gate and a
+control-plane resolution check using the same `PublicResolver` rule as `web_*`
+(v10 F1). Because a URL can also be reached by clicking, filling or evaluating
+JS, the runner re-checks the page's actual URL after every op and the Rust side
+re-checks the reported `url` again; a result from a non-public page is discarded
+instead of being returned to the model (v10 F2). The governed sandbox network
+(ADR-0024 / ADR-0025) is a third layer and still the only defence against a
+rebind between the pre-spawn lookup and the container's own resolution. A
+provider registered on the `web` seam elsewhere (for example in the dsh runtime)
+must install both halves — the spelling check alone is the v8 N1 hole.
 
 Approval is **synchronous**. A real human-in-the-loop would need a bidirectional
 SSE channel and UI; until that exists, the honest answer is a refusal with a

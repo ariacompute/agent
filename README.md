@@ -293,9 +293,11 @@ cp .env.example .env
 > it via `env_file`, so the container process receives every variable directly.
 
 > **Web tools, egress and proxies.** `web_fetch` / `web_search` are offered only
-> when the egress policy can reach something — an `allowlist` with entries, or a
-> `denylist`. Under the default `deny_all` the family is not registered at all,
-> because every call would be a refusal. Both the web provider and A2A push call
+> when the tenant egress policy can reach a *public* host — an `allowlist` with a
+> public-spelling entry, or a `denylist`. Under the default `deny_all` the family
+> is not registered at all, because every call would be a refusal. Agent assembly
+> seeds that policy from the `/v1/governance/policy` store, so runtime tightening
+> reaches the next agent too. Both the web provider and A2A push call
 > `no_proxy()`: they deliberately ignore `HTTP(S)_PROXY`, since a proxy would
 > resolve the target name itself and move it past the public-target gate. A
 > deployment behind an egress proxy must allow those direct outbound connections.
@@ -620,11 +622,16 @@ and `browser_use` (switch). Example tool calls:
 { "name": "browser_extract",   "arguments": { "mode": "markdown" } }
 ```
 
-`browser_navigate` accepts **public http(s) targets only**: a loopback / private /
-link-local spelling (or a non-`http(s)` scheme) is refused before the container is
-spawned, so `browser_extract` cannot read an internal page back to the model. Name
-resolution happens *inside* the container, so that half stays the governed sandbox
-network's job rather than a control-plane resolver.
+`browser_navigate` accepts **public http(s) targets only**, and checks both the
+spelling and the address that name resolves to before the container is spawned: a
+public-looking name pointing at loopback is refused just like a literal private
+URL. The runner re-checks the page it actually ends on after every op — including
+implicit navigation from `browser_evaluate` / `click` / `fill` — and reports that
+URL back for a second control-plane check, so `browser_extract` cannot read an
+internal page back to the model. A DNS rebind between the pre-spawn check and the
+container's own resolution is not eliminated; the governed sandbox network stays
+a third layer. Browser images must be rebuilt from
+`crates/aria-agent-browser/docker/` for the runner-side check to be active.
 
 The family is available on **every** sandbox provider, not just `browser`: the
 browser container always comes from the Docker backend, while
@@ -858,7 +865,7 @@ Methods: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
   network lists those hosts in `A2A_PUSH_ALLOW_HOSTS` (`host` or `host:port`).
   `web_fetch` runs the same gate and re-checks every redirect hop (at most 5);
   the `web_*` family ships with the cloud binary and is offered only when the
-  egress policy can serve a fetch, and each fetch still needs the governed
+  tenant egress policy can serve a fetch, and each fetch still needs the governed
   egress allowlist.
 - **The card is public and honest.** It carries the agent name and the
   `A2A_CARDS_FILE` description/skills, never `instructions`, credentials or

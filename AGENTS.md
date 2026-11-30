@@ -109,7 +109,11 @@ kept as an explicit `native` fallback (ADR-0019).
    `audit_sink`, `metering`, `compression`, `idle_timeout_secs`, ...) is the only
    place defaults are defined — env vars (`AGENT_EGRESS_*`, ...) may override a
    value but never introduce a different default, and the resolved values are
-   logged at startup. Policy mutations are revision-guarded: a stale write gets
+   logged at startup. In the cloud the **tenant governance store is
+   authoritative**: `build_agent` seeds from it with `PolicyStore::seed` (keeping
+   its revision), so `/v1/governance/policy` tightening reaches `web_*` on the
+   next agent; env values only bootstrap a tenant with no stored row (v10 F5).
+   Policy mutations are revision-guarded: a stale write gets
    `409 Conflict`, never a last-writer-wins overwrite. `SandboxLifecycle` and task
    state are orthogonal — never report one as the other. Credential rotation has
    no cache window. Idle detection uses five signals (HTTP, exec, processes,
@@ -185,8 +189,12 @@ kept as an explicit `native` fallback (ADR-0019).
     solve_captcha) are exposed as a browser tool family routed through a
     `ToolHandler` before the shell fallback; the handler is injected for **every**
     sandbox provider (the browser container always comes from Docker), so the
-    table never lists a `browser_*` name no handler owns. Native engines (servo,
-    gosub) gracefully degrade unsupported ops to `BrowserError::Unsupported`. See
+    table never lists a `browser_*` name no handler owns. `navigate` checks both
+    URL spelling and the address it resolves to (injected `Lookup`, shared
+    `PublicResolver` rule) before spawning; the runner re-checks the actual page
+    URL after every op and reports it for a control-plane re-check, closing the
+    `browser_evaluate` / `click` / `fill` bypass. Native engines (servo, gosub)
+    gracefully degrade unsupported ops to `BrowserError::Unsupported`. See
     `docs/adr/0012-browser-sandbox.md`.
 13. **Memo is fully wired into the run loop.** The `aria-agent-memo` store is not
     just a recall/memorize backend — the agent (a) supplements vector `recall`
@@ -396,13 +404,16 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   literal and an injected gate, while production refuses the same URL lexically.
   Both `web` and A2A push clients call `no_proxy()`: an `HTTP(S)_PROXY` would
   resolve the name itself and put the target past the check. `browser_navigate`
-  runs the spelling half in `BrowserSandbox::navigate` before the container is
-  spawned; its resolution half belongs to the container, so the governed sandbox
-  network covers the rest (v9 F8).
+  runs **both** halves in `BrowserSandbox::navigate` before the container is
+  spawned (`aria-agent-browser` enables `dns-guard`; tests inject `Lookup`), and
+  the runner re-checks the actual page URL after every op so implicit navigation
+  cannot smuggle an internal page back (v10 F1/F2). The governed sandbox network
+  is a third layer, not the sole owner of the resolution half.
 * **`web_*` ships with the cloud binary, but is offered only when it can serve**:
   `aria-agent-cloud` enables the `web` feature by default, the assembly registers
-  it **only when the egress policy can reach a host** (an `allowlist` with
-  entries, or a `denylist`), and the Dockerfile / release build pass
+  it **only when the tenant egress policy can reach a public host** (an
+  `allowlist` with a public-spelling entry, or a `denylist`, seeded from the
+  governance store), and the Dockerfile / release build pass
   `--features web` explicitly
   (`tests/conventions.rs::the_cloud_binary_ships_the_web_tool_family` keeps the
   three in sync). Under the default `deny_all` the family is not registered, so

@@ -4,6 +4,7 @@
 
 use agent_browser::{
     BrowserCatalog, BrowserEngine, BrowserError, BrowserKind, BrowserSandbox, BrowserToolHandler,
+    Lookup,
 };
 use agent_core::context::MemoryContextStore;
 use agent_core::{ToolCall, ToolHandler, ToolResult};
@@ -18,7 +19,7 @@ use std::sync::Arc;
 struct FakeSandbox {
     response: String,
     fail_from: usize,
-    calls: AtomicUsize,
+    calls: Arc<AtomicUsize>,
 }
 
 impl FakeSandbox {
@@ -26,7 +27,7 @@ impl FakeSandbox {
         Self {
             response: response.to_string(),
             fail_from: usize::MAX,
-            calls: AtomicUsize::new(0),
+            calls: Arc::new(AtomicUsize::new(0)),
         }
     }
     /// Spawn fails once `spawn` has been called `fail_from` times or more.
@@ -34,8 +35,12 @@ impl FakeSandbox {
         Self {
             response: response.to_string(),
             fail_from,
-            calls: AtomicUsize::new(0),
+            calls: Arc::new(AtomicUsize::new(0)),
         }
+    }
+    /// A handle on the spawn counter, kept after the sandbox is moved.
+    fn spawns(&self) -> Arc<AtomicUsize> {
+        self.calls.clone()
     }
 }
 
@@ -87,11 +92,19 @@ impl Sandbox for FakeSandbox {
     }
 }
 
+/// Tests never touch DNS: navigation targets resolve to a public address here.
+fn public_lookup() -> Lookup {
+    Arc::new(|_host: String| {
+        Box::pin(async move { Ok(vec!["93.184.216.34:443".parse().unwrap()]) })
+    })
+}
+
 fn sandbox_with(response: &str, kind: BrowserKind) -> Arc<BrowserSandbox> {
-    Arc::new(BrowserSandbox::with_catalog(
+    Arc::new(BrowserSandbox::with_catalog_and_lookup(
         Box::new(FakeSandbox::ok(response)),
         BrowserCatalog::builtin(),
         kind,
+        public_lookup(),
     ))
 }
 
@@ -135,6 +148,59 @@ async fn navigate_forwards_op_and_parses_result() {
 }
 
 #[tokio::test]
+async fn resolution_gate_refuses_a_private_name_before_spawning() {
+    let inner = FakeSandbox::ok(r#"{"ok":true,"data":{}}"#);
+    let spawns = inner.spawns();
+    let private: Lookup = Arc::new(|_host: String| {
+        Box::pin(async move { Ok(vec!["127.0.0.1:443".parse().unwrap()]) })
+    });
+    let bs = BrowserSandbox::with_catalog_and_lookup(
+        Box::new(inner),
+        BrowserCatalog::builtin(),
+        BrowserKind::Chromium,
+        private,
+    );
+    let err = bs
+        .navigate("https://public-spelling.test")
+        .await
+        .expect_err("a name pointing at loopback must be refused");
+    assert!(matches!(err, BrowserError::InvalidParam(_)));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0, "no container was spawned");
+}
+
+#[tokio::test]
+async fn a_public_name_reaches_the_runner() {
+    let inner = FakeSandbox::ok(r#"{"ok":true,"data":{"url":"https://example.com"}}"#);
+    let spawns = inner.spawns();
+    let bs = BrowserSandbox::with_catalog_and_lookup(
+        Box::new(inner),
+        BrowserCatalog::builtin(),
+        BrowserKind::Chromium,
+        public_lookup(),
+    );
+    bs.navigate("https://example.com")
+        .await
+        .expect("navigate ok");
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_runner_result_from_a_non_public_page_is_discarded() {
+    // The URL did not come from `navigate`: evaluate / click / fill can move
+    // the page after the navigation gate ran (v10 F2).
+    let bs = sandbox_with(
+        r#"{"ok":true,"data":{"text":"secret","url":"http://10.0.0.5/admin"}}"#,
+        BrowserKind::Chromium,
+    );
+    let err = bs
+        .extract()
+        .await
+        .expect_err("internal page content must not reach the model");
+    assert!(matches!(err, BrowserError::Engine(_)));
+    assert!(err.to_string().contains("10.0.0.5"));
+}
+
+#[tokio::test]
 async fn empty_url_is_invalid_param() {
     let bs = sandbox_with(r#"{"ok":true,"data":{}}"#, BrowserKind::Chromium);
     assert!(matches!(
@@ -159,10 +225,11 @@ async fn unsupported_op_degrades_gracefully() {
 
 #[tokio::test]
 async fn no_daemon_surfaces_spawn_error() {
-    let bs = BrowserSandbox::with_catalog(
+    let bs = BrowserSandbox::with_catalog_and_lookup(
         Box::new(FakeSandbox::fail_after("", 0)),
         BrowserCatalog::builtin(),
         BrowserKind::Chromium,
+        public_lookup(),
     );
     let err = bs.navigate("https://x.com").await.expect_err("no daemon");
     assert!(matches!(err, BrowserError::Spawn(_)));
@@ -181,10 +248,11 @@ async fn switch_to_changes_active_engine() {
 async fn switch_to_rolls_back_on_spawn_failure() {
     // First spawn (initial ensure) succeeds; the spawn triggered by switch_to
     // fails, so the engine must remain Chromium.
-    let bs = BrowserSandbox::with_catalog(
+    let bs = BrowserSandbox::with_catalog_and_lookup(
         Box::new(FakeSandbox::fail_after("", 1)),
         BrowserCatalog::builtin(),
         BrowserKind::Chromium,
+        public_lookup(),
     );
     // Prime the initial container.
     let _ = bs.navigate("https://x.com").await;

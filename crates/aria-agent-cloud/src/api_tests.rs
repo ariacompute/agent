@@ -152,6 +152,7 @@ pub fn harness_with(
         teams: Arc::new(aria_agent_orchestrator::MemoryTeams::new()),
         schedule: Arc::new(aria_agent_orchestrator::MemorySchedule::new()),
         titles: mem.clone(),
+        governance: Arc::new(crate::governance::MemoryGovernanceStore::new()),
         key_cache: KeyCache::new(Duration::from_secs(60)),
         make_model,
         make_sandbox,
@@ -184,6 +185,7 @@ pub fn harness_with_rsi(rsi: RsiState) -> Harness {
         teams: Arc::new(aria_agent_orchestrator::MemoryTeams::new()),
         schedule: Arc::new(aria_agent_orchestrator::MemorySchedule::new()),
         titles: mem.clone(),
+        governance: Arc::new(crate::governance::MemoryGovernanceStore::new()),
         key_cache: KeyCache::new(Duration::from_secs(60)),
         make_model: Arc::new(|| Box::new(StubModel::new("agent"))),
         make_sandbox: Arc::new(|| Arc::new(StubSandbox) as Arc<dyn Sandbox>),
@@ -234,6 +236,7 @@ pub fn harness_with_schedule(schedule: Arc<dyn agent_core::seams::ScheduleSeam>)
         teams: Arc::new(aria_agent_orchestrator::MemoryTeams::new()),
         schedule,
         titles: mem.clone(),
+        governance: Arc::new(crate::governance::MemoryGovernanceStore::new()),
         key_cache: KeyCache::new(Duration::from_secs(60)),
         make_model: Arc::new(|| Box::new(StubModel::new("agent"))),
         make_sandbox: Arc::new(|| Arc::new(StubSandbox) as Arc<dyn Sandbox>),
@@ -271,6 +274,7 @@ pub fn harness_with_context(fail_recall: bool, fail_relations: bool) -> Harness 
         teams: Arc::new(aria_agent_orchestrator::MemoryTeams::new()),
         schedule: Arc::new(aria_agent_orchestrator::MemorySchedule::new()),
         titles: mem.clone(),
+        governance: Arc::new(crate::governance::MemoryGovernanceStore::new()),
         key_cache: KeyCache::new(Duration::from_secs(60)),
         make_model,
         make_sandbox,
@@ -2042,6 +2046,7 @@ pub fn harness_with_context_failing_all() -> Harness {
         teams: Arc::new(aria_agent_orchestrator::MemoryTeams::new()),
         schedule: Arc::new(aria_agent_orchestrator::MemorySchedule::new()),
         titles: mem.clone(),
+        governance: Arc::new(crate::governance::MemoryGovernanceStore::new()),
         key_cache: KeyCache::new(Duration::from_secs(60)),
         make_model,
         make_sandbox,
@@ -2122,6 +2127,7 @@ mod faulty {
             teams: Arc::new(aria_agent_orchestrator::MemoryTeams::new()),
             schedule: Arc::new(aria_agent_orchestrator::MemorySchedule::new()),
             titles: mem.clone(),
+            governance: Arc::new(crate::governance::MemoryGovernanceStore::new()),
             key_cache: KeyCache::new(Duration::from_secs(60)),
             make_model,
             make_sandbox,
@@ -2228,6 +2234,7 @@ pub fn harness_with_session_failure(fail: &'static [&'static str]) -> Harness {
         teams: Arc::new(aria_agent_orchestrator::MemoryTeams::new()),
         schedule: Arc::new(aria_agent_orchestrator::MemorySchedule::new()),
         titles: mem.clone(),
+        governance: Arc::new(crate::governance::MemoryGovernanceStore::new()),
         key_cache: KeyCache::new(Duration::from_secs(60)),
         make_model: Arc::new(|| Box::new(StubModel::new("agent"))),
         make_sandbox: Arc::new(|| Arc::new(StubSandbox) as Arc<dyn Sandbox>),
@@ -2943,10 +2950,25 @@ async fn cloud_builds_agents_with_the_web_family() {
     assert!(!names.contains(&"web_fetch"), "{names:?}");
     assert!(!names.contains(&"web_search"), "{names:?}");
 
-    // One allowlisted host makes the family servable.
-    let mut cfg = crate::app::agent_config("webby", "you can look things up", "sess-web");
-    cfg.egress_mode = "allowlist".into();
-    cfg.egress_allow = vec!["example.com".into()];
+    use agent_core::seams::{EgressMode, EgressPolicy, HostPattern};
+
+    // The tenant policy is authoritative (v10 F5): write it through the same
+    // store the governance routes use, then build with a default cfg. If the
+    // assembly config still won, the family would be absent here.
+    let tenant = EgressPolicy::new(
+        7,
+        EgressMode::Allowlist,
+        vec![HostPattern::parse("example.com").unwrap()],
+        Vec::new(),
+    );
+    let tenant = h
+        .state
+        .governance
+        .replace_policy(&principal.id, None, tenant)
+        .await
+        .expect("tenant policy");
+    let revision = tenant.revision;
+    let cfg = crate::app::agent_config("webby", "you can look things up", "sess-web");
     let agent = crate::app::build_agent_with_config(&h.state, cfg, &principal)
         .await
         .expect("agent");
@@ -2954,6 +2976,16 @@ async fn cloud_builds_agents_with_the_web_family() {
     let names: Vec<&str> = agent.tools().iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"web_fetch"), "{names:?}");
     assert!(names.contains(&"web_search"), "{names:?}");
+    assert_eq!(
+        h.state
+            .governance
+            .policy(&principal.id)
+            .await
+            .unwrap()
+            .revision,
+        revision,
+        "seeding the agent must not bump the tenant revision"
+    );
 
     let handler = agent
         .handlers()
@@ -2993,13 +3025,72 @@ async fn cloud_builds_agents_with_the_web_family() {
     assert!(denied.content.contains("allowlist"), "{}", denied.content);
 
     // A denylist reaches every host it does not name, so the family is offered.
-    let mut cfg = crate::app::agent_config("webby", "you can look things up", "sess-web-deny");
-    cfg.egress_mode = "denylist".into();
+    h.state
+        .governance
+        .replace_policy(
+            &principal.id,
+            None,
+            EgressPolicy::new(0, EgressMode::Denylist, Vec::new(), Vec::new()),
+        )
+        .await
+        .expect("tenant denylist");
+    let cfg = crate::app::agent_config("webby", "you can look things up", "sess-web-deny");
     let agent = crate::app::build_agent_with_config(&h.state, cfg, &principal)
         .await
         .expect("agent");
     let names: Vec<&str> = agent.tools().iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"web_fetch"), "{names:?}");
+}
+
+/// v10 F5: tightening `/v1/governance/policy` at runtime must reach the next
+/// agent's `web_*` family, not just the egress proxy's decision.
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn a_runtime_policy_tightening_removes_the_web_family() {
+    use agent_core::seams::{EgressMode, EgressPolicy, HostPattern};
+
+    let _env = env_admin().await;
+    let h = harness();
+    let principal = Principal::admin();
+    h.state
+        .governance
+        .replace_policy(
+            &principal.id,
+            None,
+            EgressPolicy::new(
+                0,
+                EgressMode::Allowlist,
+                vec![HostPattern::parse("example.com").unwrap()],
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("tenant allowlist");
+
+    let build = || {
+        crate::app::build_agent_with_config(
+            &h.state,
+            crate::app::agent_config("webby", "look things up", "sess-tighten"),
+            &principal,
+        )
+    };
+    let before = build().await.expect("agent before tightening");
+    assert!(before.tools().iter().any(|t| t.name == "web_fetch"));
+
+    let mut tenant = h.state.governance.policy(&principal.id).await.unwrap();
+    tenant.mode = EgressMode::DenyAll;
+    tenant.allowed.clear();
+    h.state
+        .governance
+        .replace_policy(&principal.id, None, tenant)
+        .await
+        .expect("tenant deny_all");
+
+    let after = build().await.expect("agent after tightening");
+    assert!(
+        !after.tools().iter().any(|t| t.name == "web_fetch"),
+        "the runtime policy must decide servability"
+    );
 }
 
 #[tokio::test]

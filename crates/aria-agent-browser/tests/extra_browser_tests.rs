@@ -4,7 +4,7 @@
 
 use agent_browser::{
     browser_tools, default_browser, BrowserCatalog, BrowserEngine, BrowserError, BrowserKind,
-    BrowserSandbox, BrowserToolHandler,
+    BrowserSandbox, BrowserToolHandler, Lookup,
 };
 use agent_core::context::{ContextStore, MemoryContextStore};
 use agent_core::{ToolCall, ToolHandler};
@@ -113,11 +113,19 @@ impl Sandbox for Shared {
     }
 }
 
+/// Tests never touch DNS: navigation targets resolve to a public address here.
+fn public_lookup() -> Lookup {
+    Arc::new(|_host: String| {
+        Box::pin(async move { Ok(vec!["93.184.216.34:443".parse().unwrap()]) })
+    })
+}
+
 fn sandbox(response: &str, kind: BrowserKind) -> Arc<BrowserSandbox> {
-    Arc::new(BrowserSandbox::with_catalog(
+    Arc::new(BrowserSandbox::with_catalog_and_lookup(
         Box::new(Shared(FakeSandbox::new(response))),
         BrowserCatalog::builtin(),
         kind,
+        public_lookup(),
     ))
 }
 
@@ -127,10 +135,11 @@ fn ctx() -> Arc<dyn ContextStore> {
 
 #[tokio::test]
 async fn exec_transport_failures_map_to_browser_exec_errors() {
-    let bs = Arc::new(BrowserSandbox::with_catalog(
+    let bs = Arc::new(BrowserSandbox::with_catalog_and_lookup(
         Box::new(Shared(FakeSandbox::exec_broken())),
         BrowserCatalog::builtin(),
         BrowserKind::Chromium,
+        public_lookup(),
     ));
     let err = bs.navigate("https://acme.test").await.unwrap_err();
     assert!(matches!(err, BrowserError::Exec(_)), "{err:?}");
@@ -170,10 +179,11 @@ async fn every_engine_operation_forwards_its_op() {
 #[tokio::test]
 async fn empty_parameters_are_rejected_before_touching_the_engine() {
     let inner = FakeSandbox::new(r#"{"ok":true,"data":{}}"#);
-    let bs = BrowserSandbox::with_catalog(
+    let bs = BrowserSandbox::with_catalog_and_lookup(
         Box::new(Shared(inner.clone())),
         BrowserCatalog::builtin(),
         BrowserKind::Chromium,
+        public_lookup(),
     );
     assert!(matches!(
         bs.click("  ").await,
@@ -192,12 +202,35 @@ async fn empty_parameters_are_rejected_before_touching_the_engine() {
 }
 
 #[tokio::test]
-async fn switch_to_records_an_image_override() {
+async fn evaluate_refuses_obvious_navigation_writes() {
     let inner = FakeSandbox::new(r#"{"ok":true,"data":{}}"#);
-    let bs = BrowserSandbox::with_catalog(
+    let bs = BrowserSandbox::with_catalog_and_lookup(
         Box::new(Shared(inner.clone())),
         BrowserCatalog::builtin(),
         BrowserKind::Chromium,
+        public_lookup(),
+    );
+    for js in [
+        "location.href = 'http://10.0.0.5/admin'",
+        "window.open('http://10.0.0.5/admin')",
+    ] {
+        let err = bs.evaluate(js).await.expect_err("navigation write refused");
+        assert!(matches!(err, BrowserError::InvalidParam(_)));
+    }
+    assert!(inner.images().is_empty(), "no container was spawned");
+    bs.evaluate("document.title")
+        .await
+        .expect("a read-only expression still works");
+}
+
+#[tokio::test]
+async fn switch_to_records_an_image_override() {
+    let inner = FakeSandbox::new(r#"{"ok":true,"data":{}}"#);
+    let bs = BrowserSandbox::with_catalog_and_lookup(
+        Box::new(Shared(inner.clone())),
+        BrowserCatalog::builtin(),
+        BrowserKind::Chromium,
+        public_lookup(),
     );
     bs.switch_to(BrowserKind::Camoufox, Some("custom/camoufox:test".into()))
         .await
@@ -360,10 +393,11 @@ async fn handler_renders_a_long_screenshot_snippet() {
 
 #[tokio::test]
 async fn a_crashing_runner_surfaces_its_exit_status() {
-    let bs = BrowserSandbox::with_catalog(
+    let bs = BrowserSandbox::with_catalog_and_lookup(
         Box::new(Shared(FakeSandbox::failing("node: not found\n"))),
         BrowserCatalog::builtin(),
         BrowserKind::Chromium,
+        public_lookup(),
     );
     let err = bs
         .navigate("https://x.test")
@@ -377,10 +411,11 @@ async fn a_crashing_runner_surfaces_its_exit_status() {
 #[tokio::test]
 async fn browser_sandbox_delegates_the_sandbox_trait() {
     let inner = FakeSandbox::new(r#"{"ok":true,"data":{}}"#);
-    let bs = BrowserSandbox::with_catalog(
+    let bs = BrowserSandbox::with_catalog_and_lookup(
         Box::new(Shared(inner.clone())),
         BrowserCatalog::builtin(),
         BrowserKind::Chromium,
+        public_lookup(),
     );
     let spec = ExecSpec::command(vec!["node".into()]);
     let handle = bs.spawn(&spec).await.unwrap();
@@ -411,10 +446,11 @@ fn tool_schemas_are_exposed() {
 #[tokio::test]
 async fn navigate_refuses_a_non_public_target_before_reaching_the_container() {
     let inner = FakeSandbox::new(r#"{"ok":true,"data":{}}"#);
-    let bs = Arc::new(BrowserSandbox::with_catalog(
+    let bs = Arc::new(BrowserSandbox::with_catalog_and_lookup(
         Box::new(Shared(inner.clone())),
         BrowserCatalog::builtin(),
         BrowserKind::Chromium,
+        public_lookup(),
     ));
 
     let err = bs

@@ -717,6 +717,7 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         teams,
         schedule,
         titles,
+        governance: aria_agent_cloud::governance::global_store(),
         key_cache,
         make_model,
         make_sandbox,

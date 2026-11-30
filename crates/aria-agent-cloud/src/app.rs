@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 
 use crate::api;
 use crate::auth::{require_auth, KeyCache, Principal};
+use crate::governance::GovernanceStore;
 use crate::store::{AgentStore, ApiKeyStore, RsiStore, SessionStore, TitleRow, TitleStore};
 use crate::AppError;
 
@@ -74,6 +75,9 @@ pub struct AppState {
     pub schedule: Arc<dyn agent_core::seams::ScheduleSeam>,
     /// Session titles: the `SessionEvent::TitleSet` projection.
     pub titles: Arc<dyn TitleStore>,
+    /// Tenant egress policy, same store the `/v1/governance/policy` routes use.
+    /// Agent assembly seeds from it so a runtime tightening reaches `web_*`.
+    pub governance: Arc<dyn GovernanceStore>,
     /// In-memory cache for API-key resolution (with revocation TTL).
     pub key_cache: KeyCache,
     pub make_model: MakeModel,
@@ -267,19 +271,24 @@ fn config_error(error: impl std::fmt::Display) -> AppError {
     AppError::Core(CoreError::Config(error.to_string()))
 }
 
-/// Whether the resolved egress policy can reach **any** host.
+/// Whether the resolved egress policy can reach **any** public host.
 ///
 /// The `web_*` family is only offered when a fetch can succeed: a deny-all
 /// policy would give the model two tools whose every call ends in "denied"
 /// (v9 F1), which is exactly the "never offer a tool the deployment cannot
-/// serve" invariant of ADR-0016. `allowlist` needs at least one entry (the
-/// policy itself refuses the empty case), `denylist` can reach everything it
-/// does not name.
+/// serve" invariant of ADR-0016. Counting allowlist *entries* was not enough
+/// (v10 F3): a list that names only `localhost` / `127.0.0.1` mounts a family
+/// whose every call is refused by the public-target gate. A wildcards base is
+/// judged without the `*.` label. `denylist` can reach everything it does not
+/// name, and cannot be enumerated here.
 #[cfg(feature = "web")]
 fn web_family_is_servable(policy: &EgressPolicy) -> bool {
     match policy.mode {
         EgressMode::DenyAll => false,
-        EgressMode::Allowlist => !policy.allowed.is_empty(),
+        EgressMode::Allowlist => policy.allowed.iter().any(|host| {
+            let bare = host.as_str().strip_prefix("*.").unwrap_or(host.as_str());
+            agent_core::seams::is_public_url(&format!("https://{bare}"))
+        }),
         EgressMode::Denylist => true,
     }
 }
@@ -338,6 +347,15 @@ pub(crate) async fn build_agent_inner_with(
         tenant,
     )
     .map_err(|e| AppError::BadRequest(format!("governance: {e}")))?;
+    // The tenant policy is authoritative for this agent, not just for the egress
+    // proxy: seed the resolved stack from the same store the governance routes
+    // write, so `PATCH /v1/governance/policy` also tightens `web_fetch` (v10 F5).
+    // `seed` keeps the store's revision, so audit records and the governance API agree.
+    let tenant_policy = state.governance.policy(tenant).await?;
+    governance
+        .policy_store()
+        .seed(tenant_policy)
+        .map_err(config_error)?;
     let projector = governance.projector();
 
     // Network enforcement: every sandbox joins an internal network (no default
@@ -971,7 +989,36 @@ mod tests {
                 vec![host()],
                 Vec::new()
             )),
-            "one allowlisted host is enough"
+            "one public allowlisted host is enough"
+        );
+        for internal in ["localhost", "127.0.0.1", "10.0.0.5", "*.localhost"] {
+            assert!(
+                !web_family_is_servable(&EgressPolicy::new(
+                    1,
+                    EgressMode::Allowlist,
+                    vec![HostPattern::parse(internal).unwrap()],
+                    Vec::new()
+                )),
+                "an allowlist of only `{internal}` cannot serve any fetch"
+            );
+        }
+        assert!(
+            web_family_is_servable(&EgressPolicy::new(
+                1,
+                EgressMode::Allowlist,
+                vec![HostPattern::parse("*.example.com").unwrap()],
+                Vec::new()
+            )),
+            "a wildcard over public names is servable"
+        );
+        assert!(
+            web_family_is_servable(&EgressPolicy::new(
+                1,
+                EgressMode::Allowlist,
+                vec![HostPattern::parse("localhost").unwrap(), host()],
+                Vec::new()
+            )),
+            "one public host is enough even when an internal one is listed"
         );
         assert!(
             web_family_is_servable(&EgressPolicy::new(

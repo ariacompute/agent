@@ -34,6 +34,19 @@ resolved once at assembly and never per tool call.
 | `web_*` tools | in-process HTTP via the gateway | yes |
 | sandbox traffic | `HTTP_PROXY`/`HTTPS_PROXY` → local proxy | plaintext HTTP only |
 
+### One store, two consumers
+
+The tenant `egress_policies` row is the single source of truth. `/v1/governance/policy`
+reads and writes it with revision guards; the egress sidecar asks about it through
+`/internal/egress/*`; and `build_agent` seeds the resolved per-agent policy stack
+from the same row (`PolicyStore::seed`, which keeps the store's revision). So
+`web_fetch` / `web_search` — and whether they are offered at all — follow a
+runtime tightening on the next agent, instead of silently keeping the
+assembly-time decision (v10 F5). `AGENT_EGRESS_*` environment values bootstrap a
+tenant that has no stored row yet; they do not override an existing tenant policy.
+The revision reported by the governance API is therefore the same one in the
+agent's audit records.
+
 `CONNECT` requests (HTTPS) are **decided and audited, then blind-tunnelled**.
 There is deliberately no TLS interception:
 

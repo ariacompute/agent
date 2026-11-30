@@ -47,12 +47,14 @@ already-frozen `ContextStore` / `ToolHandler` contracts (zero new public ABI).
    `aria-agent-browser`'s tool family. Tool results are persisted as `ToolResult`
    fragments so later turns can recall them.
 
-4. **SDK / FFI wiring.** `ariacompute-agent`'s `make_agent` now always builds the
-   agent with `Agent::with_handlers`, injecting a `MemoToolHandler` (and, for
-   `sandbox_provider = "browser"`, a `BrowserToolHandler`). It sets
-   `memory_graph = true` and `memory_compact_threshold = 32` (full integration;
-   core's own unit tests stay hermetic at the default `false`/`0`). `sdk_tools()`
-   appends `memo_tools()`; the FFI export surface is unchanged.
+4. **SDK / FFI boundary.** `ariacompute-agent` is a thin HTTP client for the
+   cloud beta Agents API. It does **not** embed the agent loop, a sandbox, a
+   model client, a context store or any tool handler: memo and browser tool
+   families live in the server-side runtime and are reached only through
+   `/v1/agents/...` calls. `memory_graph = true` and
+   `memory_compact_threshold = 32` are server-side deployment settings (core's
+   own unit tests stay hermetic at the default `false`/`0`). The FFI export
+   surface is unchanged.
 
 ## Consequences
 

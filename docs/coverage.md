@@ -33,9 +33,9 @@ statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
 opt-outs (see below). A run with no opt-outs reads:
 
 ```
-lines measured: 38069/38082 (99.97%)
+lines measured: 38256/38269 (99.97%)
 closing-delimiter artifacts: 13 (no statement; not counted)
-lines included: 38069/38069 (100.00%)
+lines included: 38256/38256 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 

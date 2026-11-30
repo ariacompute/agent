@@ -216,7 +216,8 @@ see `docs/followups/*` for the downstream cleanups.
       appends `browser_tools()`. (Originally only for `sandbox_provider =
       "browser"`; since the v9 F8 follow-up the handler is injected for every
       provider — see item 9 below.)
-- [x] `ariacompute-agent`: `sdk_tools()` appends `browser_tools()`; exported FFI
+- [x] `ariacompute-agent`: unchanged thin HTTP client — the browser tool family
+      is server-side only; no embedded runtime or tool handler. Exported FFI
       surface unchanged (no `just ffi` regeneration needed).
 - [x] `docs/adr/0012-browser-sandbox.md`: six-image catalog, container reuse,
       dynamic selection/switching, graceful degradation decision.
@@ -239,18 +240,18 @@ see `docs/followups/*` for the downstream cleanups.
 - [x] `aria-agent-core/src/context/mod.rs` + `aria-agent-memo/src/lib.rs`:
       `compact` reuses the existing `__compact__{session}` note id (idempotent), so
       repeated compactions overwrite instead of accumulating.
-- [x] `ariacompute-agent/src/lib.rs`: `make_agent` always builds via
-      `Agent::with_handlers`, injecting `MemoToolHandler` (and `BrowserToolHandler`
-      for `sandbox_provider = "browser"`); sets `memory_graph = true`,
-      `threshold = 32`; `sdk_tools()` appends `memo_tools()`. FFI export unchanged.
+- [x] `ariacompute-agent/src/lib.rs`: unchanged thin HTTP client — no embedded
+      `Agent`, handlers or tool families. `memory_graph = true` and
+      `threshold = 32` are server-side settings for the cloud runtime. FFI
+      export unchanged.
 - [x] `aria-agent-cloud/src/main.rs`: keep `memory_graph = false` (PgContextStore
       supports it; enable per-deployment).
 - [x] `docs/adr/0013-agent-memo-integration.md`: graph memory + default backend +
       tool family decision.
 - [x] Tests: `ariacompute-agent` end-to-end with a real `MemoContextStore` —
       cross-turn recall, memory-graph edges, memo tools persist/query, idempotent
-      compaction; plus `sdk_tools()` asserts 4 memo tools. `cargo test --workspace`
-      green; `cargo fmt` + `clippy` clean.
+      compaction; the server-side memo tool family is asserted by core tests.
+      `cargo test --workspace` green; `cargo fmt` + `clippy` clean.
 
 ## eMudhra / emSign 证书私钥泄露响应（2026-10）
 
@@ -1109,6 +1110,60 @@ F4 — it was 1 failed before);
 `crates/aria-agent-core/src/seams/dns_guard.rs` (1 `SF:` record, 160 `DA:`
 records, all covered) — the F3 blind spot is closed; **0** `LCOV_EXCL_LINE`
 opt-outs.
+
+## v10 review fixes (F1–F6)
+
+Following `agent-completeness-assessment-v10.md` (HEAD `4ffc8e3`). Six findings,
+all taken. The browser tool family stays available on every sandbox provider;
+the resolution half of its public-target gate moves into the control plane, and
+the tenant governance store becomes authoritative for `web_*`.
+
+- [x] **1 / F1 — resolution half in the control plane.** `aria-agent-browser`
+      now enables `aria-agent-core/dns-guard`. `BrowserSandbox` carries an
+      injectable `Lookup`; `ensure_public_resolution` resolves the host and asks
+      `PublicResolver::public_only().filter` before the container is spawned.
+      Tests cover public / private / mixed answers, lookup failure, literals,
+      malformed URLs and the default resolver (`localhost`), and assert zero
+      spawns on refusal.
+- [x] **2 / F2 — gate navigation events, not one tool.** `docker/runner.mjs`
+      re-checks the page's actual URL after every op, refuses a non-public page,
+      and returns `data.url` for every success. `BrowserSandbox::op` re-checks
+      that URL in Rust (so `evaluate` / `click` / `fill` / `extract` are covered),
+      and `evaluate` rejects obvious location / `window.open` writes. Images
+      must be rebuilt from `docker/` for the runner half to be active; older
+      images omit `url` and stay compatible with the control-plane checks.
+- [x] **3 / F3 — servability asks about hosts.** `web_family_is_servable` now
+      requires a public-spelling allowlist entry (wildcard base included)
+      instead of counting entries. Cases for `localhost`, `127.0.0.1`, private
+      ranges and `*.localhost` join the existing four.
+- [x] **4 / F4 — the env sentinel sees constants.** `tests/conventions.rs`
+      reads `env::var("…")`, the governance `get("AGENT_…")` reader and
+      `*_ENV` string constants, so `ARIA_WEB_SEARCH_URL` is protected. The
+      helper has a unit test and an A/B check: deleting the template line makes
+      the sentinel fail on that exact name; the file is restored byte-for-byte.
+- [x] **5 / F5 — tenant policy seeding.** `PolicyStore::seed` installs a policy
+      verbatim, keeping its revision. `AppState` carries the tenant
+      governance store; `build_agent` seeds from it before deciding the `web_*`
+      family. A runtime `deny_all` therefore removes the family on the next
+      agent. `AGENT_EGRESS_*` now only bootstrap a tenant with no stored row.
+- [x] **6 / F6 — FFI docs match the client.** ADR-0013 §4 and the three FFI
+      paragraphs in `task.md` describe the thin HTTP client, with no embedded
+      runtime or SDK-side tool family; a conventions test pins the manifest's
+      lack of runtime dependencies and the absence of the stale function names
+      in both docs.
+
+Doc sync: `requirements.md` §4/§12, both READMEs, ADR-0012 §9, ADR-0016,
+ADR-0025, `AGENTS.md` rules 5b/12 and the testing notes.
+
+Gate on this tree: `cargo fmt --all -- --check` clean;
+`cargo clippy --workspace --all-targets -- -D warnings` and the `--all-features`
+variant both 0 warnings; `cargo test --workspace` **1455 passed / 0 failed**
+(v9 was 1441); `cargo test --workspace --all-features` **1456 passed / 0
+failed**. `./scripts/coverage.sh` two passes green: both
+`lines measured 38256/38269 (99.97%)`, **13** closing-delimiter artifacts,
+`lines included 38256/38256 (100.00%)`, **0** `LCOV_EXCL_LINE` opt-outs.
+`cargo build -p ariacompute-agent` + `cargo run -p aria-agent-ffigen` regenerate
+Swift/Kotlin with **0** binding diffs — the FFI surface is unchanged.
 
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process

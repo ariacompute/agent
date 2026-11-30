@@ -23,7 +23,7 @@ pub use engine::{
     BrowserCatalog, BrowserEngine, BrowserError, BrowserKind, BrowserOp, BrowserRequest,
     BrowserResponse, BrowserResult, BrowserSpec,
 };
-pub use sandbox::BrowserSandbox;
+pub use sandbox::{ensure_public_resolution, BrowserSandbox, Lookup};
 pub use tools::{browser_tools, BrowserToolHandler};
 
 /// Convenience: build a [`BrowserSandbox`] with the default engine from the
