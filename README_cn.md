@@ -269,7 +269,7 @@ cp .env.example .env
 | `A2A_PUBLIC_URL` | _(空)_ → `http://127.0.0.1:<port>` | 卡里公布的源站（`url = {A2A_PUBLIC_URL}/a2a`）。卡无法从被代理的请求推断外部地址，所以真实部署必须设；回落 loopback 时启动会打 warn。 |
 | `A2A_CARDS_FILE` | _(空)_ | JSON 文件，覆盖卡的 `description` 与 `skills`（camelCase）。不配置时卡写 `"{name} (A2A agent)"` 并只提供一条中性的 `chat` 技能。文件格式错误会**启动失败**。 |
 | `A2A_PUSH_ALLOW_HOSTS` | _(空)_ → 仅公网目标 | 逗号分隔的 push 目标放行名单，仅用于**非公网**地址：`host`（任意端口）或 `host:port`（IPv6 可写 `::1` 或 `[::1]`）。留空即拒绝 loopback / 私网 / link-local / 云元数据目标，注册时判一次、每次 POST 前再判一次——后一次还会解析域名，指向这些地址的公共域名同样被拒。只有确实要往内网推的部署才填；非空启动会打 warn。 |
-| `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title","url","snippet"}` 的 JSON 数组。不配置时 `web_fetch` 照常可用。该族随二进制交付，每次抓取仍要过受治理的出网白名单。 |
+| `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title","url","snippet"}` 的 JSON 数组。不配置时 `web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。 |
 | `RUST_LOG` | `info` | Rust 日志级别：`error` \| `warn` \| `info` \| `debug` \| `trace`。 |
 | `CLOUD_PORT` | `3000` | 对 `cloud` 服务**直连**暴露的主机端口（容器内始终监听 3000）。 |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | sandbox 使用的 Docker Engine API 端点（DooD）。可改为远程 / DinD 守护进程。 |
@@ -279,11 +279,18 @@ cp .env.example .env
 | `SANDBOX_MEMORY` | `512m` | 每个工具的 sandbox 内存上限，可读单位（`512m`、`1g` …）。作用于 Docker 与 Kata；Cube 为 best-effort。 |
 | `SANDBOX_PIDS_LIMIT` | `256` | sandbox 内最大进程数（pids cgroup）。作用于 Docker 与 Kata；Cube 为 best-effort。 |
 | `NGINX_PORT` | `80` | `nginx` 反向代理对外暴露的主机端口（转发到 `cloud:3000`）。 |
+| `ARIACOMPUTE_BROWSER_ENGINE` | `chromium` | 浏览器 run 启动时的引擎（`servo` \| `obscura` \| `chromium` \| `gosub` \| `camoufox` \| `lightpanda`）。未识别的值回落 Chromium，不会让启动失败。 |
 | `ARIACOMPUTE_BROWSER_IMAGE_<KIND>` | _(未设置)_ | 浏览器 sandbox 按引擎的镜像覆盖；`<KIND>` ∈ `SERVO` / `OBSCURA` / `CHROMIUM` / `GOSUB` / `CAMOUFOX` / `LIGHTPANDA`（如 `ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM=my/playwright:latest`）。缺省回退内置默认值。 |
 
 > `.env` 已被 git 忽略；`.env.example` 是提交到仓库的模板。Compose 会自动加载
 > `.env` 做变量替换，且 `cloud` 服务通过 `env_file` 直接读取它，因此容器进程能
 > 拿到每一个变量。
+
+> **Web 工具、出网策略与代理。** 只有 egress 策略确实能到达某个主机时（`allowlist`
+> 有条目，或 `denylist`），才会挂载 `web_fetch` / `web_search`；默认的 `deny_all`
+> 下整族不注册，因为每次调用都只会被拒。web provider 与 A2A push 都调用
+> `no_proxy()`：**有意忽略 `HTTP(S)_PROXY`**，否则代理会替进程解析目标域名，把目标
+> 挪到公网闸门之外。经代理出网的企业部署必须放行这两条直连。
 
 > **客户端密钥一致性。** 每个客户端（例如用 `-PagentCloudApiKey=...` 构建的 cockpit
 > Android App）会把 `AGENT_CLOUD_API_KEY`（或经 `POST /v1/api-keys` 发放的密钥）原样
@@ -546,9 +553,9 @@ bind 源路径会在守护进程那台机器上解析；正因如此，会话既
 | `servo` | Servo（Rust） | 原生引擎；仅 navigate + extract，其余操作降级为 `Unsupported`。 |
 | `gosub` | Gosub engine（Rust） | 原生引擎；仅 navigate + extract，其余操作降级为 `Unsupported`。 |
 
-用 `sandbox_provider = "browser"`（默认 kind `chromium`）开启。可在启动时选择
-引擎，**也可在运行时切换**——`browser_use` 工具会销毁当前容器、按 catalog 拉起新
-镜像；若镜像不可用则安全回退（不 panic、不掉线）：
+该族在每次 run 都可用——`sandbox_provider` 不决定它是否挂载（见下），默认从
+`chromium` 引擎起步。可在启动时选择引擎，**也可在运行时切换**——`browser_use` 工具会
+销毁当前容器、按 catalog 拉起新镜像；若镜像不可用则安全回退（不 panic、不掉线）：
 
 ```json
 { "name": "browser_use", "arguments": { "engine": "camoufox" } }
@@ -563,6 +570,17 @@ bind 源路径会在守护进程那台机器上解析；正因如此，会话既
 { "name": "browser_navigate", "arguments": { "url": "https://example.com" } }
 { "name": "browser_extract",   "arguments": { "mode": "markdown" } }
 ```
+
+`browser_navigate` 只接受**公网 http(s) 目标**：loopback / 私有 / link-local 拼写（以及非
+`http(s)` scheme）会在容器拉起**之前**被拒绝，`browser_extract` 因此读不回内网页面。域名
+解析发生在**容器内**，那一半由受治理的沙箱网络负责，控制面不注入
+resolver。
+
+该族在**所有** sandbox provider 下都可用，不限于 `browser`：浏览器容器始终由 Docker 后端
+拉起，`sandbox_provider` 只决定 agent 的 *shell* sandbox 用哪个后端，因此
+`docker` / `kata` / `cube` / `browser` 都会注入 handler，工具表不会出现没有 handler 认领的
+`browser_*`。`browser` 仍可作为合法取值（向后兼容），但不再决定该族是否
+挂载；起始引擎由 `ARIACOMPUTE_BROWSER_ENGINE` 决定。
 
 镜像标签可按引擎经 `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`（如
 `ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM`）覆盖，缺省回退内置默认值。
@@ -755,7 +773,8 @@ push `get`、续看流用 `read`）。
   **解析到内网地址的公共域名**在解析层同样被拒：客户端只连闸门放行的地址（并忽略
   `HTTP(S)_PROXY`，否则就是由代理去解析这个名字）。确实要往内网推的部署，把这些主机写进
   `A2A_PUSH_ALLOW_HOSTS`（`host` 或 `host:port`）。`web_fetch` 用同一道闸门，并对每一跳重定向
-  （最多 5 跳）复检；`web_*` 族随 cloud 二进制一起交付，且每次抓取仍要过受治理的出网白名单。
+  （最多 5 跳）复检；`web_*` 族随 cloud 二进制一起交付，但只有 egress 策略确实能服务一次
+  抓取时才挂载，且每次抓取仍要过受治理的出网白名单。
 - **卡公开但只说真话。** 只含 agent 名与 `A2A_CARDS_FILE` 的 description/skills，绝不写
   `instructions`、凭据或沙箱卷名/容器名；也不宣传 aria 的 native 工具族——默认 dsh 在容器
   里跑自己的工具。
@@ -1255,6 +1274,7 @@ scripts/check-emudhra.sh /etc/ssl/certs/ca-certificates.crt
 | `AGENT_EGRESS_ALLOW` | *（空）* | 模式为 `allowlist` 时可访问的主机（`*.` 表示子域） |
 | `AGENT_EGRESS_DENY` | *（空）* | 始终拒绝的主机 |
 | `AGENT_EGRESS_ENFORCEMENT` | `proxy` | `proxy` \| `network` \| `off`（需 `AGENT_ALLOW_UNENFORCED_EGRESS=1`） |
+| `AGENT_ALLOW_UNENFORCED_EGRESS` | `0` | `AGENT_EGRESS_ENFORCEMENT=off` 的显式确认；不设置则启动失败。每次调用仍会以 `unenforced_egress` 记账。 |
 | `AGENT_AUDIT_DIR` | _(空)_ → `<workspace>/.aria/audit` | JSONL sink；`/v1/governance/audit/export` 返回 NDJSON |
 | `AGENT_AUDIT_RETENTION_DAYS` | `30` | `0` 表示永久保留 |
 | `AGENT_METERING` | `on` | 按生命周期状态计量的用量账本 |

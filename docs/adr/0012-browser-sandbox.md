@@ -54,14 +54,22 @@ and its resource limits.
    (`sandbox_exec`). The `AgentEvent` contract is unchanged.
 8. **Provider wiring**: `agent-sandbox` gains `SandboxProvider::Browser` (parse /
    as_str), but `from_provider` returns `NotConfigured` because
-   the `BrowserSandbox` lives in `aria-agent-browser`. The cloud and FFI runtimes
-   special‑case `sandbox_provider == "browser"`, construct a `BrowserSandbox`, wrap
-   it as a `BrowserToolHandler`, and inject it via `Agent::with_handlers` while the
-   agent's *shell* fallback stays on the regular Docker sandbox.
+   the `BrowserSandbox` lives in `aria-agent-browser`. The cloud runtime builds
+   the browser backend itself (always over Docker) and injects the
+   `BrowserToolHandler` via `Agent::with_handlers` **for every provider**;
+   `sandbox_provider` only selects the backend for the agent's *shell* sandbox,
+   which stays on Docker when `browser` is selected. The tool table therefore
+   never lists a `browser_*` name no handler owns (ADR-0016 §4).
 9. **Tools**: `browser_tools()` (browser_navigate / browser_extract / browser_click
    / browser_fill / browser_screenshot / browser_evaluate / browser_solve_captcha /
-   browser_use) is appended to both `agent_tools()` (cloud) and `sdk_tools()` (FFI).
-   No new FFI exports are introduced, so `just ffi` regeneration is **not** required.
+   browser_use) is appended to `agent_tools()` (cloud). No new FFI exports are
+   introduced, so `just ffi` regeneration is **not** required.
+   `browser_navigate` accepts **public `http(s)` targets only**: `BrowserSandbox::navigate`
+   applies `agent_core::seams::is_public_url` before the container is spawned, so a
+   loopback / private / link-local spelling is refused and `browser_extract` cannot
+   read an internal page back to the model. Name resolution happens inside the
+   container, so that half stays the governed sandbox network's job (ADR-0024 /
+   ADR-0025) rather than a control-plane resolver.
 
 ## Consequences
 

@@ -25,7 +25,13 @@ Every tool call goes through five fixed stages, in this order:
    no "assume yes" path, and no silent drop.
 4. **Dispatch** — `ShellSeam` / `FsSeam` / `JobSeam` either run (argv arrays only,
    never shell strings) or report `Unsupported`/`Unavailable`. A family whose
-   provider is missing is not offered at all.
+   provider is missing is not offered at all. The **`browser_*` family** follows
+   the same rule from the other side: its container always comes from the Docker
+   backend (ADR-0012), so `sandbox_provider` does not decide whether the family
+   exists. `BrowserToolHandler` is injected for every provider and
+   `browser_tools()` is appended unconditionally, keeping the table and the
+   handlers in step; `browser_navigate` additionally carries its own
+   public-target gate (below).
 5. **Post-process** — results above `TOOL_RESULT_MAX_BYTES` (default 64 KiB) are
    truncated and spilled to a file; the model receives a locator plus a retrieval
    hint, never the whole payload.
@@ -40,9 +46,12 @@ accepts text content types.
 The `web` family ships with the cloud binary: `aria-agent-cloud`'s `web` feature
 is on by default and the image/release builds pass `--features web` explicitly.
 `aria-agent-tools`' own default build stays network-free for the SDK carriers.
-Registering the family opens no egress — every fetch still goes through the
-governed egress policy (ADR-0025), which is deny-by-default — and `web_search`
-stays `Unavailable` until `ARIA_WEB_SEARCH_URL` is set.
+It is registered only when the governed egress policy can actually serve a fetch
+— an `allowlist` with entries, or a `denylist` — so the default `deny_all`
+deployment never offers two tools whose every call would end in a denial
+(`app.rs::web_family_is_servable`, v9 F1). Registering the family opens no egress
+by itself — every fetch still goes through that policy (ADR-0025) — and
+`web_search` stays `Unavailable` until `ARIA_WEB_SEARCH_URL` is set.
 
 The gate is both lexical and resolved: `is_public_url` judges the spelling, and
 the client is built with `agent_core::seams::dns_guard::PublicResolver`, which
@@ -54,6 +63,15 @@ model, because the mapping walks the `reqwest` error's `source()` chain —
 `Display` alone stops at "error following redirect for url (…)". The literal
 terrain outside the gate (NAT64, 6to4, multicast, `240/4`, …) is listed in
 `docs/adr/0028-a2a-server.md` §9.
+
+The **other** way onto the network is the browser. `browser_navigate` runs the
+same spelling gate (`BrowserSandbox::navigate`) before the container is spawned,
+so a loopback / private / link-local URL never reaches it and `browser_extract`
+cannot read an internal page back to the model. The container resolves names
+itself, so only that half is enforced here; the rest is the governed sandbox
+network (ADR-0024 / ADR-0025). A provider registered on the `web` seam elsewhere
+(for example in the dsh runtime) must install **both** halves — the spelling
+check alone is the v8 N1 hole.
 
 Approval is **synchronous**. A real human-in-the-loop would need a bidirectional
 SSE channel and UI; until that exists, the honest answer is a refusal with a

@@ -1,5 +1,76 @@
 # 发布说明
 
+## 出站闸门改按解析后的地址判定，工具表只列真能服务的工具
+
+过去的 SSRF 闸门只是拼写检查：`is_public_url` 会拒绝 `http://127.0.0.1/`，却放行解析到
+`10.0.0.7` 的 `https://internal.example.com`。现在闸门有两半，而且它批准的那个地址**就是**
+hyper 实际去连的地址。同一轮里，工具面不再宣传部署服务不了的能力，覆盖率闸门也多了第二遍，
+把特性开关后面那一半真正量出来。
+
+### 主要变更
+
+- **判定挪到解析后的地址** —— `agent_core::seams::dns_guard`（特性 `dns-guard`）实现
+  `reqwest::dns::Resolve`：`PublicResolver` 只返回 `is_public_ip` 的答案，于是指向
+  loopback / 私网 / link-local / 云元数据空间的公共域名在开 socket 之前就被拒，报错里带主机名。
+  A2A push 与 `HttpWeb` 都装它并调用 `no_proxy()`——`HTTP(S)_PROXY` 会自己解析域名，把目标搬到
+  检查之外。`allowing(pred)` 让确实要往内网推的部署继续用 `A2A_PUSH_ALLOW_HOSTS`。
+- **拒绝原因能到模型** —— 两个客户端都用同一个 `describe_error` 拼接 `source()` 链，所以一次被拒
+  的重定向会说明**哪一跳**、**哪个 URL** 被拒；只打 `Display` 会停在
+  `error following redirect for url (…)`，而那正是旧测试在断言的东西。
+- **`web_*` 只在 fetch 真能成功时挂载** —— `app.rs::web_family_is_servable` 读的是*解析后*的
+  出站策略（因此 `AGENT_EGRESS_MODE` / `_ALLOW` / `_DENY` 都算数）：`deny_all` 不注册，
+  `allowlist` 至少要有一条，`denylist` 注册。挂载本身不开出站，每次调用仍过策略；
+  `web_search` 仍需 `ARIA_WEB_SEARCH_URL`。
+- **`browser_*` 在所有 sandbox provider 下都能服务** —— 浏览器容器始终由 Docker 后端拉起
+  （ADR-0012），`sandbox_provider` 只决定 agent *shell* 沙箱的后端，因此
+  docker / kata / cube / browser 都会注入 `BrowserToolHandler`，工具表与 handler 对齐
+  （ADR-0016 §4）；`browser` 仍可作为合法取值（兼容），但不再决定该族是否挂载。
+- **`browser_navigate` 只接受公网 `http(s)` 目标** —— 拼写闸门在
+  `BrowserSandbox::navigate` 里、容器拉起之前执行，`browser_extract` 因此读不回内网页面。
+  域名解析发生在**容器内**，那一半仍由受治理的沙箱网络负责（ADR-0024 / ADR-0025）。
+- **`--all-features` 进了门禁** —— `just check` 与 Linux CI job 都跑
+  `cargo test --workspace --all-features`；断言「关掉 pty 时报 Unsupported」的那条用例改为
+  `#[cfg(not(feature = "pty"))]`，此前它只在门禁之外失败。
+- **覆盖率闸门同时量两套特性** —— 两遍都按 workspace 统计、都要求 100%：第二遍打开
+  `aria-agent-tools/web`，因此 `core/seams/dns_guard.rs` 会出现在 `lcov-web.info` 里。
+  最初试过单包 pass 并被否决：它编译了那个模块却不报告它，缺口就是这样一直绿的。
+- **部署旋钮不写文档就红** —— `tests/conventions.rs` 现在同时扫 `env::var("…")` 与治理层的
+  `get("AGENT_…")` 间接读取，三个出站旋钮和浏览器引擎无法再漏在 `.env.example` 与两份 README 之外。
+
+### 配置
+
+| 变量 | 默认 | 含义 |
+| --- | --- | --- |
+| `AGENT_EGRESS_MODE` | `deny_all` | `deny_all` / `allowlist` / `denylist`，同时决定 `web_*` 是否挂载 |
+| `AGENT_EGRESS_ALLOW` | _(空)_ | `allowlist` 下可达的主机（`*.` 表示子域）；为空则不挂 `web_*` |
+| `AGENT_EGRESS_DENY` | _(空)_ | 恒被拒的主机；`denylist` 下其余全部可达 |
+| `A2A_PUSH_ALLOW_HOSTS` | _(空)_ → 仅公网目标 | 允许非公网的 push 目标（`host` / `host:port`），注册时判一次、每次 POST 前再判一次 |
+| `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 带 `{query}` 的端点模板；端点自身必须公网可达，且仍受出站策略约束 |
+| `ARIACOMPUTE_BROWSER_ENGINE` | `chromium` | 浏览器 run 的起始引擎；无法识别的值回退而不阻断启动 |
+
+### 行为变更
+
+- 默认 `deny_all` 下不再提供 `web_fetch` / `web_search`。需要它们的部署把
+  `AGENT_EGRESS_MODE` 设为 `allowlist` 并给出条目（或用 `denylist`）。
+- 公共域名解析到内网地址时一律拒绝，即使出站策略允许该名字——策略决定*谁*可达，解析器决定
+  答案*是否*公网。
+- `browser_navigate` 拒绝非 `http(s)` scheme 与 loopback / 私有 / link-local 目标；
+  `browser_*` 现在在每种 provider 下都出现。没有 Docker 守护进程的部署会拿到 spawn 错误，
+  而不是 "unknown tool"。
+- 把 A2A 回调推进自己内网的部署，必须把那些主机写进 `A2A_PUSH_ALLOW_HOSTS`；留空即仅公网。
+
+### 验证
+
+`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`（含
+`--all-features` 同款）、`cargo test --workspace`（1441 条）与
+`cargo test --workspace --all-features`（1442 条）全绿。`./scripts/coverage.sh` 两遍均通过：
+`38069/38082` 计入测量、13 个 closing-delimiter artifact、`38069/38069` 计入统计的行
+（100.00%）、0 个 `LCOV_EXCL_LINE`；`web` 那一遍报告 122 个源文件，其中 `dns_guard.rs` 的
+160 条插桩行全部覆盖。新增用例 `every_sandbox_provider_gets_a_servable_browser_family` 为四种
+provider 各建一次 run，断言 `browser_navigate` 既在工具表里**又**有 handler 认领，且 loopback
+目标仍在任何容器 ensure 之前被拒。环境变量哨兵用「临时改名 `.env.example` 一行」实测过
+（先红后绿）。
+
 ## 同一个端口现在也是 A2A 远程 agent
 
 `aria-agent-cloud` 原本只说一种协议：OpenAI beta Agents API。agenthub 这类编排器无法把它注册成远程

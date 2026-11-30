@@ -284,6 +284,9 @@ mod tests {
     use super::*;
     use agent_core::ToolHandler;
 
+    /// Only the `pty`-off test calls this, so gate it with that test — with the
+    /// feature on it would be dead code under `--all-features` (v9 F4).
+    #[cfg(not(feature = "pty"))]
     async fn run(
         h: &TerminalToolHandler,
         name: &str,
@@ -301,6 +304,10 @@ mod tests {
         .await
     }
 
+    /// The premise is "the feature is off": with `pty` compiled in, the same
+    /// handler answers `Unavailable` (no shell seam behind `new(None)`) instead
+    /// of `Unsupported`, so the test must not run there (v9 F4).
+    #[cfg(not(feature = "pty"))]
     #[tokio::test]
     async fn without_the_pty_feature_every_call_is_unsupported() {
         let h = TerminalToolHandler::new(None);

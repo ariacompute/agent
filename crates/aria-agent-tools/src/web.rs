@@ -1,7 +1,21 @@
 //! Web tool family (`web_*`).
 //!
-//! The seam is fail-closed (`NoWeb`), and every provider must run the SSRF gate
-//! ([`agent_core::seams::is_public_url`]) before touching the network.
+//! The seam is fail-closed (`NoWeb`). The SSRF gate has **two halves**, and a
+//! provider must install both:
+//!
+//! 1. the *spelling* half, [`agent_core::seams::is_public_url`] — [`WebToolHandler`]
+//!    runs it before calling any provider, and the provider runs it again before
+//!    touching the network;
+//! 2. the *resolution* half, `agent_core::seams::dns_guard::PublicResolver`
+//!    (feature `dns-guard`) — it replaces the client's system lookup, so the
+//!    address the socket dials is the address that was checked. The client also
+//!    needs `no_proxy()`, because an `HTTP(S)_PROXY` would resolve the name
+//!    itself and move the target past the gate.
+//!
+//! A provider that installs only the spelling half is back to v8 N1: a public
+//! name that resolves to loopback reaches the network. A new provider registered
+//! on this seam (for example in the dsh runtime) must carry the same two halves;
+//! [`WebToolHandler`] alone judges only the spelling.
 //!
 //! The default build registers no provider (the family is not offered at all).
 //! With `--features web` the [`HttpWeb`] provider is available: it fetches text

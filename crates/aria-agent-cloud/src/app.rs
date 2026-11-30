@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use agent_browser::{BrowserCatalog, BrowserSandbox, BrowserToolHandler};
 use agent_core::context::ContextStore;
+#[cfg(feature = "web")]
+use agent_core::seams::{EgressMode, EgressPolicy};
 use agent_core::seams::{PlaybookStore, RsiConfig};
 use agent_core::seams::{SeamError, SeamResult, SubagentRequest, Subagents};
 use agent_core::session::{
@@ -176,9 +178,9 @@ impl AppState {
 /// A `shell` exec tool whose `command` is a `[program, ...args]` array —
 /// exactly the shape `Agent::run_event_stream` feeds to the sandbox. Execution
 /// is delegated to the pluggable `sandbox` seam (selected via [`agent_config`]).
-/// The browser tool family is appended (no-op unless the run selects
-/// `sandbox_provider: "browser"` and the runtime injects the
-/// `BrowserToolHandler`).
+/// The browser tool family is appended too: every run gets a
+/// `BrowserToolHandler` (its container always comes from the Docker backend,
+/// ADR-0012), so the table never offers a `browser_*` name nothing can serve.
 pub fn agent_tools() -> Vec<Tool> {
     let mut tools = vec![Tool {
         name: "shell".into(),
@@ -265,6 +267,23 @@ fn config_error(error: impl std::fmt::Display) -> AppError {
     AppError::Core(CoreError::Config(error.to_string()))
 }
 
+/// Whether the resolved egress policy can reach **any** host.
+///
+/// The `web_*` family is only offered when a fetch can succeed: a deny-all
+/// policy would give the model two tools whose every call ends in "denied"
+/// (v9 F1), which is exactly the "never offer a tool the deployment cannot
+/// serve" invariant of ADR-0016. `allowlist` needs at least one entry (the
+/// policy itself refuses the empty case), `denylist` can reach everything it
+/// does not name.
+#[cfg(feature = "web")]
+fn web_family_is_servable(policy: &EgressPolicy) -> bool {
+    match policy.mode {
+        EgressMode::DenyAll => false,
+        EgressMode::Allowlist => !policy.allowed.is_empty(),
+        EgressMode::Denylist => true,
+    }
+}
+
 /// The real constructor: `allow_subagents = false` builds a **child** agent.
 ///
 /// Children never spawn children, so delegation depth is exactly one and the
@@ -299,10 +318,12 @@ pub(crate) async fn build_agent_inner_with(
     #[rustfmt::skip]
     tracing::debug!(principal = tenant, session, "context: store resolved for principal");
     // The `docker` provider is resolved through the injected factory so tests can
-    // substitute an in-process sandbox without a daemon. `browser` is resolved
-    // here too: a `BrowserSandbox` (browser container manager + engine) is built
-    // and wrapped as a `BrowserToolHandler`, while the agent's regular shell
-    // sandbox stays the default Docker backend.
+    // substitute an in-process sandbox without a daemon. The browser family is
+    // orthogonal to that choice: its container always comes from the Docker
+    // backend (ADR-0012), and `sandbox_provider` only selects the backend for the
+    // agent's *shell* sandbox. So the family is built and injected for every
+    // provider — otherwise the table would advertise eight `browser_*` tools
+    // nothing can serve (ADR-0016 §4).
     let provider = SandboxProvider::parse(&cfg.sandbox_provider).ok_or_else(|| {
         AppError::Core(CoreError::Config(format!(
             "unknown sandbox: {} (the `codex` backend was removed; use docker/kata/cube/browser)",
@@ -336,54 +357,44 @@ pub(crate) async fn build_agent_inner_with(
     } else {
         Vec::new()
     };
-    let (sandbox, mut handlers): (Arc<dyn Sandbox>, Vec<Arc<dyn agent_core::ToolHandler>>) =
-        match provider {
-            SandboxProvider::Docker => (
-                governed((state.make_sandbox)(), &network, &labels, &sandbox_env),
-                Vec::new(),
-            ),
-            SandboxProvider::Browser => {
-                // The browser backend spawns its own container from a
-                // `Box<dyn Sandbox>`; wrap that inner backend too, or
-                // `spawn_browser` would keep the default bridge one level down.
-                let backend: Box<dyn Sandbox> = match &network {
-                    Some(net) => Box::new(agent_sandbox::NetworkingSandbox::new(
-                        Arc::new(agent_sandbox::DockerSandbox::new()),
-                        net,
-                        labels.clone(),
-                        sandbox_env.clone(),
-                    )),
-                    None => Box::new(agent_sandbox::DockerSandbox::new()),
-                };
-                let browser = Arc::new(BrowserSandbox::with_catalog(
-                    backend,
-                    BrowserCatalog::builtin(),
-                    BrowserCatalog::default_kind(),
-                ));
-                let handler: Arc<dyn agent_core::ToolHandler> =
-                    Arc::new(BrowserToolHandler::new(browser.clone()));
-                // Shell fallback keeps using the default Docker sandbox, on the
-                // same governed network (a separate instance from the browser's).
-                (
-                    governed(
-                        Arc::new(agent_sandbox::DockerSandbox::new()),
-                        &network,
-                        &labels,
-                        &sandbox_env,
-                    ),
-                    vec![handler],
-                )
-            }
-            other => (
-                governed(
-                    Arc::from(agent_sandbox::from_provider(other)?),
-                    &network,
-                    &labels,
-                    &sandbox_env,
-                ),
-                Vec::new(),
-            ),
-        };
+    // The browser backend spawns its own container from a `Box<dyn Sandbox>`.
+    // Wrap that inner backend with the governed network too, or the browser
+    // would keep the default bridge one level down (ADR-0024 / ADR-0025).
+    let browser_backend: Box<dyn Sandbox> = match &network {
+        Some(net) => Box::new(agent_sandbox::NetworkingSandbox::new(
+            Arc::new(agent_sandbox::DockerSandbox::new()),
+            net,
+            labels.clone(),
+            sandbox_env.clone(),
+        )),
+        None => Box::new(agent_sandbox::DockerSandbox::new()),
+    };
+    let browser = Arc::new(BrowserSandbox::with_catalog(
+        browser_backend,
+        BrowserCatalog::builtin(),
+        BrowserCatalog::default_kind(),
+    ));
+    let sandbox: Arc<dyn Sandbox> = match provider {
+        SandboxProvider::Docker => {
+            governed((state.make_sandbox)(), &network, &labels, &sandbox_env)
+        }
+        // The shell fallback stays on the default Docker sandbox, on the same
+        // governed network but as a separate instance from the browser's.
+        SandboxProvider::Browser => governed(
+            Arc::new(agent_sandbox::DockerSandbox::new()),
+            &network,
+            &labels,
+            &sandbox_env,
+        ),
+        other => governed(
+            Arc::from(agent_sandbox::from_provider(other)?),
+            &network,
+            &labels,
+            &sandbox_env,
+        ),
+    };
+    let mut handlers: Vec<Arc<dyn agent_core::ToolHandler>> =
+        vec![Arc::new(BrowserToolHandler::new(browser))];
     // Built-in tool families: every family talks to a capability seam, and the
     // fs/shell/jobs families are rooted at the single policy root. Families whose
     // seam is missing are simply not registered, so the model is never offered a
@@ -394,11 +405,15 @@ pub(crate) async fn build_agent_inner_with(
     let mut set = aria_agent_tools::ToolSet::local(policy, sandbox.clone(), context.clone())
         .with_egress(governance.egress())
         .with_sandbox_transport(network, labels, sandbox_env);
-    // The `web_*` family ships with this binary (feature `web`, on by default).
-    // Registering it does not open egress: `WebToolHandler` asks the governed
-    // egress policy first, and that is deny-by-default (ADR-0025).
+    // The `web_*` family ships with this binary (feature `web`, on by default),
+    // but it is only registered when the governed egress policy can actually
+    // serve a fetch (v9 F1). Under the default `deny_all` every call would end
+    // in a denial, so the model would be offered tools the deployment cannot
+    // serve — the same rule that keeps `ask_user` out unless somebody can answer
+    // it (ADR-0016). `snapshot()` is the resolved policy, so the
+    // `AGENT_EGRESS_MODE` / `_ALLOW` / `_DENY` overrides are honoured.
     #[cfg(feature = "web")]
-    {
+    if web_family_is_servable(&governance.policy_store().snapshot()) {
         set = set.with_http_web().map_err(config_error)?;
     }
     // The `ask_user` family exists only when somebody can answer it: an A2A run
@@ -408,6 +423,8 @@ pub(crate) async fn build_agent_inner_with(
     }
     handlers.extend(set.handlers());
     let mut tools = set.tools();
+    // Paired with the `BrowserToolHandler` pushed above: the table and the
+    // handlers agree for every provider, so no `browser_*` name is a dead end.
     tools.extend(agent_browser::browser_tools());
     // Orchestration families: only the ones this deployment can serve are
     // offered (ADR-0017). Sub-agents are backed by the in-process provider with a
@@ -928,6 +945,45 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "web")]
+    #[test]
+    fn the_web_family_is_offered_only_when_egress_can_serve_it() {
+        use agent_core::seams::{EgressMode, EgressPolicy, HostPattern};
+
+        let host = || HostPattern::parse("example.com").unwrap();
+        assert!(
+            !web_family_is_servable(&EgressPolicy::deny_all()),
+            "deny-all cannot serve a fetch"
+        );
+        assert!(
+            !web_family_is_servable(&EgressPolicy::new(
+                1,
+                EgressMode::Allowlist,
+                Vec::new(),
+                Vec::new()
+            )),
+            "an empty allowlist reaches nothing"
+        );
+        assert!(
+            web_family_is_servable(&EgressPolicy::new(
+                1,
+                EgressMode::Allowlist,
+                vec![host()],
+                Vec::new()
+            )),
+            "one allowlisted host is enough"
+        );
+        assert!(
+            web_family_is_servable(&EgressPolicy::new(
+                1,
+                EgressMode::Denylist,
+                Vec::new(),
+                Vec::new()
+            )),
+            "denylist reaches every host it does not name"
+        );
+    }
+
     struct FailingTitles {
         fail_get: bool,
         fail_put: bool,
@@ -1103,8 +1159,8 @@ mod tests {
                 .is_ok()
         );
 
-        // The browser provider wraps its own inner Docker backend, not just the
-        // shell fallback.
+        // The browser family wraps its own inner Docker backend, not just the
+        // shell fallback — and it is built that way for every provider.
         cfg.sandbox_provider = "browser".into();
         assert!(
             crate::app::build_agent_with_config(&h.state, cfg, &principal())

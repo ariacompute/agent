@@ -1,5 +1,31 @@
 # 发布说明 ✨
 
+## 🛡️ 出站闸门按地址判定，工具表只列真能服务的工具
+
+以前闸门只看拼写：`http://127.0.0.1/` 被拒，解析到 `10.0.0.7` 的公共域名却能过。现在两半都判，而且批准的就是 hyper 实际去连的那个地址。同一轮里，工具面不再宣传部署服务不了的能力，覆盖率也把特性开关后面那一半量了进来。
+
+### 🔐 闸门
+
+- 🧭 `dns_guard` 实现 `reqwest::dns::Resolve`：只放行 `is_public_ip` 的答案，公共域名指向 loopback / 私网 / link-local / 云元数据一律在开 socket 前被拒，错误里带主机名。
+- 🚫 A2A push 与 `HttpWeb` 都 `no_proxy()`：走代理等于让代理自己解析域名，目标就绕过检查了。要往内网推的部署用 `A2A_PUSH_ALLOW_HOSTS`。
+- 🗣️ 拒绝原因沿 `source()` 链拼接，模型能看到**哪一跳、哪个 URL**，而不是一句 `error following redirect for url (…)`。
+
+### 🧰 工具表
+
+- 🌐 `web_*` 只在出站策略真能服务 fetch 时挂载：`deny_all` 不挂、`allowlist` 至少一条、`denylist` 挂；挂载不开出站，调用仍过策略。
+- 🖥️ `browser_*` 在所有 sandbox provider 下都可用：浏览器容器始终由 Docker 拉起，`sandbox_provider` 只挑 shell 后端，工具表与 handler 终于对齐。
+- 🛑 `browser_navigate` 只接受公网 `http(s)`：拼写闸门在容器拉起前执行，解析那一半交给受治理的沙箱网络。
+
+### 🧪 门禁
+
+- ✅ `just check` 与 Linux CI 跑 `cargo test --workspace --all-features`；此前只在门禁之外失败的那条 pty 用例已按特性隔离。
+- 📊 覆盖率两遍都按 workspace 统计、都要 100%：第二遍开 `web`，`dns_guard.rs` 因此进了 `lcov-web.info`（122 个源文件）。
+- 📝 环境变量哨兵同时扫 `env::var` 与 `get("AGENT_…")`：旋钮不进 `.env.example` 与 README 就红。
+
+### ✅ 验证
+
+`cargo test --workspace`（1441 ✅）与 `--all-features`（1442 ✅）全绿；覆盖率两遍 `38069/38082` 计入测量、13 个 artifact、`38069/38069` 计入统计行（100.00%）、0 个排除项。新增的 `every_sandbox_provider_gets_a_servable_browser_family` 对四种 provider 断言工具表有 `browser_navigate`、handler 认领它、loopback 目标仍被拒。
+
 ## 🤝 同一个端口也是 A2A 远程 agent
 
 除了 OpenAI beta Agents API，这个进程现在也按 Agent Card 公开自己，并用 A2A JSON-RPC 接受编排器的任务。第二层投影，不是重写：旧路由、冻结的 SSE 信封与 SDK 都没动，也没新增权限码。

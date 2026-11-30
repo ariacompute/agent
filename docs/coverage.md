@@ -5,14 +5,23 @@ The workspace is held at **100% coverage of the included lines** by
 checks the lcov `DA:` records. It takes **two passes**:
 
 1. `cargo llvm-cov --workspace` — the default feature set, `lcov.info`.
-2. `cargo llvm-cov -p aria-agent-tools --features web` — the `reqwest` provider
-   that the default set does not even compile, `lcov-web.info`.
+2. `cargo llvm-cov --workspace --features aria-agent-tools/web` — the `reqwest`
+   provider the default set does not compile, `lcov-web.info`. Selecting the
+   workspace (rather than one package) also keeps `aria-agent-core/dns-guard`,
+   which `tools/web` pulls in, in the report.
 
 The second pass exists because a feature-gated module is invisible to the first
 one: before it, `tools/src/web.rs`'s `http_web` half (332 lines, including the
 redirect re-check) was reported as covered while being measured not at all (v8
 N4). It is kept even though `aria-agent-cloud` enables `web` by default, so the
 "feature-gated code is measured" promise does not depend on that default.
+
+It selects the **workspace**, not just `-p aria-agent-tools`, because enabling a
+feature and reporting a package are different things: `tools/web` also enables
+`aria-agent-core/dns-guard`, and with a single selected package that module was
+compiled but absent from the report (v9 F3). Selecting the whole workspace keeps
+the owning package in `lcov-web.info`; selecting only `aria-agent-core` instead
+would run too few tests to reach the gate, which is why it is not a third pass.
 
 The toolchain is pinned by `rust-toolchain.toml` (`channel = "stable"`), and the
 script refuses to run with `cargo-llvm-cov < 0.9.0`: Rust 1.100 moved build
@@ -24,9 +33,9 @@ statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
 opt-outs (see below). A run with no opt-outs reads:
 
 ```
-lines measured: 38042/38055 (99.97%)
+lines measured: 38069/38082 (99.97%)
 closing-delimiter artifacts: 13 (no statement; not counted)
-lines included: 38042/38042 (100.00%)
+lines included: 38069/38069 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 

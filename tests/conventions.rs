@@ -165,12 +165,36 @@ fn the_cloud_binary_ships_the_web_tool_family() {
     );
 }
 
-/// Every `A2A_*` variable read anywhere under `crates/` is a deployment knob:
-/// the template and both README environment tables must name it. `A2A_PUSH_ALLOW_HOSTS`
-/// was missing from all three for a whole round, which is what made the SSRF
-/// allow-list impossible to configure from the shipped template.
+/// Every **server-deployment knob** read anywhere under `crates/` is in the
+/// template and in both README environment tables. `A2A_PUSH_ALLOW_HOSTS` was
+/// missing from all three for a whole round, which is what made the SSRF
+/// allow-list impossible to configure from the shipped template; v9 F2 found the
+/// same gap for `AGENT_EGRESS_MODE` / `_ALLOW` / `_DENY` (the only way to make
+/// the shipped `web_*` family usable) and for `ARIACOMPUTE_BROWSER_ENGINE`.
+///
+/// A name counts as a deployment knob when it starts with one of the prefixes
+/// below. Test seams (`ARIA_TEST_*`, `ARIA_MEMO_BIN`, `ARIA_E2E_DOCKER`, …),
+/// child-process variables (`DSH_HOME`, `PATH`) and OS variables (`HOME`,
+/// `XDG_RUNTIME_DIR`) deliberately carry none of them.
 #[test]
-fn every_a2a_env_var_is_documented() {
+fn every_deployment_env_var_is_documented() {
+    const PREFIXES: &[&str] = &[
+        "A2A_",
+        "AGENT_",
+        "ARIACOMPUTE_",
+        "ARIA_WEB_",
+        "ARIA_AGENT_",
+        "ARIA_COMPUTE_",
+        "ARIA_DOCKER_",
+        "DSH_",
+        "SANDBOX_",
+        "EGRESS_",
+        "CONTROL_PLANE_",
+        "CLOUD_",
+        "DATABASE_",
+        "DOCKER_",
+        "API_KEY_",
+    ];
     let env_example = read(".env.example");
     let readmes = [
         ("README.md", read("README.md")),
@@ -180,7 +204,16 @@ fn every_a2a_env_var_is_documented() {
     for path in rust_sources(&repo().join("crates")) {
         let source = std::fs::read_to_string(&path).expect("crate source is readable");
         for name in env_var_literals(&source) {
-            if name.starts_with("A2A_") && !names.contains(&name) {
+            if PREFIXES.iter().any(|prefix| name.starts_with(prefix)) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        // `aria-agent-governance/src/config.rs` reads its knobs through an
+        // injected `get`, so those literals never appear inside `env::var(...)`.
+        // Only `AGENT_*` uses that indirection today; restricting the reader to
+        // that prefix keeps `get` calls on unrelated maps out of the scan.
+        for name in injected_get_literals(&source) {
+            if name.starts_with("AGENT_") && !names.contains(&name) {
                 names.push(name);
             }
         }
@@ -188,7 +221,7 @@ fn every_a2a_env_var_is_documented() {
     names.sort();
     assert!(
         names.len() > 1,
-        "no `A2A_*` environment variable was found under crates/; the reader is broken"
+        "no deployment environment variable was found under crates/; the reader is broken"
     );
     for name in &names {
         // An assignment, not merely a mention in a comment: the template's prose
@@ -284,11 +317,23 @@ fn rust_sources(dir: &Path) -> Vec<PathBuf> {
 
 /// Names passed to `env::var("…")`, exactly as spelled in the source.
 fn env_var_literals(source: &str) -> Vec<String> {
-    const NEEDLE: &str = "env::var(\"";
+    literals_after(source, "env::var(\"")
+}
+
+/// Names passed to an injected `get("…")` reader — the shape
+/// `aria-agent-governance/src/config.rs` uses so its tests need not touch
+/// process-global state. The caller narrows the result to `AGENT_*`, because
+/// `get` also names map keys and child-process variables.
+fn injected_get_literals(source: &str) -> Vec<String> {
+    literals_after(source, "get(\"")
+}
+
+/// Every double-quoted name that directly follows `needle`.
+fn literals_after(source: &str, needle: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut rest = source;
-    while let Some(at) = rest.find(NEEDLE) {
-        let after = &rest[at + NEEDLE.len()..];
+    while let Some(at) = rest.find(needle) {
+        let after = &rest[at + needle.len()..];
         match after.find('"') {
             Some(end) => {
                 names.push(after[..end].to_string());

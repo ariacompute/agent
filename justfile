@@ -7,10 +7,13 @@ egress-proxy-image-name := "aria-egress-proxy:local"
 build:
     cargo build --workspace
 
-# Full pre-merge gate: build + clippy + tests.
+# Full pre-merge gate: build + clippy + tests. The `--all-features` run is the
+# only command that compiles every feature combination (v9 F4: a `pty` test used
+# to fail there without any gate noticing).
 check: build
     cargo clippy --workspace --all-targets
     cargo test --workspace
+    cargo test --workspace --all-features
 
 # Run all rust tests.
 test:
@@ -58,8 +61,10 @@ cov:
     cargo llvm-cov --workspace --lcov --output-path lcov.info
 
 # Coverage gate: no uncovered included line outside the documented exclusions.
-# Runs two passes: the workspace (default features) and `aria-agent-tools
-# --features web`, because feature-gated code is invisible to the first one.
+# Runs two passes: the workspace (default features) and the workspace with
+# `aria-agent-tools/web` on. The second pass is workspace-wide because a pass
+# reports only the packages it selected — `tools/web` also enables
+# `aria-agent-core/dns-guard`, whose module must stay in the report (v9 F3).
 cov-check:
     ./scripts/coverage.sh
 

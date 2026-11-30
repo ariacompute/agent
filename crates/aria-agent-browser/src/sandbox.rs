@@ -197,6 +197,17 @@ impl BrowserEngine for BrowserSandbox {
         if url.trim().is_empty() {
             return Err(BrowserError::InvalidParam("url must not be empty".into()));
         }
+        // The same public-target gate `web_fetch` runs (v9 F8). The browser
+        // container resolves the name itself, so the control plane cannot
+        // install `dns_guard`'s resolver here — but a loopback / private /
+        // link-local spelling never reaches the container at all, and
+        // `browser_extract` would otherwise read an internal page back to the
+        // model. Resolution stays the governed sandbox network's job (ADR-0024).
+        if !agent_core::seams::is_public_url(url) {
+            return Err(BrowserError::InvalidParam(format!(
+                "refusing to navigate to a non-public URL: {url}"
+            )));
+        }
         self.op(BrowserOp::Navigate {
             url: url.to_string(),
         })

@@ -64,11 +64,14 @@ kept as an explicit `native` fallback (ADR-0019).
    and registering them in `from_provider`. Docker is the default. The cloud
    default is **docker** (ADR-0003/ADR-0018); Kata/Cube remain available through
    `from_provider`, and an unknown provider name (including the removed `codex`
-   value) is a hard configuration error, never a silent fallback. The **browser** provider
-   (`sandbox_provider = "browser"`) is backed by `aria-agent-browser`'s
-   `BrowserSandbox`, which reuses the same Docker/Kata container path and
-   `SandboxResourceLimits`. See `docs/adr/0003-sandbox-providers.md`,
-   `docs/adr/0003-sandbox-providers.md` and `docs/adr/0012-browser-sandbox.md`.
+   value) is a hard configuration error, never a silent fallback. The **browser**
+   family (`browser_*`) is orthogonal to that choice: `sandbox_provider = "browser"`
+   is still accepted, but the `BrowserSandbox` and its `BrowserToolHandler` are
+   built for every provider (the browser container always comes from Docker), so
+   `docker` / `kata` / `cube` / `browser` all get a servable browser family.
+   `BrowserSandbox` reuses the same Docker/Kata container path and
+   `SandboxResourceLimits`. See `docs/adr/0003-sandbox-providers.md` and
+   `docs/adr/0012-browser-sandbox.md`.
    Egress enforcement is structural, not advice: with `egress_network` set,
    `Agent::with_*` wraps the injected backend in `NetworkingSandbox`, which fills
    `network`/`labels`/`env` only where the caller left them empty. Backends that
@@ -175,14 +178,15 @@ kept as an explicit `native` fallback (ADR-0019).
     image + per-engine runner; Obscura is a Chromium stealth layer; Servo/Gosub
     are minimal native-engine images). Images are overridable per kind via
     `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`. The agent can **dynamically
-    select/switch** the active browser image at runtime (`sandbox_provider =
-    "browser"`, default kind `chromium`) and via the `browser_use` tool, which
-    tears down the current container and re-pulls the chosen image, rolling back
-    safely on failure (no panic / no dropped connection). Browser capabilities
-    (navigate / extract / click / fill / screenshot / evaluate / solve_captcha)
-    are exposed as a browser tool family routed through a `ToolHandler` before
-    the shell fallback; native engines (servo, gosub) gracefully degrade
-    unsupported ops to `BrowserError::Unsupported`. See
+    select/switch** the active browser image at runtime via the `browser_use`
+    tool, which tears down the current container and re-pulls the chosen image,
+    rolling back safely on failure (no panic / no dropped connection). Browser
+    capabilities (navigate / extract / click / fill / screenshot / evaluate /
+    solve_captcha) are exposed as a browser tool family routed through a
+    `ToolHandler` before the shell fallback; the handler is injected for **every**
+    sandbox provider (the browser container always comes from Docker), so the
+    table never lists a `browser_*` name no handler owns. Native engines (servo,
+    gosub) gracefully degrade unsupported ops to `BrowserError::Unsupported`. See
     `docs/adr/0012-browser-sandbox.md`.
 13. **Memo is fully wired into the run loop.** The `aria-agent-memo` store is not
     just a recall/memorize backend — the agent (a) supplements vector `recall`
@@ -369,13 +373,18 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   *included* lcov `DA:` lines outside `docs/coverage.md`: every measured line runs,
   is a closing-delimiter artifact, or carries an explicit `// LCOV_EXCL_LINE`
   opt-out (both counted separately; the summary prints the measured percentage and
-  the included-line percentage the gate enforces). CI runs fmt +
-  `clippy -D warnings` + `cargo test --workspace` + the gate.
-* **Two passes, not one**: the workspace under its default features, then
-  `cargo llvm-cov -p aria-agent-tools --features web`. Feature-gated code is not
-  compiled by the first pass, and "not measured" used to look like "100% covered"
-  (v8 N4). A new `cfg(feature = …)` module needs the same treatment: either the
-  default set compiles it, or it gets a pass that does.
+  the included-line percentage the gate enforces). CI runs fmt + `clippy -D
+  warnings` + `cargo test --workspace` + `cargo test --workspace --all-features`
+  (Linux; the only run that compiles every feature combination) + the gate.
+* **Two passes, and the feature pass is workspace-wide**: the workspace under its
+  default features, then the workspace again with `aria-agent-tools/web` on.
+  Feature-gated code is not compiled by the first pass, and "not measured" used to
+  look like "100% covered" (v8 N4). A pass also reports **only the packages it
+  selected**, so enabling a feature is not enough: `tools/web` pulls in
+  `aria-agent-core/dns-guard`, whose module lives in another package and stayed
+  out of the report while `-p aria-agent-tools` was the selection (v9 F3). A new
+  `cfg(feature = …)` module needs the same treatment: either the default set
+  compiles it, or the pass that enables it selects the package that owns it.
 * **Tooling is pinned**: `rust-toolchain.toml` (`channel = "stable"`) and
   `cargo-llvm-cov >= 0.9.0` (checked by `scripts/coverage.sh`). Rust 1.100 moved
   artifacts out of `target/debug/deps`; older llvm-cov fails at report time with
@@ -386,13 +395,20 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   loopback test stub still works — so tests can exercise the request path with a
   literal and an injected gate, while production refuses the same URL lexically.
   Both `web` and A2A push clients call `no_proxy()`: an `HTTP(S)_PROXY` would
-  resolve the name itself and put the target past the check.
-* **`web_*` ships with the cloud binary**: `aria-agent-cloud` enables the `web`
-  feature by default, the assembly registers it, and the Dockerfile / release
-  build pass `--features web` explicitly
+  resolve the name itself and put the target past the check. `browser_navigate`
+  runs the spelling half in `BrowserSandbox::navigate` before the container is
+  spawned; its resolution half belongs to the container, so the governed sandbox
+  network covers the rest (v9 F8).
+* **`web_*` ships with the cloud binary, but is offered only when it can serve**:
+  `aria-agent-cloud` enables the `web` feature by default, the assembly registers
+  it **only when the egress policy can reach a host** (an `allowlist` with
+  entries, or a `denylist`), and the Dockerfile / release build pass
+  `--features web` explicitly
   (`tests/conventions.rs::the_cloud_binary_ships_the_web_tool_family` keeps the
-  three in sync). Registering it opens no egress — the governed policy is
-  deny-by-default.
+  three in sync). Under the default `deny_all` the family is not registered, so
+  the model is not offered a tool every call of which would be refused. For the
+  same reason the three `AGENT_EGRESS_*` knobs are part of `.env.example`
+  (`tests/conventions.rs::every_deployment_env_var_is_documented`).
 * **Exclusions are a budget, not a habit**: the authoritative list is the table
   in `docs/coverage.md`, and `scripts/coverage.sh`'s `IGNORE` regex must match it
   item for item (`tests/conventions.rs` fails otherwise, so a new exclusion needs

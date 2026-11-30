@@ -403,3 +403,46 @@ fn tool_schemas_are_exposed() {
         assert!(tool.parameters.is_object(), "{}", tool.name);
     }
 }
+
+/// v9 F8: the browser is an "internet" surface too, so `browser_navigate` runs
+/// the same public-target gate as `web_fetch` — a loopback spelling must be
+/// refused before the container is even spawned, or `browser_extract` would
+/// read an internal page back to the model.
+#[tokio::test]
+async fn navigate_refuses_a_non_public_target_before_reaching_the_container() {
+    let inner = FakeSandbox::new(r#"{"ok":true,"data":{}}"#);
+    let bs = Arc::new(BrowserSandbox::with_catalog(
+        Box::new(Shared(inner.clone())),
+        BrowserCatalog::builtin(),
+        BrowserKind::Chromium,
+    ));
+
+    let err = bs
+        .navigate("http://127.0.0.1:8080/admin")
+        .await
+        .expect_err("loopback must be refused");
+    assert!(
+        matches!(&err, BrowserError::InvalidParam(m) if m.contains("non-public") && m.contains("127.0.0.1")),
+        "{err}"
+    );
+    assert_eq!(
+        inner.calls.load(Ordering::SeqCst),
+        0,
+        "the container must not be spawned for a refused target"
+    );
+    assert!(inner.images().is_empty());
+
+    let handler = BrowserToolHandler::new(bs);
+    let res = handler
+        .run(
+            &call(
+                "browser_navigate",
+                json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
+            ),
+            &ctx(),
+            "s",
+        )
+        .await;
+    assert!(res.is_error, "{}", res.content);
+    assert!(res.content.contains("non-public"), "{}", res.content);
+}

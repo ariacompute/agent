@@ -23,7 +23,9 @@ pub struct WebResult {
 pub trait WebSeam: Send + Sync {
     async fn search(&self, query: &str, limit: usize) -> SeamResult<Vec<WebResult>>;
     /// Fetch a URL and return its body as text (already size-capped by the
-    /// provider). Must reject non-public URLs.
+    /// provider). Must reject a non-public target on the **spelling**
+    /// ([`is_public_url`]) *and* on the address it resolves to
+    /// (`agent_core::seams::dns_guard::PublicResolver`, feature `dns-guard`).
     async fn fetch(&self, url: &str) -> SeamResult<String>;
 }
 

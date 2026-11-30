@@ -48,6 +48,13 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+      # The only command that compiles every feature combination. Linux only:
+      # the point is to catch a `cfg(feature = …)` that contradicts its own
+      # test, not to multiply platform coverage (v9 F4).
+      - name: cargo test (all features)
+        if: runner.os == 'Linux'
+        run: cargo test --workspace --all-features
+
       # `web` is off by default (mobile builds must not link reqwest), so
       # `tools/src/web.rs`'s HTTP provider would otherwise never be compiled.
       - name: cargo clippy (web feature)
@@ -143,8 +150,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lcov
-          # `lcov.info` is the workspace pass; `lcov-web.info` is the second pass
-          # that measures the `web`-gated provider (see scripts/coverage.sh).
+          # `lcov.info` is the workspace pass; `lcov-web.info` is the workspace
+          # pass with the `web` feature explicitly on (see scripts/coverage.sh).
           path: lcov*.info
           if-no-files-found: ignore
 

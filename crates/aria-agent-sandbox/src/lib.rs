@@ -554,11 +554,11 @@ pub enum SandboxProvider {
     Docker,
     Kata,
     Cube,
-    /// Browser sandbox: the agent's tool calls are served by an embedded browser
-    /// running in a dedicated container. The `BrowserSandbox` backend lives in the
-    /// `aria-agent-browser` crate and is selected by the cloud/FFI runtimes and
-    /// injected via `Agent::with_handlers`, so `from_provider` returns
-    /// `NotConfigured` here.
+    /// Browser sandbox selector. The `BrowserSandbox` backend lives in the
+    /// `aria-agent-browser` crate, so `from_provider` returns `NotConfigured`
+    /// here. The browser tool family is injected for **every** provider by the
+    /// cloud runtime (its container always comes from Docker), which keeps this
+    /// value accepted for compatibility while no longer gating the family.
     Browser,
 }
 

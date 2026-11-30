@@ -2920,20 +2920,36 @@ async fn cloud_subagents_run_a_child_agent_in_its_own_session() {
 
 /// The released binary has to *contain* the `web_*` family (v8 N3): it used to be
 /// behind a `web` feature no artifact enabled, so `requirements.md` §12 described
-/// a code path nothing could reach. Registering it does not open egress — the
-/// governed egress policy still decides every fetch, and it is deny-by-default.
+/// a code path nothing could reach. But the family is only *offered* when the
+/// governed egress policy can serve a fetch (v9 F1): under the default
+/// `deny_all` every call ended in a denial, which is exactly the "never offer a
+/// tool the deployment cannot serve" rule of ADR-0016.
 #[cfg(feature = "web")]
 #[tokio::test]
 async fn cloud_builds_agents_with_the_web_family() {
     let _env = env_admin().await;
     let h = harness();
-    let agent = crate::app::build_agent_with_config(
+    let principal = Principal::admin();
+
+    // deny_all (the default): the family is compiled in, not offered.
+    let unservable = crate::app::build_agent_with_config(
         &h.state,
-        crate::app::agent_config("webby", "you can look things up", "sess-web"),
-        &Principal::admin(),
+        crate::app::agent_config("webby", "you can look things up", "sess-web-off"),
+        &principal,
     )
     .await
     .expect("agent");
+    let names: Vec<&str> = unservable.tools().iter().map(|t| t.name.as_str()).collect();
+    assert!(!names.contains(&"web_fetch"), "{names:?}");
+    assert!(!names.contains(&"web_search"), "{names:?}");
+
+    // One allowlisted host makes the family servable.
+    let mut cfg = crate::app::agent_config("webby", "you can look things up", "sess-web");
+    cfg.egress_mode = "allowlist".into();
+    cfg.egress_allow = vec!["example.com".into()];
+    let agent = crate::app::build_agent_with_config(&h.state, cfg, &principal)
+        .await
+        .expect("agent");
 
     let names: Vec<&str> = agent.tools().iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"web_fetch"), "{names:?}");
@@ -2946,19 +2962,89 @@ async fn cloud_builds_agents_with_the_web_family() {
         .expect("web handler")
         .clone();
     let ctx = agent.context();
-    let run = handler
-        .run(
-            &agent_core::ToolCall {
-                id: "call-web".into(),
-                name: "web_fetch".into(),
-                arguments: json!({"url": "https://example.com/"}),
-            },
-            &ctx,
-            "sess-web",
-        )
-        .await;
-    assert!(run.is_error, "{}", run.content);
-    assert!(run.content.contains("denied"), "{}", run.content);
+    async fn fetch(
+        handler: &Arc<dyn agent_core::ToolHandler>,
+        ctx: &Arc<dyn ContextStore>,
+        url: &str,
+    ) -> agent_core::ToolResult {
+        handler
+            .run(
+                &agent_core::ToolCall {
+                    id: "call-web".into(),
+                    name: "web_fetch".into(),
+                    arguments: json!({ "url": url }),
+                },
+                ctx,
+                "sess-web",
+            )
+            .await
+    }
+    // Spelling gate: refused before the egress policy and before any socket.
+    let refused = fetch(&handler, &ctx, "http://127.0.0.1:9/").await;
+    assert!(refused.is_error, "{}", refused.content);
+    assert!(
+        refused.content.contains("non-public"),
+        "{}",
+        refused.content
+    );
+    // Egress gate: public spelling, host not on the allowlist.
+    let denied = fetch(&handler, &ctx, "https://example.org/").await;
+    assert!(denied.is_error, "{}", denied.content);
+    assert!(denied.content.contains("allowlist"), "{}", denied.content);
+
+    // A denylist reaches every host it does not name, so the family is offered.
+    let mut cfg = crate::app::agent_config("webby", "you can look things up", "sess-web-deny");
+    cfg.egress_mode = "denylist".into();
+    let agent = crate::app::build_agent_with_config(&h.state, cfg, &principal)
+        .await
+        .expect("agent");
+    let names: Vec<&str> = agent.tools().iter().map(|t| t.name.as_str()).collect();
+    assert!(names.contains(&"web_fetch"), "{names:?}");
+}
+
+#[tokio::test]
+async fn every_sandbox_provider_gets_a_servable_browser_family() {
+    let _env = env_admin().await;
+    let h = harness();
+    let principal = Principal::admin();
+    for provider in ["docker", "kata", "cube", "browser"] {
+        let mut cfg = crate::app::agent_config("browsy", "you can browse", "sess-br");
+        cfg.sandbox_provider = provider.into();
+        let agent = crate::app::build_agent_with_config(&h.state, cfg, &principal)
+            .await
+            .unwrap_or_else(|e| panic!("{provider} should build: {e:?}"));
+
+        // The table and the handlers agree: the family is offered, and the
+        // handler that owns it is really installed (ADR-0016 §4).
+        let names: Vec<&str> = agent.tools().iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"browser_navigate"), "{provider}: {names:?}");
+        let handler = agent
+            .handlers()
+            .iter()
+            .find(|hd| hd.handles("browser_navigate"))
+            .unwrap_or_else(|| panic!("{provider} must inject the browser handler"))
+            .clone();
+
+        // The F8 gate runs before the container is ensured, so a loopback target
+        // is refused on every provider without a real browser backend.
+        let refused = handler
+            .run(
+                &agent_core::ToolCall {
+                    id: "call-nav".into(),
+                    name: "browser_navigate".into(),
+                    arguments: json!({ "url": "http://127.0.0.1:9/" }),
+                },
+                &agent.context(),
+                "sess-br",
+            )
+            .await;
+        assert!(refused.is_error, "{provider}: {}", refused.content);
+        assert!(
+            refused.content.contains("non-public"),
+            "{provider}: {}",
+            refused.content
+        );
+    }
 }
 
 #[tokio::test]

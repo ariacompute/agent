@@ -18,7 +18,7 @@ pub fn browser_tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "browser_navigate".into(),
-            description: "Navigate the embedded browser to a URL.".into(),
+            description: "Navigate the embedded browser to a public http(s) URL.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

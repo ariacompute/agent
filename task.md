@@ -211,9 +211,11 @@ see `docs/followups/*` for the downstream cleanups.
       `BrowserSandbox::switch_to` for runtime engine switching.
 - [x] `aria-agent-sandbox`: `SandboxProvider::Browser` variant (parse / as_str),
       `from_provider` returns `NotConfigured` (no heavy dep in the sandbox crate).
-- [x] `aria-agent-cloud`: `build_agent` special-cases `sandbox_provider =
-      "browser"` to inject `BrowserSandbox` as a `ToolHandler` while the shell
-      fallback stays on Docker; `agent_tools()` appends `browser_tools()`.
+- [x] `aria-agent-cloud`: `build_agent` injects `BrowserSandbox` as a
+      `ToolHandler` while the shell fallback stays on Docker; `agent_tools()`
+      appends `browser_tools()`. (Originally only for `sandbox_provider =
+      "browser"`; since the v9 F8 follow-up the handler is injected for every
+      provider — see item 9 below.)
 - [x] `ariacompute-agent`: `sdk_tools()` appends `browser_tools()`; exported FFI
       surface unchanged (no `just ffi` regeneration needed).
 - [x] `docs/adr/0012-browser-sandbox.md`: six-image catalog, container reuse,
@@ -998,6 +1000,115 @@ was 1399); `cargo test -p aria-agent-tools --features web` **78 passed**;
 38042/38055 (99.97%)`, **13** closing-delimiter artifacts, `lines included
 38042/38042 (100.00%)`; pass 2 (`-p aria-agent-tools --features web`)
 `2325/2325 (100.00%)`; **0** `LCOV_EXCL_LINE` opt-outs.
+
+## v9 review fixes (F1–F8)
+
+Following `agent-completeness-assessment-v9.md` (HEAD `8a6651e`). Eight items, all
+taken: the shipped `web_*` family is no longer offered where it cannot work, the
+egress knobs reached the template through a broader sentinel, the coverage gate
+reports the package that owns the `dns-guard` module, `--all-features` is green
+and gated, the proxy bypass and the search-endpoint requirement are on the
+operator surface, the seam contract names both halves of the gate, and
+`browser_navigate` refuses non-public targets.
+
+- [x] **1 / F1 — `web_*` only when egress can serve it.** `app.rs` gains
+      `web_family_is_servable(&EgressPolicy)`: `deny_all` → not registered,
+      `allowlist` → needs at least one entry, `denylist` → registered. The
+      condition reads `governance.policy_store().snapshot()` (the *resolved*
+      policy, so `AGENT_EGRESS_MODE/_ALLOW/_DENY` count), and the branch is a
+      synchronous method with no untestable error closure. Tests: four unit cases
+      on the helper plus a rewritten
+      `api_tests::cloud_builds_agents_with_the_web_family` covering deny-all
+      (absent), allowlist (present, non-public refused before any socket, public
+      host not on the allowlist denied), and denylist (present).
+- [x] **2 / F2 — operator knobs are in the template.** `.env.example` gains
+      `AGENT_EGRESS_MODE` / `AGENT_EGRESS_ALLOW` / `AGENT_EGRESS_DENY` and a
+      browser section with `ARIACOMPUTE_BROWSER_ENGINE`; both READMEs gain
+      `AGENT_ALLOW_UNENFORCED_EGRESS` and `ARIACOMPUTE_BROWSER_ENGINE` rows. The
+      sentinel is now
+      `tests/conventions.rs::every_deployment_env_var_is_documented`: it scans
+      `env::var("…")` (as before) plus the governance `get("AGENT_…")`
+      indirection that made the three egress knobs invisible to the old
+      `A2A_*`-only rule, and it covers a documented prefix set (deployment
+      prefixes only — test seams and OS variables are excluded by construction).
+      Verified by temporarily renaming a template line: the sentinel fails, then
+      passes again after restoration.
+- [x] **3 / F3 — the feature pass is workspace-wide.** `scripts/coverage.sh`'s
+      second pass is now `cargo llvm-cov --workspace --features
+      aria-agent-tools/web`: enabling the feature and *reporting* a package are
+      different things, so a `-p aria-agent-tools` pass compiled
+      `aria-agent-core/dns-guard` without reporting it. Selecting the workspace
+      keeps the owning package in `lcov-web.info` (122 source files; `dns_guard.rs`
+      now has 160 `DA:` records, all covered). A single-package `-p
+      aria-agent-core --features dns-guard`
+      pass was tried first and **rejected**: core's own tests leave ~124 lines in
+      the package uncovered (other crates' tests reach them), so it fails the
+      100% gate. The comment, `docs/coverage.md`, `AGENTS.md`, `justfile` and the
+      CI upload note state that reasoning.
+- [x] **4 / F4 — `--all-features` is green and gated.** `terminal.rs`'s
+      `without_the_pty_feature_every_call_is_unsupported` now carries
+      `#[cfg(not(feature = "pty"))]` (it asserts the `Unsupported` shape, which
+      only exists with the feature off). `just check` and the Linux `test` CI job
+      run `cargo test --workspace --all-features`.
+- [x] **5 / F5 — `no_proxy()` on the operator surface.** `.env.example`'s web
+      section and the paragraph under both README environment tables say the web
+      provider and A2A push **ignore `HTTP(S)_PROXY`** on purpose (a proxy would
+      resolve the name and move the target past the gate), so a deployment behind
+      an egress proxy must allow those direct connections.
+- [x] **6 / F6 — the search endpoint must be public.** `ARIA_WEB_SEARCH_URL`'s
+      template comment and both README rows state it must be publicly reachable:
+      `web_search` applies the same public-target gate (spelling and resolved
+      address) and does not bypass the egress allowlist.
+- [x] **7 / F7 — the seam contract names both halves.** `tools/src/web.rs`'s module
+      documentation now spells out spelling vs. resolution, the `dns-guard`
+      requirement, `no_proxy()`, and that `WebToolHandler` alone judges only the
+      spelling; `WebSeam::fetch` in `core/seams/web.rs` says the same.
+- [x] **8 / F8 — `browser_navigate` runs the public-target gate.**
+      `BrowserSandbox::navigate` rejects a non-public spelling with
+      `InvalidParam("refusing to navigate to a non-public URL: …")` **before** the
+      container is spawned; the tool description says "public http(s) URL". A new
+      integration test asserts the refusal, that the sandbox double's `spawn` was
+      never called, and that the handler surfaces `ERROR:`; the existing
+      `https://example.com` / `https://acme.test` success paths still pass. The
+      resolution half stays the container's (governed sandbox network) — documented
+      honestly in `requirements.md` §4, ADR-0012 and ADR-0016 rather than claimed
+      as equivalent to `HttpWeb`. The other half of F8 (the family is listed even
+      when `sandbox_provider != "browser"`) is closed by item 9.
+- [x] **9 / F8 follow-up — the browser family is servable on every provider.**
+      `build_agent_inner_with` now builds the `BrowserSandbox` (and its
+      `BrowserToolHandler`) **before** the provider `match`, which only picks the
+      shell backend, and always seeds `handlers` with it. The browser container
+      keeps coming from Docker (the provider matrix never described it), the
+      `browser` value stays valid for compatibility, and the `browser_*` names in
+      the table always have an owner — the ADR-0016 §4 exception is gone.
+      Test: `api_tests::every_sandbox_provider_gets_a_servable_browser_family`
+      builds docker/kata/cube/browser runs, asserts `browser_navigate` is offered
+      **and** owned by a handler, and that a loopback target is still refused by
+      the F8 gate before any container is ensured.
+- [x] **Release notes** — `releasenotes.md` / `releasenotes_cn.md` /
+      `releasenotes_emoji.md` gain one top section covering this arc (the gate on
+      the resolved address, `web_*` only when a fetch can succeed, `browser_*` on
+      every provider, `--all-features` in the gate and the two-pass coverage
+      run), with the measured numbers from the gate block below.
+
+Gate on this tree: `cargo fmt --all -- --check` clean;
+`cargo clippy --workspace --all-targets -- -D warnings` 0 warnings;
+`cargo clippy --workspace --all-targets --all-features -- -D warnings` 0 warnings;
+`cargo test --workspace` **1441 passed / 0 failed / 0 ignored** (v8 was 1438);
+`cargo test --workspace --all-features` **1442 passed / 0 failed** (green since
+F4 — it was 1 failed before);
+`cargo test -p aria-agent-tools --features web` **78 passed**;
+`cargo test -p aria-agent-core --features dns-guard` **322 passed**;
+`cargo test -p agent-tests --test e2e_http` **22/22**;
+`cargo test -p aria-agent-dsh --test stdio` **6/6**.
+`./scripts/coverage.sh` two passes green: pass 1 (workspace, default features)
+`lines measured 38069/38082 (99.97%)`, **13** closing-delimiter artifacts,
+`lines included 38069/38069 (100.00%)`; pass 2 (workspace with
+`aria-agent-tools/web` on) the same `38069/38082` / **13** / `38069/38069
+(100.00%)`, and `lcov-web.info` reports **122** source files including
+`crates/aria-agent-core/src/seams/dns_guard.rs` (1 `SF:` record, 160 `DA:`
+records, all covered) — the F3 blind spot is closed; **0** `LCOV_EXCL_LINE`
+opt-outs.
 
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process

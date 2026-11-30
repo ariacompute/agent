@@ -275,7 +275,7 @@ cp .env.example .env
 | `A2A_PUBLIC_URL` | _(empty)_ → `http://127.0.0.1:<port>` | Origin the card advertises (`url = {A2A_PUBLIC_URL}/a2a`). A card cannot be derived from a proxied request, so a real deployment must set it; the loopback fallback logs a warning at boot. |
 | `A2A_CARDS_FILE` | _(empty)_ | JSON file overriding the card's `description` and `skills` (camelCase). Without it the card says `"{name} (A2A agent)"` and offers one neutral `chat` skill. A malformed file **fails boot**. |
 | `A2A_PUSH_ALLOW_HOSTS` | _(empty)_ → public targets only | Comma-separated push targets that are **not** public, as `host` (any port) or `host:port` (IPv6 `::1` or `[::1]`). Empty refuses loopback / private / link-local / cloud-metadata targets at registration and again before every POST — the second check also resolves the name, so a public name pointing at one of those addresses is refused too. Only for a deployment that really pushes into its own network; a non-empty list is logged at boot. |
-| `ARIA_WEB_SEARCH_URL` | _(empty)_ → `web_search` unavailable | Search endpoint template containing `{query}` (and optionally `{limit}`); the query is percent-encoded. It must answer a JSON array of `{"title", "url", "snippet"}`. `web_fetch` works without it. The family ships with the binary and still needs the governed egress allowlist. |
+| `ARIA_WEB_SEARCH_URL` | _(empty)_ → `web_search` unavailable | Search endpoint template containing `{query}` (and optionally `{limit}`); the query is percent-encoded. It must answer a JSON array of `{"title", "url", "snippet"}`. `web_fetch` works without it. The endpoint itself must be **publicly reachable**: `web_search` runs the same public-target gate as `web_fetch` (spelling and resolved address), and both still need the governed egress allowlist. |
 | `RUST_LOG` | `info` | Rust log filter: `error` \| `warn` \| `info` \| `debug` \| `trace`. |
 | `CLOUD_PORT` | `3000` | Host port published for **direct** access to the `cloud` service (the container always listens on 3000). |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker Engine API endpoint for the sandbox (DooD). Override for a remote / DinD daemon. |
@@ -285,11 +285,20 @@ cp .env.example .env
 | `SANDBOX_MEMORY` | `512m` | Per-tool sandbox memory cap, human-readable units (`512m`, `1g`, …). Applied to Docker & Kata; best-effort for Cube. |
 | `SANDBOX_PIDS_LIMIT` | `256` | Max processes inside the sandbox (pids cgroup). Applied to Docker & Kata; best-effort for Cube. |
 | `NGINX_PORT` | `80` | Host port published by the `nginx` reverse proxy (forwards to `cloud:3000`). |
+| `ARIACOMPUTE_BROWSER_ENGINE` | `chromium` | Engine a browser run starts with (`servo` \| `obscura` \| `chromium` \| `gosub` \| `camoufox` \| `lightpanda`). Unrecognized values fall back to Chromium instead of failing boot. |
 | `ARIACOMPUTE_BROWSER_IMAGE_<KIND>` | _(unset)_ | Per-browser image override for the browser sandbox; `<KIND>` ∈ `SERVO` / `OBSCURA` / `CHROMIUM` / `GOSUB` / `CAMOUFOX` / `LIGHTPANDA` (e.g. `ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM=my/playwright:latest`). Falls back to the built-in default. |
 
 > `.env` is git-ignored; `.env.example` is the committed template. Compose
 > auto-loads `.env` for variable substitution and the `cloud` service also reads
 > it via `env_file`, so the container process receives every variable directly.
+
+> **Web tools, egress and proxies.** `web_fetch` / `web_search` are offered only
+> when the egress policy can reach something — an `allowlist` with entries, or a
+> `denylist`. Under the default `deny_all` the family is not registered at all,
+> because every call would be a refusal. Both the web provider and A2A push call
+> `no_proxy()`: they deliberately ignore `HTTP(S)_PROXY`, since a proxy would
+> resolve the target name itself and move it past the public-target gate. A
+> deployment behind an egress proxy must allow those direct outbound connections.
 
 > **Client key consistency.** Every client (e.g. the cockpit Android app built
 > with `-PagentCloudApiKey=...`) sends `AGENT_CLOUD_API_KEY` (or a key minted via
@@ -591,8 +600,9 @@ sandbox container:
 | `servo` | Servo (Rust) | Native engine; navigate + extract only, other ops degrade to `Unsupported`. |
 | `gosub` | Gosub engine (Rust) | Native engine; navigate + extract only, other ops degrade to `Unsupported`. |
 
-Enable it with `sandbox_provider = "browser"` (default kind `chromium`). Choose
-a different engine either at startup or **at runtime** — the `browser_use` tool
+The family is on for every run — `sandbox_provider` does not gate it (see below) —
+and starts on the `chromium` engine. Choose a different engine either at startup
+or **at runtime** — the `browser_use` tool
 tears down the current container and re-pulls the selected image, rolling back
 safely if the image is unavailable (no panic, no dropped connection):
 
@@ -609,6 +619,20 @@ and `browser_use` (switch). Example tool calls:
 { "name": "browser_navigate", "arguments": { "url": "https://example.com" } }
 { "name": "browser_extract",   "arguments": { "mode": "markdown" } }
 ```
+
+`browser_navigate` accepts **public http(s) targets only**: a loopback / private /
+link-local spelling (or a non-`http(s)` scheme) is refused before the container is
+spawned, so `browser_extract` cannot read an internal page back to the model. Name
+resolution happens *inside* the container, so that half stays the governed sandbox
+network's job rather than a control-plane resolver.
+
+The family is available on **every** sandbox provider, not just `browser`: the
+browser container always comes from the Docker backend, while
+`sandbox_provider` only picks the backend for the agent's *shell* sandbox — so the
+handler is injected for `docker` / `kata` / `cube` / `browser` alike and the tool
+table never lists a `browser_*` name nothing can serve. `browser`
+stays a valid value for compatibility, but it no longer decides whether the family
+is offered; the starting engine comes from `ARIACOMPUTE_BROWSER_ENGINE`.
 
 Image tags are overridable per engine via `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`
 (e.g. `ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM`), falling back to the built-in
@@ -833,8 +857,9 @@ Methods: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
   which would resolve the name itself). A deployment that pushes into its own
   network lists those hosts in `A2A_PUSH_ALLOW_HOSTS` (`host` or `host:port`).
   `web_fetch` runs the same gate and re-checks every redirect hop (at most 5);
-  the `web_*` family ships with the cloud binary, and each fetch still needs the
-  governed egress allowlist.
+  the `web_*` family ships with the cloud binary and is offered only when the
+  egress policy can serve a fetch, and each fetch still needs the governed
+  egress allowlist.
 - **The card is public and honest.** It carries the agent name and the
   `A2A_CARDS_FILE` description/skills, never `instructions`, credentials or
   sandbox names — and it does not advertise aria's native tool families, because
@@ -1357,6 +1382,7 @@ cloud deployment cannot disagree about what the default is.
 | `AGENT_EGRESS_ALLOW` | *(empty)* | hosts reachable when mode is `allowlist` (`*.` = sub-domains) |
 | `AGENT_EGRESS_DENY` | *(empty)* | hosts always refused |
 | `AGENT_EGRESS_ENFORCEMENT` | `proxy` | `proxy` \| `network` \| `off` (needs `AGENT_ALLOW_UNENFORCED_EGRESS=1`) |
+| `AGENT_ALLOW_UNENFORCED_EGRESS` | `0` | Required acknowledgement for `AGENT_EGRESS_ENFORCEMENT=off`; without it, boot fails. Every call is still audited as `unenforced_egress`. |
 | `AGENT_AUDIT_DIR` | _(empty)_ → `<workspace>/.aria/audit` | JSONL sink; `/v1/governance/audit/export` returns NDJSON |
 | `AGENT_AUDIT_RETENTION_DAYS` | `30` | `0` keeps forever |
 | `AGENT_METERING` | `on` | state-based usage ledger |

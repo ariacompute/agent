@@ -1,5 +1,89 @@
 # Release notes
 
+## The outbound gate judges the address, and every listed tool can be served
+
+The SSRF gate used to be a spelling check: `is_public_url` refused `http://127.0.0.1/` but
+accepted `https://internal.example.com` that resolves to `10.0.0.7`. The gate now has two
+halves, and the address it approves is the one hyper dials. In the same pass the tool
+surfaces stopped advertising what a deployment cannot serve, and the coverage gate grew a
+second pass so the feature-gated half is measured instead of assumed.
+
+### Highlights
+
+- **The decision moves to the resolved address** — `agent_core::seams::dns_guard`
+  (feature `dns-guard`) implements `reqwest::dns::Resolve`. `PublicResolver` returns only
+  `is_public_ip` answers, so a public name pointing at loopback / private / link-local /
+  metadata space is refused before a socket opens, and the error names the host. The A2A
+  push notifier and `HttpWeb` both install it and call `no_proxy()`: an `HTTP(S)_PROXY` would
+  resolve the name itself and put the target past the check. `allowing(pred)` keeps
+  `A2A_PUSH_ALLOW_HOSTS` working for deployments that really push into their own network.
+- **The reason reaches the model** — both clients map `reqwest` errors through one
+  `describe_error` that appends the `source()` chain, so a refused redirect says *which* hop
+  and *which* URL was refused. `Display` alone stops at
+  `error following redirect for url (…)`, which is the shape the old test was asserting.
+- **`web_*` is offered only when a fetch can succeed** — `app.rs::web_family_is_servable`
+  reads the *resolved* egress policy (so `AGENT_EGRESS_MODE` / `_ALLOW` / `_DENY` count):
+  `deny_all` registers nothing, `allowlist` needs at least one entry, `denylist` is
+  registered. Registering opens no egress by itself; every call still goes through the policy,
+  and `web_search` stays unavailable until `ARIA_WEB_SEARCH_URL` is set.
+- **`browser_*` is servable on every sandbox provider** — the browser container always comes
+  from the Docker backend (ADR-0012), so `sandbox_provider` only picks the backend for the
+  agent's *shell* sandbox. The `BrowserToolHandler` is injected for docker / kata / cube /
+  browser alike, which makes the table and the handlers agree (ADR-0016 §4); `browser` stays
+  a valid value for compatibility but no longer gates the family.
+- **`browser_navigate` accepts public `http(s)` targets only** — the spelling gate runs in
+  `BrowserSandbox::navigate` before the container is spawned, so `browser_extract` cannot
+  read an internal page back to the model. Name resolution happens *inside* the container,
+  so that half remains the governed sandbox network's job (ADR-0024 / ADR-0025).
+- **`--all-features` is part of the gate** — `just check` and the Linux CI job run
+  `cargo test --workspace --all-features`. The `pty` test that asserted the feature-off error
+  shape is now `#[cfg(not(feature = "pty"))]`; before, it failed only outside the gate, where
+  nobody ran it.
+- **The coverage gate measures both feature sets** — two passes, each workspace-wide and each
+  held at 100%: the second enables `aria-agent-tools/web` and therefore reports
+  `core/seams/dns_guard.rs` in `lcov-web.info`. A single-package pass was tried first and
+  rejected: it compiled the module without reporting it, which is how the gap stayed green.
+- **Every deployment knob is documented or the suite fails** — `tests/conventions.rs` scans
+  `env::var("…")` *and* the governance `get("AGENT_…")` indirection, so the three egress knobs
+  and the browser engine cannot stay off `.env.example` and both READMEs.
+
+### Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AGENT_EGRESS_MODE` | `deny_all` | `deny_all` / `allowlist` / `denylist`; decides whether `web_*` is offered at all |
+| `AGENT_EGRESS_ALLOW` | _(empty)_ | Hosts reachable under `allowlist` (`*.` = sub-domains); an empty list offers no `web_*` |
+| `AGENT_EGRESS_DENY` | _(empty)_ | Hosts always refused; under `denylist` everything else is reachable |
+| `A2A_PUSH_ALLOW_HOSTS` | _(empty)_ → public targets only | `host` / `host:port` entries that may be non-public push targets; checked at registration and again before every POST |
+| `ARIA_WEB_SEARCH_URL` | _(empty)_ → `web_search` unavailable | Endpoint template with `{query}`; must itself be publicly reachable and still needs the egress policy to allow it |
+| `ARIACOMPUTE_BROWSER_ENGINE` | `chromium` | Engine a browser run starts with; unrecognized values fall back instead of failing boot |
+
+### Behaviour changes
+
+- Under the default `deny_all`, `web_fetch` / `web_search` are no longer offered. A
+  deployment that wants them sets `AGENT_EGRESS_MODE=allowlist` with entries (or `denylist`).
+- A public hostname that resolves to an internal address is refused even when the egress
+  policy allows the name — the policy picks *who* may be reached, the resolver decides
+  *whether* the answer is public.
+- `browser_navigate` refuses non-`http(s)` schemes and loopback / private / link-local
+  targets, and `browser_*` now appears on every provider. A deployment without a Docker
+  daemon reaches the tool and gets a spawn error, instead of "unknown tool".
+- A deployment that pushes A2A callbacks into its own network must list those hosts in
+  `A2A_PUSH_ALLOW_HOSTS`; empty means public targets only.
+
+### Validation
+
+`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+the same clippy run with `--all-features`, `cargo test --workspace` (1441 passed) and
+`cargo test --workspace --all-features` (1442 passed) are green. `./scripts/coverage.sh`
+passes both passes: `38069/38082` measured lines, 13 closing-delimiter artifacts,
+`38069/38069` included lines (100.00%) and no `LCOV_EXCL_LINE` opt-outs; the `web` pass
+reports 122 source files, including `dns_guard.rs` with all 160 instrumented lines covered.
+The new `every_sandbox_provider_gets_a_servable_browser_family` builds a run for each
+provider, asserts `browser_navigate` is offered *and* owned by a handler, and that a
+loopback target is still refused before any container is ensured. The env sentinel was
+verified by temporarily renaming a `.env.example` line (fails, then passes after restore).
+
 ## The same port is also an A2A remote agent
 
 `aria-agent-cloud` spoke one protocol face: the OpenAI beta Agents API. An orchestrator such as

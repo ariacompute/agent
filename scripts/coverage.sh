@@ -19,10 +19,15 @@
 # TWO PASSES. `cargo llvm-cov --workspace` measures the default feature set, and
 # `aria-agent-tools`' `web` feature is off by default — its `reqwest` provider
 # would not even be compiled, so those lines would be silently outside the gate
-# (v8 N4). A second pass (`-p aria-agent-tools --features web`) instruments them.
-# The second pass is not redundant with the first: `aria-agent-cloud` currently
-# enables `web` by default, but this pass keeps "feature-gated code is measured"
-# true even if that default changes.
+# (v8 N4). The second pass enables it explicitly and reruns the **workspace**.
+#
+# Enabling the feature and selecting a package are two different things. A pass
+# only reports the packages it selected, and `tools/web` also turns on
+# `aria-agent-core/dns-guard`, whose module lives in another package: with
+# `-p aria-agent-tools` alone `dns_guard.rs` was compiled but absent from
+# `lcov-web.info` (v9 F3), and `-p aria-agent-core` alone runs too few tests to
+# reach the gate. Selecting the workspace keeps the owning package in the report,
+# so changing `aria-agent-cloud`'s `default = ["web"]` cannot reopen the hole.
 #
 # Exclusions (see `docs/coverage.md`): the FFI binding generator, the cloud
 # process entrypoint, and the Postgres/pgvector backends (they need a live
@@ -189,7 +194,7 @@ cargo llvm-cov --workspace --lcov --output-path lcov.info \
     --ignore-filename-regex "$IGNORE" "$@"
 check_lcov lcov.info
 
-echo "==> pass 2/2: aria-agent-tools with the web feature (feature-gated lines)"
-cargo llvm-cov -p aria-agent-tools --features web --lcov --output-path lcov-web.info \
-    --ignore-filename-regex "$IGNORE" "$@"
+echo "==> pass 2/2: workspace with the web feature explicitly on (feature-gated lines)"
+cargo llvm-cov --workspace --features aria-agent-tools/web --lcov \
+    --output-path lcov-web.info --ignore-filename-regex "$IGNORE" "$@"
 check_lcov lcov-web.info
