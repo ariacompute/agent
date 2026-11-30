@@ -1,6 +1,8 @@
 /target
-# Coverage report produced by `just cov` / `scripts/coverage.sh`.
+# Coverage report produced by `just cov` / `scripts/coverage.sh` (the second
+# pass writes `lcov-web.info` for the `web` feature).
 lcov.info
+lcov-web.info
 **/*.rs.bk
 .DS_Store
 *.log

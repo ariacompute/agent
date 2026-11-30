@@ -12,6 +12,8 @@ pub mod agent_loop;
 pub mod approvals;
 pub mod audit;
 pub mod credentials;
+#[cfg(feature = "dns-guard")]
+pub mod dns_guard;
 pub mod egress;
 pub mod fs;
 pub mod jobs;
@@ -70,7 +72,7 @@ pub use tools::{
     Authz, NoProjection, PostExecPolicy, Projection, ProjectionRecord, SpillRef,
     ToolExecutionPipeline, ToolOutcome, ToolOutputProjector,
 };
-pub use web::{is_public_url, NoWeb, WebResult, WebSeam};
+pub use web::{is_public_ip, is_public_url, NoWeb, WebResult, WebSeam};
 
 /// Failure of a capability provider.
 ///

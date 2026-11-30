@@ -268,7 +268,8 @@ cp .env.example .env
 | `A2A_DEFAULT_AGENT` | _(空)_ | 裸 `/a2a` 端点与 well-known 卡背后的智能体。留空（或填了不存在的 id）只表示「没有默认」：这两条路由回 `agent_not_found`，`/v1/agents/{id}/a2a` 仍可用。 |
 | `A2A_PUBLIC_URL` | _(空)_ → `http://127.0.0.1:<port>` | 卡里公布的源站（`url = {A2A_PUBLIC_URL}/a2a`）。卡无法从被代理的请求推断外部地址，所以真实部署必须设；回落 loopback 时启动会打 warn。 |
 | `A2A_CARDS_FILE` | _(空)_ | JSON 文件，覆盖卡的 `description` 与 `skills`（camelCase）。不配置时卡写 `"{name} (A2A agent)"` 并只提供一条中性的 `chat` 技能。文件格式错误会**启动失败**。 |
-| `A2A_PUSH_ALLOW_HOSTS` | _(空)_ → 仅公网目标 | 逗号分隔的 push 目标放行名单，仅用于**非公网**地址：`host`（任意端口）或 `host:port`（IPv6 可写 `::1` 或 `[::1]`）。留空即拒绝 loopback / 私网 / link-local / 云元数据目标，注册时判一次、每次 POST 前再判一次。只有确实要往内网推的部署才填；非空启动会打 warn。 |
+| `A2A_PUSH_ALLOW_HOSTS` | _(空)_ → 仅公网目标 | 逗号分隔的 push 目标放行名单，仅用于**非公网**地址：`host`（任意端口）或 `host:port`（IPv6 可写 `::1` 或 `[::1]`）。留空即拒绝 loopback / 私网 / link-local / 云元数据目标，注册时判一次、每次 POST 前再判一次——后一次还会解析域名，指向这些地址的公共域名同样被拒。只有确实要往内网推的部署才填；非空启动会打 warn。 |
+| `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title","url","snippet"}` 的 JSON 数组。不配置时 `web_fetch` 照常可用。该族随二进制交付，每次抓取仍要过受治理的出网白名单。 |
 | `RUST_LOG` | `info` | Rust 日志级别：`error` \| `warn` \| `info` \| `debug` \| `trace`。 |
 | `CLOUD_PORT` | `3000` | 对 `cloud` 服务**直连**暴露的主机端口（容器内始终监听 3000）。 |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | sandbox 使用的 Docker Engine API 端点（DooD）。可改为远程 / DinD 守护进程。 |
@@ -751,8 +752,10 @@ push `get`、续看流用 `read`）。
 - **推送目标必须是公网地址。** 回环、私网、链路本地与云元数据地址在注册推送配置时即被拒
   （`-32602`），每次 POST 之前还会再校验一次——持 `write` 的调用方不能把云进程指向自己的内网。
   判定看的是主机**指向哪个地址**而不是写法，所以 `127.1`、`[::ffff:127.0.0.1]` 与尾点写法同样被拒；
-  `web_fetch` 对每一跳重定向（最多 5 跳）用同一道闸门复检。确实要往内网推的部署，把这些主机写进
-  `A2A_PUSH_ALLOW_HOSTS`（`host` 或 `host:port`）。
+  **解析到内网地址的公共域名**在解析层同样被拒：客户端只连闸门放行的地址（并忽略
+  `HTTP(S)_PROXY`，否则就是由代理去解析这个名字）。确实要往内网推的部署，把这些主机写进
+  `A2A_PUSH_ALLOW_HOSTS`（`host` 或 `host:port`）。`web_fetch` 用同一道闸门，并对每一跳重定向
+  （最多 5 跳）复检；`web_*` 族随 cloud 二进制一起交付，且每次抓取仍要过受治理的出网白名单。
 - **卡公开但只说真话。** 只含 agent 名与 `A2A_CARDS_FILE` 的 description/skills，绝不写
   `instructions`、凭据或沙箱卷名/容器名；也不宣传 aria 的 native 工具族——默认 dsh 在容器
   里跑自己的工具。

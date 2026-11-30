@@ -204,7 +204,9 @@ COPY crates ./crates
 COPY tests ./tests
 
 # Build just the cloud binary (pulls in its deps only) in release mode.
-RUN cargo build -p aria-agent-cloud --release --locked \
+# `--features web` is explicit even though the crate defaults to it: the shipped
+# binary must carry the `web_*` family (v8 N3), and a default is easy to flip.
+RUN cargo build -p aria-agent-cloud --release --locked --features web \
     && cp target/release/aria-agent /usr/local/bin/aria-agent
 
 # ---- Runtime stage ----

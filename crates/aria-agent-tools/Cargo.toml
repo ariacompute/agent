@@ -11,7 +11,9 @@ default = []
 # link a PTY implementation, and the family degrades to `Unsupported` without it.
 pty = ["dep:portable-pty"]
 # Web search / fetch. Off by default so the default build stays network-free.
-web = ["dep:reqwest"]
+# `dns-guard` adds the resolution-time half of the SSRF gate: the client refuses
+# to dial a name that resolves to a non-public address.
+web = ["dep:reqwest", "aria-agent-core/dns-guard"]
 
 [dependencies]
 aria-agent-core.workspace = true

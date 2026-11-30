@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_core::seams::dns_guard::PublicResolver;
 use agent_core::seams::{ApprovalBroker, UserQuestions};
 use agent_core::{CoreError, ModelClient, ModelRequest, ModelResponse, ModelTurn, Tool, ToolCall};
 use aria_agent_a2a::jsonrpc::code;
@@ -36,7 +37,7 @@ use crate::a2a::hitl::{
     parse_decision, HitlContext, PausingHitl, ResumeError, ResumeInput, RoutingBridge,
 };
 use crate::a2a::push::{
-    HttpPushNotifier, NoopPush, PushNotifier, PushTargets, MAX_ATTEMPTS, PUSH_TIMEOUT,
+    resolver_for, HttpPushNotifier, NoopPush, PushNotifier, PushTargets, MAX_ATTEMPTS, PUSH_TIMEOUT,
 };
 use crate::a2a::runtime::{A2aRuntime, FRAME_CAPACITY};
 use crate::a2a::store::{A2aEventRecord, A2aTaskRow, A2aTaskStore, MemoryA2aTasks};
@@ -2790,6 +2791,53 @@ async fn push_targets_must_be_public_unless_allow_listed() {
 
     assert_eq!(MAX_ATTEMPTS, 2);
     assert_eq!(PUSH_TIMEOUT, Duration::from_secs(5));
+
+    // The resolution-time layer sees a host, never a port, so a `host:port`
+    // entry permits its host here while `validate` keeps the port exact.
+    assert!(onprem.permits_host("jenkins.corp"));
+    assert!(onprem.permits_host("127.0.0.1"));
+    assert!(onprem.permits_host("::1"));
+    assert!(one_port.permits_host("127.0.0.1"));
+    assert!(!onprem.permits_host("other.corp"));
+    assert!(!strict.permits_host("hook.example.test"));
+    assert!(PushTargets::from_csv("[::1]:8443").permits_host("::1"));
+}
+
+#[test]
+fn the_resolver_permits_an_allow_listed_host_only() {
+    let loopback = "127.0.0.1:9".parse().expect("socket address");
+    // Nothing is listed: a name resolving to loopback is refused.
+    let strict = resolver_for(&PushTargets::default());
+    assert!(strict.filter("hooks.example", vec![loopback]).is_err());
+    // A listed host keeps every answer it resolves to — that is the operator's
+    // explicit decision, and it covers the on-prem orchestrator case.
+    let onprem = resolver_for(&PushTargets::from_csv("hooks.example"));
+    assert!(onprem.filter("hooks.example", vec![loopback]).is_ok());
+    assert!(onprem.filter("other.example", vec![loopback]).is_err());
+}
+
+#[tokio::test]
+async fn a_public_name_that_resolves_to_loopback_is_refused_before_the_socket() {
+    // The v8 N1 case, exactly: a public name (the `localtest.me` shape) passes
+    // the lexical gate. The resolver refuses to hand the internal address to the
+    // socket layer, so the request is never made. The lookup is injected, so the
+    // test needs no DNS and no listening socket.
+    let resolver = PublicResolver::with_lookup(
+        Arc::new(|_: &str| false),
+        Arc::new(|_: String| {
+            Box::pin(async { Ok(vec!["127.0.0.1:9".parse().expect("socket address")]) })
+        }),
+    );
+    let notifier =
+        HttpPushNotifier::with_resolver(PushTargets::default(), resolver).expect("client");
+    let config = PushNotificationConfig {
+        id: None,
+        url: "http://hooks.example/a2a".into(),
+        token: None,
+        authentication: None,
+    };
+    let error = notifier.notify(&config, &json!({})).await.unwrap_err();
+    assert!(error.contains("non-public"), "{error}");
 }
 
 #[test]

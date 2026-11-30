@@ -1,17 +1,32 @@
 # Line-coverage gate
 
 The workspace is held at **100% coverage of the included lines** by
-`scripts/coverage.sh` (`just cov-check`), which runs `cargo-llvm-cov` over the
-whole workspace and then checks the lcov `DA:` records.
+`scripts/coverage.sh` (`just cov-check`), which runs `cargo-llvm-cov` and then
+checks the lcov `DA:` records. It takes **two passes**:
+
+1. `cargo llvm-cov --workspace` — the default feature set, `lcov.info`.
+2. `cargo llvm-cov -p aria-agent-tools --features web` — the `reqwest` provider
+   that the default set does not even compile, `lcov-web.info`.
+
+The second pass exists because a feature-gated module is invisible to the first
+one: before it, `tools/src/web.rs`'s `http_web` half (332 lines, including the
+redirect re-check) was reported as covered while being measured not at all (v8
+N4). It is kept even though `aria-agent-cloud` enables `web` by default, so the
+"feature-gated code is measured" promise does not depend on that default.
+
+The toolchain is pinned by `rust-toolchain.toml` (`channel = "stable"`), and the
+script refuses to run with `cargo-llvm-cov < 0.9.0`: Rust 1.100 moved build
+artifacts out of `target/debug/deps`, and older releases fail at report time with
+`No filenames specified!` after the tests already passed.
 
 "Included" = every measured source line minus the two categories that carry no
 statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
 opt-outs (see below). A run with no opt-outs reads:
 
 ```
-lines measured: 37395/37408 (99.97%)
+lines measured: 38042/38055 (99.97%)
 closing-delimiter artifacts: 13 (no statement; not counted)
-lines included: 37395/37395 (100.00%)
+lines included: 38042/38042 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 
@@ -133,8 +148,10 @@ unnatural single-line shapes. The behaviour those lines encode *is* covered — 
 `NUMERIC` vs `BIGINT` decode bug).
 
 Everything that is *offline testable* stays inside the gate: `tools/web.rs` used
-to be excluded for “needs live HTTP”, but its only unexecuted line was
-`host_of("http://user@:8080/x")`, so it is now measured like everything else.
+to be excluded for “needs live HTTP”, and then its `web`-gated half turned out to
+be outside the measurement entirely. Both are gone: the file is measured like
+everything else, and the `--features web` pass instruments the provider that the
+default build does not compile.
 
 ## Test doubles
 
@@ -143,6 +160,8 @@ No test reaches the public internet or a live database:
 | Dependency | Double |
 | --- | --- |
 | OpenAI-compatible upstream | `wiremock` loopback server (`aria-agent-core`, `upgrade`) |
+| Outbound HTTP from the `web` provider | an inline `tokio::net::TcpListener` stub in `tools/src/web.rs`'s test module; the test client's gate accepts a literal address, which hyper never sends to a resolver, so production still refuses the same URL lexically |
+| DNS for the `dns-guard` resolver | an injected `Lookup` (`PublicResolver::with_lookup`), plus a literal address answered by `lookup_host` without a query |
 | Docker daemon | hand-rolled Engine API stub over TCP in `crates/aria-agent-sandbox` (raw-stream `exec` upgrade included) |
 | Postgres / pgvector | `store/memory.rs` + `context::MemoryContextStore` for the offline suite; a real `pgvector/pgvector:pg16` behind `DATABASE_URL` for `just pg-test` (one pool per test, schema applied once — the shared `pg_testkit` exists because per-test DDL raced into `23505` on `pg_type`) |
 | `aria-memo` CLI | `cli-interop` feature (off by default) — a plain `cargo test` never silently skips |
@@ -174,7 +193,12 @@ global state that would otherwise collect run after run.
    its logging on one line so `rustfmt` cannot split a `tracing::debug!` into
    regions that only run with a subscriber. A fallible constructor follows the
    same rule: `HttpPushNotifier::build` takes the closure that builds the client,
-   so the error mapping is one exercised line instead of an opt-out.
+   so the error mapping is one exercised line instead of an opt-out. `HttpWeb`
+   does both: `new` / `for_tests` hand the builder to `HttpWeb::build` and map
+   with the named `client_error`, and the cloud's boot-time wiring uses
+   `config_error`. A closure that rustfmt keeps on its own line is a zero-count
+   region even when the enclosing statement ran, so the mapping lives in a
+   function whose body a unit test calls directly.
 3. If a branch is truly unreachable, remove it or document it here — do not pad
    the exclusion list with business logic.
 

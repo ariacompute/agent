@@ -918,6 +918,87 @@ feature; every item below turns a prose promise into a failing test.
   reachable as an internal data plane); a public redirect target can still proxy
   to an internal service, the same boundary the push path has always had.
 
+## v8 review fixes (N1–N6 / §8 1–6)
+
+Following `agent-completeness-assessment-v8.md` (HEAD `4e4cb43`). All six items of
+§8 are in: the gate now decides on the address a name **resolves to**, the refusal
+reason reaches the model, the `web_*` family actually ships, the coverage gate
+measures the feature-gated half, the toolchain is pinned, and the gate's boundary
+is a documented contract instead of prose.
+
+- [x] **1 / N1 — the gate also decides on the resolved address.**
+      New `agent_core::seams::dns_guard` (feature `dns-guard`, optional `reqwest`):
+      `PublicResolver` implements `reqwest::dns::Resolve`, so the answer it returns
+      **is** the address hyper dials — no second lookup, no rebinding window.
+      `filter` keeps only `is_public_ip` answers and errors (naming the host) when
+      every answer is internal; `allowing(pred)` keeps `A2A_PUSH_ALLOW_HOSTS`
+      working (the predicate sees the host, the port stays `validate`'s business).
+      Both clients (A2A push, `HttpWeb`) install it and call `no_proxy()`: an
+      `HTTP(S)_PROXY` would resolve the name itself and put the target past the
+      check — the first run of the new end-to-end test proved exactly that (the
+      local proxy answered 502 instead of the gate refusing).
+      Tests: 10 in `dns_guard` (mixed answers / allow-listed name / all-internal /
+      empty / resolve ok / lookup error / refused answer / allow-listed resolution /
+      system lookup via a literal / `allowing`), the `HttpWeb` suite, and
+      `a2a_tests::a_public_name_that_resolves_to_loopback_is_refused_before_the_socket`
+      (injected `Lookup`, no DNS and no socket).
+- [x] **2 / N2 — the refusal reason reaches the model.** `tools/web.rs` maps every
+      `reqwest` error through one `describe_error` (appends the `source()` chain);
+      `a2a/push.rs` does the same for `push_last`. The regression test drives a
+      real 302 → `http://127.0.0.1:9/secret` through the production redirect policy
+      and asserts both "non-public" and the target are in the message the model
+      sees. The old test only checked `NonPublicRedirect::to_string()` — the shape
+      reqwest never printed.
+- [x] **3 / N3 — `web_*` ships.** `aria-agent-cloud` gains
+      `[features] default = ["web"] / web = ["aria-agent-tools/web"]`,
+      `build_agent_inner` registers `with_http_web()`, and the Dockerfile plus
+      `release.yml` pass `--features web` explicitly. No egress is opened: the
+      governed policy is deny-by-default, and
+      `api_tests::cloud_builds_agents_with_the_web_family` asserts `web_fetch` is
+      offered **and** denied before any request. The new sentinel
+      `tests/conventions.rs::the_cloud_binary_ships_the_web_tool_family` keeps
+      manifest / assembly / image build in sync.
+      Trust decision, stated: the native harness model can now *see* `web_fetch`;
+      reaching a host still needs an egress allowlist entry, and `web_search` still
+      needs `ARIA_WEB_SEARCH_URL`.
+- [x] **4 / N4 — coverage measures the feature-gated half.** `scripts/coverage.sh`
+      runs two passes (`--workspace`, then `-p aria-agent-tools --features web`)
+      through the same checker; `lcov-web.info` lands next to `lcov.info`
+      (gitignored, uploaded by the CI job). To reach 100% on `http_web` the provider
+      got injectable seams instead of exclusions: `HttpWeb` carries the gate as a
+      value (`#[cfg(test)] for_tests` uses a permissive one — a literal IP never
+      reaches the resolver), the client build is injectable (`HttpWeb::build`, the
+      same shape as `HttpPushNotifier::build`), and `hop_decision` takes the gate so
+      Follow / Stop / Refuse are all reachable over a loopback chain. The last
+      three misses were the two `ClientBuilder::build` mappings and the cloud
+      wiring: a closure rustfmt gives its own line is a zero-count region even
+      though the statement ran, so both moved into named helpers (`client_error`,
+      `config_error`) with a unit test on the message. The feature suite grew
+      63 → 78 tests; no new `IGNORE`, no `LCOV_EXCL_LINE`.
+- [x] **5 / N6 — toolchain pinned.** `rust-toolchain.toml`
+      (`channel = "stable"`, deliberately without `components` so jobs that do not
+      need clippy/llvm-tools do not break) and a hard `cargo-llvm-cov >= 0.9.0`
+      check with an actionable message in `scripts/coverage.sh` (Rust 1.100 moved
+      artifacts out of `target/debug/deps`).
+- [x] **6 / N5 — the gate's boundary is a contract.** `requirements.md` §12 and
+      `docs/adr/0028-a2a-server.md` §9 now spell out what is covered (spelling and
+      resolution) and what is not (NAT64 `64:ff9b::/96`, 6to4 `2002::/16`,
+      IPv4-translated `::ffff:0:0/96`, multicast `ff00::/8` / `224/4`, `240/4`,
+      `192.0.0.8`, `198.18.0.0/15`). `documented_boundary_terrain_is_allowed` pins
+      the allowed list, so changing either side turns the build red.
+
+Gate on this tree: `cargo fmt --all -- --check` clean;
+`cargo clippy --workspace --all-targets -- -D warnings` 0 warnings;
+`cargo test --workspace` **1438 passed / 0 failed / 0 ignored** (43 binaries; v7
+was 1399); `cargo test -p aria-agent-tools --features web` **78 passed**;
+`cargo test -p agent-tests --test e2e_http` **22/22**;
+`cargo test -p aria-agent-dsh --test stdio` **6/6**;
+`cargo build -p aria-agent-cloud --locked --features web` OK.
+`./scripts/coverage.sh` both passes green: pass 1 `lines measured
+38042/38055 (99.97%)`, **13** closing-delimiter artifacts, `lines included
+38042/38042 (100.00%)`; pass 2 (`-p aria-agent-tools --features web`)
+`2325/2325 (100.00%)`; **0** `LCOV_EXCL_LINE` opt-outs.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

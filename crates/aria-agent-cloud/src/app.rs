@@ -258,6 +258,13 @@ pub(crate) struct RunSeams {
     pub questions: Option<Arc<dyn agent_core::seams::UserQuestions>>,
 }
 
+/// A failure while wiring a built-in tool family is a configuration problem,
+/// not a request error: `AppError::BadRequest` (the `SeamError` conversion used
+/// on the request path) would wrongly blame the caller.
+fn config_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Core(CoreError::Config(error.to_string()))
+}
+
 /// The real constructor: `allow_subagents = false` builds a **child** agent.
 ///
 /// Children never spawn children, so delegation depth is exactly one and the
@@ -387,6 +394,13 @@ pub(crate) async fn build_agent_inner_with(
     let mut set = aria_agent_tools::ToolSet::local(policy, sandbox.clone(), context.clone())
         .with_egress(governance.egress())
         .with_sandbox_transport(network, labels, sandbox_env);
+    // The `web_*` family ships with this binary (feature `web`, on by default).
+    // Registering it does not open egress: `WebToolHandler` asks the governed
+    // egress policy first, and that is deny-by-default (ADR-0025).
+    #[cfg(feature = "web")]
+    {
+        set = set.with_http_web().map_err(config_error)?;
+    }
     // The `ask_user` family exists only when somebody can answer it: an A2A run
     // installs its per-task pauser, every other run offers no such tool.
     if let Some(questions) = seams.questions.clone() {
@@ -903,6 +917,15 @@ mod tests {
             kind: PrincipalKind::User,
             scopes: ApiKeyScopes::read_write(),
         }
+    }
+
+    #[test]
+    fn tool_wiring_failures_keep_the_config_classification() {
+        let err = config_error("http client: tls backend");
+        assert!(
+            matches!(&err, AppError::Core(CoreError::Config(m)) if m == "http client: tls backend"),
+            "{err:?}"
+        );
     }
 
     struct FailingTitles {

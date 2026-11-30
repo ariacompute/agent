@@ -371,6 +371,28 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   opt-out (both counted separately; the summary prints the measured percentage and
   the included-line percentage the gate enforces). CI runs fmt +
   `clippy -D warnings` + `cargo test --workspace` + the gate.
+* **Two passes, not one**: the workspace under its default features, then
+  `cargo llvm-cov -p aria-agent-tools --features web`. Feature-gated code is not
+  compiled by the first pass, and "not measured" used to look like "100% covered"
+  (v8 N4). A new `cfg(feature = …)` module needs the same treatment: either the
+  default set compiles it, or it gets a pass that does.
+* **Tooling is pinned**: `rust-toolchain.toml` (`channel = "stable"`) and
+  `cargo-llvm-cov >= 0.9.0` (checked by `scripts/coverage.sh`). Rust 1.100 moved
+  artifacts out of `target/debug/deps`; older llvm-cov fails at report time with
+  "No filenames specified!" *after* the tests ran.
+* **Outbound gate has two halves**: `is_public_url` on the spelling and
+  `agent_core::seams::dns_guard::PublicResolver` (feature `dns-guard`) on the
+  resolved address. A literal-IP URL never reaches a resolver — that is why a
+  loopback test stub still works — so tests can exercise the request path with a
+  literal and an injected gate, while production refuses the same URL lexically.
+  Both `web` and A2A push clients call `no_proxy()`: an `HTTP(S)_PROXY` would
+  resolve the name itself and put the target past the check.
+* **`web_*` ships with the cloud binary**: `aria-agent-cloud` enables the `web`
+  feature by default, the assembly registers it, and the Dockerfile / release
+  build pass `--features web` explicitly
+  (`tests/conventions.rs::the_cloud_binary_ships_the_web_tool_family` keeps the
+  three in sync). Registering it opens no egress — the governed policy is
+  deny-by-default.
 * **Exclusions are a budget, not a habit**: the authoritative list is the table
   in `docs/coverage.md`, and `scripts/coverage.sh`'s `IGNORE` regex must match it
   item for item (`tests/conventions.rs` fails otherwise, so a new exclusion needs

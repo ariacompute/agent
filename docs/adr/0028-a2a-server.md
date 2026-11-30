@@ -164,18 +164,36 @@ loopback, private, link-local and cloud-metadata addresses are refused at
 registration (`-32602`) and again right before the POST, so a caller with `write`
 cannot aim the cloud process at its own network — the container egress policy
 (ADR-0024) does not cover this outbound call, which is what made the URL a blind
-SSRF probe before this gate. The address check is string-based (no DNS), the same
-trade-off as the web seam (`is_public_url`), but it decides on what the host
-denotes rather than how it is spelled: IPv4-mapped / IPv4-compatible IPv6
-(`::ffff:127.0.0.1`, `::127.0.0.1`), the one-to-four part `inet_aton` forms
-(`127.1`, `0x7f.1`, `0177.0.0.1`, `2130706433`) and a trailing dot are normalised
-before the address rules run. A deployment that really pushes into its own
-network lists those hosts in `A2A_PUSH_ALLOW_HOSTS`. Redirects are not
-followed, 5 s connect/overall budget, exactly one retry, `token` sent as
-`Authorization: Bearer`. The outcome is recorded in `push_last`; a failure is
-logged and never rolled back into the task state. The push is awaited **after**
-the terminal frame is published, so a slow callback cannot delay a caller's
-completion.
+SSRF probe before this gate. Two layers decide it. The **spelling** is judged by
+`is_public_url`: IPv4-mapped / IPv4-compatible IPv6 (`::ffff:127.0.0.1`,
+`::127.0.0.1`), the one-to-four part `inet_aton` forms (`127.1`, `0x7f.1`,
+`0177.0.0.1`, `2130706433`) and a trailing dot are normalised before the address
+rules run. The **resolution** is judged by `PublicResolver`
+(`agent_core::seams::dns_guard`): it replaces the client's system lookup, keeps
+only answers `is_public_ip` accepts, and — because the resolver's answer *is* the
+address hyper dials — there is no second lookup between the check and the
+connection, so a public name pointing at `127.0.0.1` is refused before the socket
+and DNS rebinding has no window. The push client also calls `no_proxy()`: an
+`HTTP(S)_PROXY` would hand the name to the proxy to resolve, which is the very
+step being checked. `A2A_PUSH_ALLOW_HOSTS` keeps working in both layers — the
+resolver is asked about the host, `validate` about the exact `host:port`, so the
+documented "`host` = any port, `host:port` = exactly that port" semantics hold.
+Redirects are not followed, 5 s connect/overall budget, exactly one retry,
+`token` sent as `Authorization: Bearer`. A failure is recorded in `push_last`
+with the whole `source()` chain, so the gate's reason is visible there (`Display`
+alone stops at "error sending request for url (…)").
+
+What the gate does **not** cover is a literal spelling that denotes something
+else: NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), IPv4-translated
+(`::ffff:0:0/96`), multicast (`ff00::/8`, `224/4`), reserved `240/4`,
+`192.0.0.8` and the benchmark range `198.18.0.0/15` are still accepted, because a
+connection to them only becomes internal inside a translator or a local routing
+setup that this process cannot see. That is a documented boundary, not an
+oversight: `documented_boundary_terrain_is_allowed` in
+`crates/aria-agent-core/src/seams/web.rs` pins the list, and changing it means
+changing this paragraph. The push is awaited **after** the terminal frame is
+published, so a slow callback cannot delay a caller's completion; a failure is
+logged and never rolled back into the task state.
 
 ## Consequences
 

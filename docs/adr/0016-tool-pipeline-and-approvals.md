@@ -37,6 +37,24 @@ re-runs the same public-target check on every redirect hop (at most 5, because a
 redirect moves the target after the initial check), caps response size, and only
 accepts text content types.
 
+The `web` family ships with the cloud binary: `aria-agent-cloud`'s `web` feature
+is on by default and the image/release builds pass `--features web` explicitly.
+`aria-agent-tools`' own default build stays network-free for the SDK carriers.
+Registering the family opens no egress — every fetch still goes through the
+governed egress policy (ADR-0025), which is deny-by-default — and `web_search`
+stays `Unavailable` until `ARIA_WEB_SEARCH_URL` is set.
+
+The gate is both lexical and resolved: `is_public_url` judges the spelling, and
+the client is built with `agent_core::seams::dns_guard::PublicResolver`, which
+only returns addresses the same rule accepts. The resolver's answer is the
+address hyper dials, so a public name pointing at an internal address is refused
+before the socket (with `no_proxy()`, since an `HTTP(S)_PROXY` would resolve the
+name instead). A refused hop reports the reason *and* the refused URL to the
+model, because the mapping walks the `reqwest` error's `source()` chain —
+`Display` alone stops at "error following redirect for url (…)". The literal
+terrain outside the gate (NAT64, 6to4, multicast, `240/4`, …) is listed in
+`docs/adr/0028-a2a-server.md` §9.
+
 Approval is **synchronous**. A real human-in-the-loop would need a bidirectional
 SSE channel and UI; until that exists, the honest answer is a refusal with a
 reason.

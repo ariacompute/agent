@@ -274,7 +274,8 @@ cp .env.example .env
 | `A2A_DEFAULT_AGENT` | _(empty)_ | Agent behind the bare `/a2a` endpoint and the well-known card. Empty (or an id that does not exist) only means there is no default: those two routes answer `agent_not_found`, while `/v1/agents/{id}/a2a` still works. |
 | `A2A_PUBLIC_URL` | _(empty)_ → `http://127.0.0.1:<port>` | Origin the card advertises (`url = {A2A_PUBLIC_URL}/a2a`). A card cannot be derived from a proxied request, so a real deployment must set it; the loopback fallback logs a warning at boot. |
 | `A2A_CARDS_FILE` | _(empty)_ | JSON file overriding the card's `description` and `skills` (camelCase). Without it the card says `"{name} (A2A agent)"` and offers one neutral `chat` skill. A malformed file **fails boot**. |
-| `A2A_PUSH_ALLOW_HOSTS` | _(empty)_ → public targets only | Comma-separated push targets that are **not** public, as `host` (any port) or `host:port` (IPv6 `::1` or `[::1]`). Empty refuses loopback / private / link-local / cloud-metadata targets at registration and again before every POST. Only for a deployment that really pushes into its own network; a non-empty list is logged at boot. |
+| `A2A_PUSH_ALLOW_HOSTS` | _(empty)_ → public targets only | Comma-separated push targets that are **not** public, as `host` (any port) or `host:port` (IPv6 `::1` or `[::1]`). Empty refuses loopback / private / link-local / cloud-metadata targets at registration and again before every POST — the second check also resolves the name, so a public name pointing at one of those addresses is refused too. Only for a deployment that really pushes into its own network; a non-empty list is logged at boot. |
+| `ARIA_WEB_SEARCH_URL` | _(empty)_ → `web_search` unavailable | Search endpoint template containing `{query}` (and optionally `{limit}`); the query is percent-encoded. It must answer a JSON array of `{"title", "url", "snippet"}`. `web_fetch` works without it. The family ships with the binary and still needs the governed egress allowlist. |
 | `RUST_LOG` | `info` | Rust log filter: `error` \| `warn` \| `info` \| `debug` \| `trace`. |
 | `CLOUD_PORT` | `3000` | Host port published for **direct** access to the `cloud` service (the container always listens on 3000). |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker Engine API endpoint for the sandbox (DooD). Override for a remote / DinD daemon. |
@@ -826,10 +827,14 @@ Methods: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
   cloud-metadata hosts are refused when a push config is registered (`-32602`)
   and again right before each POST, so a caller with `write` cannot aim the cloud
   process at its own network. The check decides on what the host *denotes*, so
-  `127.1`, `[::ffff:127.0.0.1]` and a trailing dot are refused too; `web_fetch`
-  re-checks every redirect hop (at most 5) with the same gate. A deployment that
-  pushes into its own network lists those hosts in `A2A_PUSH_ALLOW_HOSTS`
-  (`host` or `host:port`).
+  `127.1`, `[::ffff:127.0.0.1]` and a trailing dot are refused too — and a public
+  name that *resolves* to one of them is refused at resolution time as well: the
+  client dials only addresses the gate accepted (and ignores `HTTP(S)_PROXY`,
+  which would resolve the name itself). A deployment that pushes into its own
+  network lists those hosts in `A2A_PUSH_ALLOW_HOSTS` (`host` or `host:port`).
+  `web_fetch` runs the same gate and re-checks every redirect hop (at most 5);
+  the `web_*` family ships with the cloud binary, and each fetch still needs the
+  governed egress allowlist.
 - **The card is public and honest.** It carries the agent name and the
   `A2A_CARDS_FILE` description/skills, never `instructions`, credentials or
   sandbox names — and it does not advertise aria's native tool families, because

@@ -52,11 +52,14 @@ dsh-smoke:
 dsh-e2e:
     ARIA_DSH_E2E=1 cargo test -p aria-agent-dsh --test e2e_live -- --nocapture
 
-# Coverage report (writes lcov.info; no gate).
+# Coverage report (writes lcov.info; no gate). The `web`-gated provider is only
+# measured by `just cov-check`'s second pass.
 cov:
     cargo llvm-cov --workspace --lcov --output-path lcov.info
 
 # Coverage gate: no uncovered included line outside the documented exclusions.
+# Runs two passes: the workspace (default features) and `aria-agent-tools
+# --features web`, because feature-gated code is invisible to the first one.
 cov-check:
     ./scripts/coverage.sh
 

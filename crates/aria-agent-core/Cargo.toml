@@ -21,11 +21,20 @@ aria-agent-plugin.workspace = true
 futures = "0.3"
 async-stream = "0.3"
 async-openai = { version = "0.24", optional = true }
+# Only the `dns-guard` resolver needs it, and then only for `reqwest::dns` — no
+# TLS backend is selected here. A workspace that enables `rustls-tls` elsewhere
+# unifies it in.
+reqwest = { version = "0.12", optional = true, default-features = false }
 
 [features]
 default = []
 # Wire real OpenAI calls (Responses/Chat API) instead of the built-in stub model.
 openai = ["dep:async-openai"]
+# Refuse to hand the socket layer a non-public address at resolution time, so a
+# public name that resolves to loopback never reaches the network (SSRF gate for
+# the `web` provider and the A2A push notifier). Off by default: only binaries
+# that make outbound requests need the resolver.
+dns-guard = ["dep:reqwest"]
 
 [dev-dependencies]
 wiremock = "0.6"

@@ -16,6 +16,14 @@
 # uncovered while its annotated source is fully green; they are printed
 # separately for transparency.
 #
+# TWO PASSES. `cargo llvm-cov --workspace` measures the default feature set, and
+# `aria-agent-tools`' `web` feature is off by default — its `reqwest` provider
+# would not even be compiled, so those lines would be silently outside the gate
+# (v8 N4). A second pass (`-p aria-agent-tools --features web`) instruments them.
+# The second pass is not redundant with the first: `aria-agent-cloud` currently
+# enables `web` by default, but this pass keeps "feature-gated code is measured"
+# true even if that default changes.
+#
 # Exclusions (see `docs/coverage.md`): the FFI binding generator, the cloud
 # process entrypoint, and the Postgres/pgvector backends (they need a live
 # database; their `DATABASE_URL`-gated suite is green against a real server, and
@@ -23,10 +31,44 @@
 # statement may opt out with `// LCOV_EXCL_LINE` (printed as a separate count),
 # and closing-delimiter-only lines are ignored as artifacts.
 #
+# Requirements: `cargo-llvm-cov >= 0.9.0`, checked below. Rust 1.100 moved build
+# artifacts out of `target/debug/deps`; older llvm-cov releases cannot find the
+# object files and fail at report time with "No filenames specified!" — after the
+# tests already ran, which makes the failure look unrelated to the tool version.
+#
 # Usage: ./scripts/coverage.sh [extra cargo-llvm-cov args]
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# --- tool version gate ------------------------------------------------------
+MIN_LLVM_COV="0.9.0"
+if ! llvm_cov_version="$(cargo llvm-cov --version 2>/dev/null)"; then
+    echo "error: cargo-llvm-cov is not installed or not on PATH." >&2
+    echo "       cargo install cargo-llvm-cov --locked   (need >= $MIN_LLVM_COV)" >&2
+    exit 1
+fi
+version="${llvm_cov_version##* }"
+python3 - "$version" "$MIN_LLVM_COV" <<'PY'
+import sys
+
+def parts(text):
+    try:
+        return tuple(int(part) for part in text.split("-")[0].split(".")[:3])
+    except ValueError:
+        return None
+
+have, need = parts(sys.argv[1]), parts(sys.argv[2])
+if have is not None and need is not None and have < need:
+    print(
+        f"error: cargo-llvm-cov {sys.argv[1]} is too old (need >= {sys.argv[2]}).\n"
+        "       Rust 1.100 moved build artifacts out of target/debug/deps; older\n"
+        "       releases report 'No filenames specified!' after the tests ran.\n"
+        "       Fix: cargo install cargo-llvm-cov --locked",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
 
 # `store/governance.rs` is the Postgres half of the governance store: same
 # category as `store/pg.rs` (DB-gated integration behaviour, exercised only when
@@ -36,7 +78,8 @@ cd "$(dirname "$0")/.."
 #
 # Two files left this list:
 #   * `tools/web.rs` — its only unexercised line was `host_of` with an empty
-#     host, which needs no network at all.
+#     host, which needs no network at all. The `web`-gated half is measured by
+#     the second pass below.
 #   * `sandbox/egress_net.rs` — the Docker calls are covered by a scripted
 #     Engine API over loopback (`Engine` in its test module), so `ensure`,
 #     `probe`, `health`, `resolve_peer` and `control_networks` run against the
@@ -56,12 +99,10 @@ chmod 700 "$XDG_RUNTIME_DIR"
 export DOCKER_HOST="unix://$COV_TMP_DIR/docker.sock"
 touch "$COV_TMP_DIR/docker.sock"
 
-echo "==> running the workspace under coverage"
-cargo llvm-cov --workspace --lcov --output-path lcov.info \
-    --ignore-filename-regex "$IGNORE" "$@"
-
-echo "==> checking line coverage"
-IGNORE="$IGNORE" python3 - <<'PY'
+# Check one lcov file with the same rules. `LCOV` and `IGNORE` travel through
+# the environment because the program itself is a heredoc.
+check_lcov() {
+    IGNORE="$IGNORE" LCOV="$1" python3 - <<'PY'
 import os
 import re
 import sys
@@ -87,7 +128,7 @@ MARKER = "LCOV_EXCL_LINE"
 CLOSERS = re.compile(r"^[\s\}\)\]\;,]+$")
 artifacts = 0
 
-with open("lcov.info", encoding="utf8", errors="replace") as handle:
+with open(os.environ["LCOV"], encoding="utf8", errors="replace") as handle:
     for raw in handle:
         line = raw.strip()
         if line.startswith("SF:"):
@@ -141,3 +182,14 @@ if missed > excluded + artifacts:
 
 print("OK: every included line is covered (or explicitly excluded).")
 PY
+}
+
+echo "==> pass 1/2: workspace under coverage (default features)"
+cargo llvm-cov --workspace --lcov --output-path lcov.info \
+    --ignore-filename-regex "$IGNORE" "$@"
+check_lcov lcov.info
+
+echo "==> pass 2/2: aria-agent-tools with the web feature (feature-gated lines)"
+cargo llvm-cov -p aria-agent-tools --features web --lcov --output-path lcov-web.info \
+    --ignore-filename-regex "$IGNORE" "$@"
+check_lcov lcov-web.info

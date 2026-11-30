@@ -9,16 +9,21 @@
 //! * the target must be a **public** address: loopback, private, link-local and
 //!   cloud-metadata hosts are refused, because this process posts from its own
 //!   network namespace and a tenant-chosen URL would otherwise be a blind SSRF
-//!   probe. A deployment that really pushes into its own network opts specific
-//!   hosts in through `A2A_PUSH_ALLOW_HOSTS` ([`PushTargets`]);
+//!   probe. Two layers decide it: [`is_public_url`] on the spelling, and
+//!   [`resolver_for`] on what the name resolves to — the client only dials an
+//!   address the gate accepted, so a public name pointing at `127.0.0.1` never
+//!   reaches the socket. A deployment that really pushes into its own network
+//!   opts specific hosts in through `A2A_PUSH_ALLOW_HOSTS` ([`PushTargets`]);
 //! * redirects are **not** followed (a redirect would move the target after the
 //!   check);
 //! * 5 s connect/overall budget and exactly one retry;
 //! * a failure is logged and recorded (`push_last`), never rolled back into the
 //!   task state.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use agent_core::seams::dns_guard::PublicResolver;
 use agent_core::seams::web::is_public_url;
 use aria_agent_a2a::types::PushNotificationConfig;
 use async_trait::async_trait;
@@ -108,6 +113,43 @@ impl PushTargets {
             }
         })
     }
+
+    /// Whether a **name** may resolve to non-public addresses.
+    ///
+    /// The resolution-time gate is asked about a host, never a port, so a
+    /// `host:port` entry permits its host here and the port stays restricted by
+    /// [`PushTargets::validate`] before any request is built. Together the two
+    /// layers keep the documented "`host` = any port, `host:port` = exactly that
+    /// port" semantics.
+    pub fn permits_host(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.allow.iter().any(|entry| entry_host(entry) == host)
+    }
+}
+
+/// The host half of an allow-list entry.
+///
+/// [`PushTargets::from_csv`] lowercases entries and strips the brackets of a
+/// bare IPv6 entry, so what arrives is `host`, `host:port`, `v6` or `[v6]:port`.
+fn entry_host(entry: &str) -> &str {
+    match entry.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map(|(host, _)| host).unwrap_or(rest),
+        // A bare IPv6 address (from `[::1]`) carries more than one colon; only a
+        // single colon separates a port from a name or an IPv4 host.
+        None if entry.matches(':').count() == 1 => {
+            entry.split_once(':').map(|(host, _)| host).unwrap_or(entry)
+        }
+        None => entry,
+    }
+}
+
+/// The resolver a notifier gets for `targets`.
+///
+/// An allow-listed name keeps every answer it resolves to (that is what the
+/// operator asked for); everything else must resolve to public addresses.
+pub(crate) fn resolver_for(targets: &PushTargets) -> PublicResolver {
+    let targets = targets.clone();
+    PublicResolver::allowing(move |host: &str| targets.permits_host(host))
 }
 
 /// Delivery of one state change.
@@ -143,6 +185,24 @@ pub struct HttpPushNotifier {
     targets: PushTargets,
 }
 
+/// The push client: no redirects (a redirect would move the target after the
+/// check), one budget per attempt, and a resolver that only returns addresses
+/// the gate accepted — the address hyper dials is the address that was checked,
+/// so a public name pointing at an internal address never reaches the network.
+///
+/// `no_proxy()` is deliberate: an `HTTP(S)_PROXY` in the environment would send
+/// the caller-supplied URL to the proxy instead, which resolves the name itself
+/// and puts the target past both the address and the provenance check.
+fn client_with(resolver: PublicResolver) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(resolver))
+        .no_proxy()
+        .connect_timeout(PUSH_TIMEOUT)
+        .timeout(PUSH_TIMEOUT)
+        .build()
+}
+
 impl HttpPushNotifier {
     /// Public targets only. A deployment that pushes into its own network uses
     /// [`HttpPushNotifier::with_targets`].
@@ -154,13 +214,21 @@ impl HttpPushNotifier {
         // Only an unusable TLS backend gets here. Booting without a client
         // would be worse: the caller must hear that its push target cannot be
         // served, so the failure is reported instead of swallowed.
-        Self::build(targets, || {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(PUSH_TIMEOUT)
-                .timeout(PUSH_TIMEOUT)
-                .build()
-        })
+        let resolver = resolver_for(&targets);
+        Self::build(targets, move || client_with(resolver))
+    }
+
+    /// The same client and gate, with the resolver supplied by the caller.
+    ///
+    /// This is how "a public name that resolves to an internal address is
+    /// refused before the socket" is pinned: the test answers the name itself,
+    /// so the case needs no DNS (v8 N1).
+    #[cfg(test)]
+    pub(crate) fn with_resolver(
+        targets: PushTargets,
+        resolver: PublicResolver,
+    ) -> Result<Self, String> {
+        Self::build(targets, move || client_with(resolver))
     }
 
     /// Map the client result. Split out so the error arm is exercised by a
@@ -173,6 +241,21 @@ impl HttpPushNotifier {
         let client = make().map_err(|e| format!("a2a push client: {e}"))?;
         Ok(Self { client, targets })
     }
+}
+
+/// A `reqwest` error plus its `source()` chain.
+///
+/// `Display` stops at "error sending request for url (...)", which would hide
+/// the gate's reason from `push_last` — the only place an operator sees it.
+fn describe(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(inner) = source {
+        message.push_str(": ");
+        message.push_str(&inner.to_string());
+        source = inner.source();
+    }
+    message
 }
 
 #[async_trait]
@@ -193,7 +276,7 @@ impl PushNotifier for HttpPushNotifier {
             match request.send().await {
                 Ok(response) if response.status().is_success() => return Ok(()),
                 Ok(response) => last = format!("push endpoint answered {}", response.status()),
-                Err(e) => last = format!("push failed: {e}"),
+                Err(e) => last = format!("push failed: {}", describe(&e)),
             }
         }
         Err(last)

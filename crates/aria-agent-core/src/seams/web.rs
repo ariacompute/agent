@@ -2,8 +2,9 @@
 //!
 //! dsh registers several providers (`web-search-deepseek`, `web-fetch-http`) on
 //! one seam and lets `tool-web` keep the model-facing names stable. Same shape
-//! here, plus a hard SSRF gate: no loopback, private, link-local or
-//! single-label host ever reaches a provider ([`is_public_url`]).
+//! here, plus a hard SSRF gate: no loopback, private, link-local or single-label
+//! host ever reaches a provider ([`is_public_url`] decides on the spelling,
+//! [`super::dns_guard`] on what a name resolves to).
 
 use super::{SeamError, SeamResult};
 use async_trait::async_trait;
@@ -48,15 +49,23 @@ impl WebSeam for NoWeb {
 /// Maximum accepted response body for a fetch (1 MiB).
 pub const MAX_FETCH_BYTES: usize = 1024 * 1024;
 
-/// SSRF gate: allow only absolute `http(s)` URLs with a public, multi-label host.
+/// SSRF gate for the *spelling* of a target: allow only absolute `http(s)` URLs
+/// with a public, multi-label host.
 ///
-/// Deliberately string-based (no DNS resolution): a provider must not be handed
-/// an obviously internal target, and resolution-time rebinding is the provider's
-/// own responsibility. What a string *denotes* is still resolved locally, because
-/// a socket layer connects to the address, not to the spelling: IPv4-mapped and
-/// IPv4-compatible IPv6 are folded to their IPv4 address, the one-to-four part
-/// `inet_aton` forms (`127.1`, `0x7f.1`, `0177.0.0.1`, `2130706433`) are parsed,
-/// and a trailing dot is dropped before any name or address test.
+/// Deliberately string-based (no DNS resolution): what a string *denotes* is
+/// still resolved locally, because a socket layer connects to the address, not
+/// to the spelling: IPv4-mapped and IPv4-compatible IPv6 are folded to their
+/// IPv4 address, the one-to-four part `inet_aton` forms (`127.1`, `0x7f.1`,
+/// `0177.0.0.1`, `2130706433`) are parsed, and a trailing dot is dropped before
+/// any name or address test.
+///
+/// A name that resolves to an internal address is a different question, and it
+/// is answered at resolution time by [`super::dns_guard::PublicResolver`] (the
+/// `dns-guard` feature): the address the resolver returns is the address the
+/// socket connects to, so there is no second lookup to rebind. Literal terrain
+/// neither layer judges (`64:ff9b::/96`, `2002::/16`, multicast, `240/4`, …) is
+/// listed in `docs/adr/0028-a2a-server.md` §9 and pinned by
+/// `documented_boundary_terrain_is_allowed` below.
 pub fn is_public_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
@@ -169,7 +178,13 @@ fn legacy_ipv4_part(part: &str) -> Option<u64> {
     u64::from_str_radix(digits, radix).ok()
 }
 
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
+/// The address rule the gate and the resolver share: is this address one a
+/// request may be sent to?
+///
+/// [`is_public_url`] applies it to a literal host; [`super::dns_guard`] applies
+/// it to every address a name resolves to. Keeping one function means a
+/// spelling and its resolution can never disagree about what is internal.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => is_public_v4(v4),
         // `to_ipv4` folds both `::ffff:a.b.c.d` (mapped) and `::a.b.c.d`
@@ -315,5 +330,34 @@ mod tests {
     #[test]
     fn max_fetch_bytes_is_one_mib() {
         assert_eq!(MAX_FETCH_BYTES, 1024 * 1024);
+    }
+
+    /// The *documented* edge of the gate. `docs/adr/0028-a2a-server.md` §9 and
+    /// `requirements.md` §12 list these literal spellings as **outside** the
+    /// gate (a design boundary, not a defect): NAT64, 6to4, IPv4-translated,
+    /// multicast, `240/4`, the IETF-protocol block and the benchmark range.
+    ///
+    /// Pinning them here makes "what the gate covers" a contract instead of
+    /// prose: a change on either side turns this red, and the failure message
+    /// says which document to update.
+    #[test]
+    fn documented_boundary_terrain_is_allowed() {
+        for url in [
+            "http://[64:ff9b::7f00:1]/",    // NAT64 → 127.0.0.1
+            "http://[2002:7f00:1::]/",      // 6to4 → 127.0.0.1
+            "http://[ff02::1]/",            // link-local multicast
+            "http://[ff0e::1]/",            // global multicast
+            "http://[::ffff:0:127.0.0.1]/", // IPv4-translated
+            "http://240.0.0.1/",            // reserved 240/4
+            "http://192.0.0.8/",            // IETF protocol assignments
+            "http://198.18.0.1/",           // benchmarking range
+        ] {
+            assert!(
+                is_public_url(url),
+                "{url} is documented as *outside* the gate (ADR-0028 §9, \
+                 requirements.md §12). If it is now refused, update both documents \
+                 and this list — do not delete the assertion."
+            );
+        }
     }
 }

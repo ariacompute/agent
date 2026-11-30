@@ -143,14 +143,15 @@ family_handler!(WebToolHandler);
 
 /// `reqwest`-backed provider (`--features web`).
 ///
-/// Deliberately narrow: it only speaks plain HTTP(S), refuses non-public targets,
-/// re-checks every redirect hop against the same gate, caps body size, and
-/// returns `Unavailable` for `web_search` when no search endpoint is configured
-/// — the deployment must opt in explicitly, there is no "search the internet for
-/// me" default.
+/// Deliberately narrow: it only speaks plain HTTP(S), refuses non-public targets
+/// twice (on the spelling and on what the name resolves to), re-checks every
+/// redirect hop against the same gate, caps body size, and returns `Unavailable`
+/// for `web_search` when no search endpoint is configured — the deployment must
+/// opt in explicitly, there is no "search the internet for me" default.
 #[cfg(feature = "web")]
 mod http_web {
     use super::*;
+    use agent_core::seams::dns_guard::PublicResolver;
     use agent_core::seams::web::MAX_FETCH_BYTES;
     use agent_core::seams::{is_public_url, SeamResult, WebResult};
     use async_trait::async_trait;
@@ -164,8 +165,13 @@ mod http_web {
     /// Environment variable holding the search URL template.
     pub const SEARCH_ENDPOINT_ENV: &str = "ARIA_WEB_SEARCH_URL";
 
+    /// The public-target gate as a value: production passes [`is_public_url`],
+    /// tests pass a stub so a loopback server can be reached (a literal address
+    /// is parsed by hyper directly and never goes through the DNS resolver).
+    type Gate = fn(&str) -> bool;
+
     /// A redirect hop that leaves the public address space. `reqwest` wraps this
-    /// into its own error, so `fetch` / `search` report the reason to the model.
+    /// into its own error, which is why [`describe_error`] walks the source chain.
     #[derive(Debug)]
     struct NonPublicRedirect(reqwest::Url);
 
@@ -193,26 +199,54 @@ mod http_web {
     /// not its target is public. Otherwise the hop is only followed while its own
     /// target passes the same gate the initial URL did — a redirect moves the
     /// target after that check.
-    fn hop_decision(taken: usize, target: &str) -> Hop {
-        if taken >= MAX_REDIRECTS {
+    fn hop_decision(followed: usize, target: &str, gate: Gate) -> Hop {
+        if followed >= MAX_REDIRECTS {
             Hop::Stop
-        } else if is_public_url(target) {
+        } else if gate(target) {
             Hop::Follow
         } else {
             Hop::Refuse
         }
     }
 
-    fn redirect_policy() -> reqwest::redirect::Policy {
-        reqwest::redirect::Policy::custom(|attempt| {
-            let taken = attempt.previous().len();
+    fn redirect_policy(gate: Gate) -> reqwest::redirect::Policy {
+        reqwest::redirect::Policy::custom(move |attempt| {
+            // `previous()` starts with the URL that produced this redirect, so the
+            // number of redirects already followed is one less than its length.
+            let followed = attempt.previous().len().saturating_sub(1);
             let target = attempt.url().clone();
-            match hop_decision(taken, target.as_str()) {
+            match hop_decision(followed, target.as_str(), gate) {
                 Hop::Follow => attempt.follow(),
                 Hop::Stop => attempt.stop(),
                 Hop::Refuse => attempt.error(NonPublicRedirect(target)),
             }
         })
+    }
+
+    /// A `reqwest` error plus its `source()` chain.
+    ///
+    /// `reqwest`'s `Display` prints the kind and the URL but never its source, so
+    /// a refused redirect used to reach the model as "error following redirect
+    /// for url (...)" with neither the reason nor the refused target. Every
+    /// mapping site goes through this one helper (requirements §9.3).
+    fn describe_error(error: &reqwest::Error) -> String {
+        let mut message = error.to_string();
+        let mut source = std::error::Error::source(error);
+        while let Some(inner) = source {
+            message.push_str(": ");
+            message.push_str(&inner.to_string());
+            source = inner.source();
+        }
+        message
+    }
+
+    /// The one mapping from a client-construction failure to a seam message.
+    ///
+    /// A builder only fails when the TLS backend cannot initialise, which no
+    /// test can provoke; keeping the mapping in a named helper means the two
+    /// constructors cannot drift and the message itself is unit-tested.
+    fn client_error(error: impl std::fmt::Display) -> String {
+        format!("http client: {error}")
     }
 
     /// Whether a `Content-Type` may be fed to the model as text.
@@ -267,6 +301,7 @@ mod http_web {
     pub struct HttpWeb {
         client: reqwest::Client,
         search_endpoint: Option<String>,
+        gate: Gate,
     }
 
     impl HttpWeb {
@@ -276,19 +311,56 @@ mod http_web {
         }
 
         pub fn new(search_endpoint: Option<String>) -> Result<Self, SeamError> {
-            let client = reqwest::Client::builder()
-                .redirect(redirect_policy())
-                .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-                .user_agent(concat!("aria-agent/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .map_err(|e| SeamError::Io(format!("http client: {e}")))?;
+            Self::build(search_endpoint, is_public_url, || {
+                reqwest::Client::builder()
+                    .redirect(redirect_policy(is_public_url))
+                    // Resolution-time half of the gate: the address hyper dials is
+                    // the one this resolver returned, so a public name pointing at
+                    // an internal address never reaches the network.
+                    .dns_resolver(Arc::new(PublicResolver::public_only()))
+                    // An `HTTP(S)_PROXY` would hand the URL to the proxy to
+                    // resolve, which is exactly the check being made here.
+                    .no_proxy()
+                    .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+                    .user_agent(concat!("aria-agent/", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .map_err(client_error)
+            })
+        }
+        /// Build with an explicit gate and client constructor.
+        ///
+        /// Split out (like `HttpPushNotifier::build`) so the error mapping is one
+        /// exercised line, and so a test can hand in a client that talks to a
+        /// loopback stub the public gate would refuse.
+        pub(crate) fn build(
+            search_endpoint: Option<String>,
+            gate: Gate,
+            make: impl FnOnce() -> Result<reqwest::Client, String>,
+        ) -> Result<Self, SeamError> {
+            let client = make().map_err(SeamError::Io)?;
             let endpoint = search_endpoint
                 .map(|e| e.trim().to_string())
                 .filter(|e| !e.is_empty());
             Ok(Self {
                 client,
                 search_endpoint: endpoint,
+                gate,
             })
+        }
+
+        /// A client that lets the test's loopback stub through. `#[cfg(test)]`
+        /// only, so no public knob weakens the production gate.
+        #[cfg(test)]
+        fn for_tests(search_endpoint: Option<String>) -> Self {
+            let gate: Gate = |_| true;
+            Self::build(search_endpoint, gate, || {
+                reqwest::Client::builder()
+                    .redirect(redirect_policy(gate))
+                    .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+                    .build()
+                    .map_err(client_error)
+            })
+            .expect("test client")
         }
 
         pub fn search_endpoint(&self) -> Option<&str> {
@@ -301,7 +373,7 @@ mod http_web {
             while let Some(chunk) = resp
                 .chunk()
                 .await
-                .map_err(|e| SeamError::Io(format!("fetch {url}: {e}")))?
+                .map_err(|e| SeamError::Io(format!("fetch {url}: {}", describe_error(&e))))?
             {
                 if body.len() + chunk.len() > MAX_FETCH_BYTES {
                     return Err(SeamError::Invalid(format!(
@@ -327,17 +399,15 @@ mod http_web {
                     "search endpoint must contain a `{{query}}` placeholder: {endpoint}"
                 ))
             })?;
-            if !is_public_url(&url) {
+            if !(self.gate)(&url) {
                 return Err(SeamError::Denied(format!(
                     "refusing to call a non-public search endpoint: {url}"
                 )));
             }
-            let resp = self
-                .client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| SeamError::Io(format!("search {query}: {e}")))?;
+            let resp =
+                self.client.get(&url).send().await.map_err(|e| {
+                    SeamError::Io(format!("search {query}: {}", describe_error(&e)))
+                })?;
             if !resp.status().is_success() {
                 return Err(SeamError::Io(format!(
                     "search {query}: HTTP {}",
@@ -351,7 +421,7 @@ mod http_web {
         }
 
         async fn fetch(&self, url: &str) -> SeamResult<String> {
-            if !is_public_url(url) {
+            if !(self.gate)(url) {
                 return Err(SeamError::Denied(format!(
                     "refusing to fetch a non-public URL: {url}"
                 )));
@@ -361,7 +431,7 @@ mod http_web {
                 .get(url)
                 .send()
                 .await
-                .map_err(|e| SeamError::Io(format!("fetch {url}: {e}")))?;
+                .map_err(|e| SeamError::Io(format!("fetch {url}: {}", describe_error(&e))))?;
             if !resp.status().is_success() {
                 return Err(SeamError::Io(format!(
                     "fetch {url}: HTTP {}",
@@ -408,6 +478,15 @@ mod http_web {
         }
 
         #[test]
+        fn client_construction_failures_name_the_client() {
+            assert_eq!(client_error("tls backend"), "http client: tls backend");
+            assert_eq!(
+                client_error(std::io::Error::other("boom")),
+                "http client: boom"
+            );
+        }
+
+        #[test]
         fn search_template_expands_and_encodes() {
             let url = search_url(
                 "https://search.example.com/q?q={query}&n={limit}",
@@ -446,28 +525,29 @@ mod http_web {
 
         #[test]
         fn redirects_are_rechecked_on_every_hop() {
-            assert_eq!(hop_decision(0, "https://example.com/x"), Hop::Follow);
-            assert_eq!(hop_decision(0, "http://127.0.0.1/"), Hop::Refuse);
-            assert_eq!(hop_decision(0, "http://[::ffff:127.0.0.1]/"), Hop::Refuse);
+            let gated: Gate = is_public_url;
+            assert_eq!(hop_decision(0, "https://example.com/x", gated), Hop::Follow);
+            assert_eq!(hop_decision(0, "http://127.0.0.1/", gated), Hop::Refuse);
+            assert_eq!(
+                hop_decision(0, "http://[::ffff:127.0.0.1]/", gated),
+                Hop::Refuse
+            );
             // The budget is decided first: a hop at the limit stops the chain
             // whether or not its target is public, and never follows it.
             assert_eq!(
-                hop_decision(MAX_REDIRECTS, "https://example.com/x"),
+                hop_decision(MAX_REDIRECTS, "https://example.com/x", gated),
                 Hop::Stop
             );
-            assert_eq!(hop_decision(MAX_REDIRECTS, "http://127.0.0.1/"), Hop::Stop);
             assert_eq!(
-                hop_decision(MAX_REDIRECTS - 1, "http://10.0.0.1/"),
+                hop_decision(MAX_REDIRECTS, "http://127.0.0.1/", gated),
+                Hop::Stop
+            );
+            assert_eq!(
+                hop_decision(MAX_REDIRECTS - 1, "http://10.0.0.1/", gated),
                 Hop::Refuse
             );
-        }
-
-        #[test]
-        fn non_public_redirect_error_names_the_target() {
-            let url = reqwest::Url::parse("http://127.0.0.1/secret").expect("valid url");
-            let message = NonPublicRedirect(url).to_string();
-            assert!(message.contains("non-public"), "{message}");
-            assert!(message.contains("http://127.0.0.1/secret"), "{message}");
+            // The permissive gate is a test seam, not a production path.
+            assert_eq!(hop_decision(0, "http://127.0.0.1/", |_| true), Hop::Follow);
         }
 
         #[tokio::test]
@@ -477,6 +557,265 @@ mod http_web {
                 web.search("q", 1).await,
                 Err(SeamError::Invalid(_))
             ));
+        }
+
+        // ---- real requests against a loopback stub -------------------------
+        //
+        // A literal address is parsed by hyper and never reaches the resolver, so
+        // a test client whose `gate` accepts everything can talk to this server
+        // while production still refuses the same URL lexically.
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// A loopback HTTP server that answers `requests` connections with the
+        /// bytes `respond` produces for each, then stops.
+        async fn stub_server(
+            requests: usize,
+            respond: impl Fn(usize) -> Vec<u8> + Send + Sync + 'static,
+        ) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let base = format!("http://{}", listener.local_addr().expect("address"));
+            tokio::spawn(async move {
+                for index in 0..requests {
+                    let (mut socket, _) = listener.accept().await.expect("accept");
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        socket.read_exact(&mut byte).await.expect("request head");
+                        head.push(byte[0]);
+                    }
+                    socket.write_all(&respond(index)).await.expect("response");
+                    socket.shutdown().await.expect("close");
+                }
+            });
+            base
+        }
+
+        fn http_response(head: &str, body: &[u8]) -> Vec<u8> {
+            let mut out = format!(
+                "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(body);
+            out
+        }
+
+        /// An address nothing listens on: bind, read it, then drop the listener.
+        fn closed_port() -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("address");
+            drop(listener);
+            format!("http://{address}")
+        }
+
+        #[tokio::test]
+        async fn fetch_returns_a_text_body() {
+            let base = stub_server(1, |_| {
+                http_response("200 OK\r\nContent-Type: text/plain", b"hello web")
+            })
+            .await;
+            let web = HttpWeb::for_tests(None);
+            assert_eq!(
+                web.fetch(&format!("{base}/page")).await.unwrap(),
+                "hello web"
+            );
+        }
+
+        #[tokio::test]
+        async fn fetch_reports_a_non_success_status() {
+            let base = stub_server(1, |_| {
+                http_response(
+                    "500 Internal Server Error\r\nContent-Type: text/plain",
+                    b"nope",
+                )
+            })
+            .await;
+            let web = HttpWeb::for_tests(None);
+            let error = web.fetch(&format!("{base}/boom")).await.unwrap_err();
+            assert!(
+                matches!(error, SeamError::Io(ref message) if message.contains("HTTP 500")),
+                "{error:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn fetch_refuses_a_non_text_content_type() {
+            let base = stub_server(1, |_| {
+                http_response("200 OK\r\nContent-Type: image/png", b"\x89PNG")
+            })
+            .await;
+            let web = HttpWeb::for_tests(None);
+            let error = web.fetch(&format!("{base}/logo.png")).await.unwrap_err();
+            assert!(matches!(error, SeamError::Unsupported(_)), "{error:?}");
+        }
+
+        #[tokio::test]
+        async fn fetch_refuses_a_body_over_the_cap() {
+            let oversized = vec![b'x'; MAX_FETCH_BYTES + 1];
+            let base = stub_server(1, move |_| {
+                http_response("200 OK\r\nContent-Type: text/plain", &oversized)
+            })
+            .await;
+            let web = HttpWeb::for_tests(None);
+            let error = web.fetch(&format!("{base}/big")).await.unwrap_err();
+            assert!(matches!(error, SeamError::Invalid(_)), "{error:?}");
+        }
+
+        #[tokio::test]
+        async fn fetch_reports_a_transport_failure() {
+            let web = HttpWeb::for_tests(None);
+            let error = web
+                .fetch(&format!("{}/x", closed_port()))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, SeamError::Io(_)), "{error:?}");
+        }
+
+        #[tokio::test]
+        async fn a_body_that_stops_mid_stream_is_reported() {
+            let base = stub_server(1, |_| {
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\
+                  Connection: close\r\n\r\nshort"
+                    .to_vec()
+            })
+            .await;
+            let web = HttpWeb::for_tests(None);
+            let error = web.fetch(&format!("{base}/short")).await.unwrap_err();
+            assert!(matches!(error, SeamError::Io(_)), "{error:?}");
+        }
+
+        /// The reason a redirect was refused has to reach the model: `reqwest`'s
+        /// own `Display` prints the kind and the URL but never the source, which
+        /// is what made this invisible in v8 (N2).
+        #[tokio::test]
+        async fn a_refused_redirect_names_the_reason_and_the_target() {
+            let base = stub_server(1, |_| {
+                http_response("302 Found\r\nLocation: http://127.0.0.1:9/secret", b"")
+            })
+            .await;
+            let client = reqwest::Client::builder()
+                .redirect(redirect_policy(is_public_url))
+                .build()
+                .expect("client");
+            let error = client
+                .get(format!("{base}/redirect"))
+                .send()
+                .await
+                .expect_err("the hop is refused");
+            let message = describe_error(&error);
+            assert!(message.contains("non-public"), "{message}");
+            assert!(message.contains("http://127.0.0.1:9/secret"), "{message}");
+        }
+
+        #[tokio::test]
+        async fn redirects_to_a_public_target_are_followed() {
+            let base = stub_server(2, |index| {
+                if index == 0 {
+                    http_response("302 Found\r\nLocation: /next", b"")
+                } else {
+                    http_response("200 OK\r\nContent-Type: text/plain", b"after")
+                }
+            })
+            .await;
+            let web = HttpWeb::for_tests(None);
+            assert_eq!(web.fetch(&format!("{base}/start")).await.unwrap(), "after");
+        }
+
+        #[tokio::test]
+        async fn the_redirect_budget_stops_the_chain() {
+            // The entry request plus MAX_REDIRECTS followed hops; the next 302 is
+            // returned as-is, so `fetch` reports the 3xx status instead of
+            // following it.
+            let base = stub_server(MAX_REDIRECTS + 1, |_| {
+                http_response("302 Found\r\nLocation: /again", b"")
+            })
+            .await;
+            let web = HttpWeb::for_tests(None);
+            let error = web.fetch(&format!("{base}/loop")).await.unwrap_err();
+            assert!(
+                matches!(error, SeamError::Io(ref message) if message.contains("HTTP 302")),
+                "{error:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn search_renders_the_configured_hits() {
+            let base = stub_server(1, |_| {
+                http_response(
+                    "200 OK\r\nContent-Type: application/json",
+                    br#"[{"title":"a","url":"https://a.example","snippet":"s1"},
+                         {"title":"b","url":"https://b.example","snippet":"s2"}]"#,
+                )
+            })
+            .await;
+            let web = HttpWeb::for_tests(Some(format!("{base}/search?q={{query}}&n={{limit}}")));
+            let hits = web.search("rust async", 1).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].title, "a");
+        }
+
+        #[tokio::test]
+        async fn search_reports_a_non_json_body() {
+            let base = stub_server(1, |_| {
+                http_response("200 OK\r\nContent-Type: text/plain", b"not json")
+            })
+            .await;
+            let web = HttpWeb::for_tests(Some(format!("{base}/search?q={{query}}")));
+            let error = web.search("q", 1).await.unwrap_err();
+            assert!(matches!(error, SeamError::Invalid(_)), "{error:?}");
+        }
+
+        #[tokio::test]
+        async fn search_reports_a_non_success_status() {
+            let base = stub_server(1, |_| {
+                http_response("503 Service Unavailable\r\nContent-Type: text/plain", b"")
+            })
+            .await;
+            let web = HttpWeb::for_tests(Some(format!("{base}/search?q={{query}}")));
+            let error = web.search("q", 1).await.unwrap_err();
+            assert!(
+                matches!(error, SeamError::Io(ref message) if message.contains("HTTP 503")),
+                "{error:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn search_reports_a_transport_failure() {
+            let web = HttpWeb::for_tests(Some(format!("{}/search?q={{query}}", closed_port())));
+            let error = web.search("q", 1).await.unwrap_err();
+            assert!(matches!(error, SeamError::Io(_)), "{error:?}");
+        }
+
+        #[test]
+        fn a_client_that_cannot_be_built_is_reported() {
+            let error = HttpWeb::build(None, is_public_url, || Err("no usable TLS backend".into()))
+                .err()
+                .expect("a failed build must be reported");
+            assert!(
+                matches!(error, SeamError::Io(ref message) if message == "no usable TLS backend"),
+                "{error:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn from_env_reads_the_search_endpoint() {
+            std::env::set_var(
+                SEARCH_ENDPOINT_ENV,
+                "https://search.example.com/q?q={query}",
+            );
+            let endpoint = HttpWeb::from_env()
+                .expect("client")
+                .search_endpoint()
+                .map(str::to_string);
+            // No global state survives the test, not even on the assertion path.
+            std::env::remove_var(SEARCH_ENDPOINT_ENV);
+            assert_eq!(
+                endpoint.as_deref(),
+                Some("https://search.example.com/q?q={query}")
+            );
         }
     }
 }

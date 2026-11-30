@@ -2918,6 +2918,49 @@ async fn cloud_subagents_run_a_child_agent_in_its_own_session() {
     );
 }
 
+/// The released binary has to *contain* the `web_*` family (v8 N3): it used to be
+/// behind a `web` feature no artifact enabled, so `requirements.md` §12 described
+/// a code path nothing could reach. Registering it does not open egress — the
+/// governed egress policy still decides every fetch, and it is deny-by-default.
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn cloud_builds_agents_with_the_web_family() {
+    let _env = env_admin().await;
+    let h = harness();
+    let agent = crate::app::build_agent_with_config(
+        &h.state,
+        crate::app::agent_config("webby", "you can look things up", "sess-web"),
+        &Principal::admin(),
+    )
+    .await
+    .expect("agent");
+
+    let names: Vec<&str> = agent.tools().iter().map(|t| t.name.as_str()).collect();
+    assert!(names.contains(&"web_fetch"), "{names:?}");
+    assert!(names.contains(&"web_search"), "{names:?}");
+
+    let handler = agent
+        .handlers()
+        .iter()
+        .find(|hd| hd.handles("web_fetch"))
+        .expect("web handler")
+        .clone();
+    let ctx = agent.context();
+    let run = handler
+        .run(
+            &agent_core::ToolCall {
+                id: "call-web".into(),
+                name: "web_fetch".into(),
+                arguments: json!({"url": "https://example.com/"}),
+            },
+            &ctx,
+            "sess-web",
+        )
+        .await;
+    assert!(run.is_error, "{}", run.content);
+    assert!(run.content.contains("denied"), "{}", run.content);
+}
+
 #[tokio::test]
 async fn a_child_agent_is_built_without_the_subagent_family() {
     let _env = env_admin().await;

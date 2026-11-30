@@ -203,6 +203,14 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   closing-delimiter artifact / an explicit `// LCOV_EXCL_LINE` opt-out, both of
   which are printed separately. CI runs it as a required job
   (`.github/workflows/ci.yml`, `coverage gate (no uncovered lines)`).
+* The gate runs **two passes**: the workspace under its default features, then
+  `cargo llvm-cov -p aria-agent-tools --features web`. The second pass exists
+  because feature-gated code is not compiled by the default set — "not measured"
+  must never look like "fully covered".
+* The toolchain is pinned by `rust-toolchain.toml` (`channel = "stable"`), and
+  `scripts/coverage.sh` refuses to run with `cargo-llvm-cov < 0.9.0` (Rust 1.100
+  moved build artifacts out of `target/debug/deps`; older releases fail at report
+  time with "No filenames specified!" after the tests already ran).
 * Coverage is measured on lcov `DA:` records (one per source line), not on
   `llvm-cov --fail-under-lines`, which also counts duplicate records emitted for
   macro/generic instantiations.
@@ -428,13 +436,38 @@ Tracked in `docs/followups/`:
   it is spelled: IPv4-mapped / IPv4-compatible IPv6 (`::ffff:127.0.0.1`,
   `::127.0.0.1`), the one-to-four part `inet_aton` forms (`127.1`, `0x7f.1`,
   `0177.0.0.1`, `2130706433`) and a trailing dot are normalised before the
-  address rules run. A deployment that pushes into its own network lists those
-  hosts in `A2A_PUSH_ALLOW_HOSTS`; redirects are not followed, budget is 5 s with
-  one retry, `token` as `Authorization: Bearer`, delivery recorded in `push_last`,
-  failure logged and never rolled back into the task.
-* The same gate guards the `web` tool family: `web_fetch` / `web_search` refuse a
-  non-public target before any request, follow at most 5 redirects, and
-  **re-check every hop** — a redirect moves the target after the initial check.
+  address rules run. A **name that resolves** to one of those addresses is
+  refused at resolution time: the client's `dns_resolver` replaces the system
+  lookup, and because the resolver's answer is the address hyper dials, there is
+  no second lookup to rebind. `A2A_PUSH_ALLOW_HOSTS` names still resolve to their
+  internal addresses (the predicate sees the host; the port stays `validate`'s
+  business), and the client ignores `HTTP(S)_PROXY`, which would otherwise
+  resolve the name itself and put the target past the check. Redirects are not
+  followed, budget is 5 s with one retry, `token` as `Authorization: Bearer`,
+  delivery recorded in `push_last`, failure logged and never rolled back into the
+  task. A failure's recorded reason walks the error's `source()` chain, so the
+  gate's own message survives (`Display` alone stops at "error sending request
+  for url (…)").
+* Covered terrain: the gate refuses a target when either its spelling or its
+  resolved address is loopback, private, link-local, CGNAT, documentation,
+  broadcast or unspecified. **Outside** the gate by design: literal NAT64
+  (`64:ff9b::/96`), 6to4 (`2002::/16`), IPv4-translated (`::ffff:0:0/96`),
+  multicast (`ff00::/8`, `224/4`), reserved `240/4`, `192.0.0.8` and the
+  benchmark range `198.18.0.0/15`.
+  `documented_boundary_terrain_is_allowed` in
+  `crates/aria-agent-core/src/seams/web.rs` pins that list, so "what the gate
+  covers" is a contract rather than prose.
+* The `web` tool family **ships with the cloud binary**: `aria-agent-cloud`'s
+  `web` feature is on by default, and the Docker image and the release build pass
+  `--features web` explicitly (a default alone is too easy to flip for something
+  a document promises). `aria-agent-tools`' own default build stays network-free,
+  so the native SDK carriers are unaffected. `web_fetch` / `web_search` refuse a
+  non-public target before any request — spelling *and* resolution, as above —
+  follow at most 5 redirects and **re-check every hop**, and a refused hop hands
+  the model both the reason and the refused URL. Registering the family does
+  **not** open egress: every fetch also passes the governed egress policy
+  (ADR-0025), which is deny-by-default, and `web_search` stays `Unavailable`
+  until `ARIA_WEB_SEARCH_URL` is set.
 * A restart fails every non-terminal task (`fail_orphans`, message "process
   restarted; task cannot continue"); it never looks alive.
 * Storage: `migrations/0010_a2a_tasks.sql` (`a2a_tasks` + `a2a_task_events`,

@@ -136,6 +136,35 @@ fn every_coverage_exclusion_is_documented() {
     }
 }
 
+/// The released `aria-agent` binary must **contain** the `web_*` family. In v8 it
+/// sat behind a feature no artifact enabled, so `requirements.md` §12 documented
+/// a path nothing could reach (N3). Three files have to agree, and the third one
+/// (the image build) is the one a default feature cannot cover for.
+#[test]
+fn the_cloud_binary_ships_the_web_tool_family() {
+    let manifest = read("crates/aria-agent-cloud/Cargo.toml");
+    assert!(
+        manifest.contains("default = [\"web\"]"),
+        "aria-agent-cloud must enable `web` by default: the released binary has to \
+         contain web_fetch / web_search (v8 N3)."
+    );
+    let app = read("crates/aria-agent-cloud/src/app.rs");
+    assert!(
+        app.contains("with_http_web("),
+        "build_agent_inner must register the `web_*` family — otherwise the feature \
+         compiles the provider and nothing ever installs it."
+    );
+    let dockerfile = read("Dockerfile");
+    let cloud_build = dockerfile
+        .lines()
+        .find(|line| line.contains("-p aria-agent-cloud"))
+        .expect("Dockerfile has no `-p aria-agent-cloud` build line");
+    assert!(
+        cloud_build.contains("--features web"),
+        "the cloud image build must pass `--features web` explicitly: {cloud_build}"
+    );
+}
+
 /// Every `A2A_*` variable read anywhere under `crates/` is a deployment knob:
 /// the template and both README environment tables must name it. `A2A_PUSH_ALLOW_HOSTS`
 /// was missing from all three for a whole round, which is what made the SSRF

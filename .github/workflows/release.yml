@@ -76,7 +76,9 @@ jobs:
           # Embed release tag (sans leading v) into aria-agent -v/--version.
           export ARIA_AGENT_VERSION="${TAG_NAME#v}"
           echo "ARIA_AGENT_VERSION=$ARIA_AGENT_VERSION"
-          cargo build --release -p aria-agent-cloud
+          # `web` is explicit: the released binary must carry the `web_*` family
+          # (v8 N3). Egress stays closed — the governed policy is deny-by-default.
+          cargo build --release -p aria-agent-cloud --features web
           cargo build --release -p ariacompute-agent
 
       - name: Rename FFI cdylib to published name
