@@ -1235,6 +1235,29 @@ passed / 0 failed**; `cargo test -p agent-tests --test e2e_http` **22 / 22**;
 `lines measured 38412/38425 (99.97%)`, **13** closing-delimiter artifacts,
 `lines included 38412/38412 (100.00%)`, **0** `LCOV_EXCL_LINE` opt-outs.
 
+## Post-v11: ETXTBSY in the fake-runtime tests
+
+CI (`cargo test (ubuntu-latest)`) failed once in
+`closing_kills_a_wedged_runtime_and_the_handshake_times_out` with
+`cannot start DeepSeek Harness …: Text file busy (os error 26)`. The transport
+was not at fault: `execve` refuses while *any* process holds the target open for
+writing, and these fakes are written and executed by the same test. Cargo runs
+one binary's tests in parallel, so a sibling's `fork` landing between the write
+and its close hands the (close-on-exec) descriptor to a child that keeps it
+until its own `execve` — the parent then sees the script as open-for-write. A
+three-thread probe (a write+exec loop beside two `/bin/true` spawn loops)
+reproduces it in fewer than 40 iterations.
+
+`dsh/tests/stdio.rs` and `ariacompute-agent/src/memory.rs` now take one
+process-wide mutex across write-then-spawn (`FIXTURE_LOCK` / `FAKE_BIN_LOCK`).
+That removes the window instead of retrying into it; AGENTS.md rule 6 records
+the convention. Test-only change — the counts stay 1473 / 1474, the stdio binary
+ran green 40 times in a row at `--test-threads=8`, and `thinking_proxy.rs` needs
+no lock (its one child-spawning test has no sibling that forks). Coverage reads
+**38415/38415 (100.00%)** of 38428 measured lines — the three new lock
+statements in `memory.rs` are instrumented too — with the same 13
+closing-delimiter artifacts and 0 opt-outs.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

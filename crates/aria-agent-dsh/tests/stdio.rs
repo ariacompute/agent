@@ -17,6 +17,19 @@ use aria_agent_dsh::{
     METHOD_SESSION_PROMPT,
 };
 use serde_json::Value;
+use tokio::sync::Mutex;
+
+/// Serialises "write a fake runtime, then execute it" across this binary.
+///
+/// `execve` refuses with `ETXTBSY` while *any* process holds the target open for
+/// writing. The fakes below are written and run by the same test, and a thread
+/// that forked between the write and its close hands the descriptor to a child
+/// that keeps it until its own `execve` — close-on-exec only closes it there.
+/// Cargo runs one binary's tests in parallel, so a sibling test's spawn could
+/// fail this one with `Text file busy (os error 26)` (seen on ubuntu-latest).
+/// Holding this lock across write-then-spawn removes the window instead of
+/// retrying into it; no test here cares about running concurrently with another.
+static FIXTURE_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Write an executable fake runtime that echoes each request's id.
 fn fake_runtime(dir: &std::path::Path) -> PathBuf {
@@ -52,6 +65,7 @@ done
 
 #[tokio::test]
 async fn the_real_transport_completes_a_handshake_and_a_turn() {
+    let _serial = FIXTURE_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = fake_runtime(dir.path());
     let cfg = DshConfig::for_session(dir.path(), "s1", "fake-model")
@@ -101,6 +115,7 @@ async fn a_missing_binary_is_an_actionable_config_error() {
 
 #[tokio::test]
 async fn a_runtime_that_exits_during_the_handshake_is_reported() {
+    let _serial = FIXTURE_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = dir.path().join("dying-dsh");
     std::fs::write(&bin, "#!/bin/sh\nexit 3\n").expect("write");
@@ -142,6 +157,7 @@ fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
 
 #[tokio::test]
 async fn an_oversized_frame_is_a_protocol_error() {
+    let _serial = FIXTURE_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = script(
         dir.path(),
@@ -163,6 +179,7 @@ async fn an_oversized_frame_is_a_protocol_error() {
 
 #[tokio::test]
 async fn closing_kills_a_wedged_runtime_and_the_handshake_times_out() {
+    let _serial = FIXTURE_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = script(
         dir.path(),
@@ -193,6 +210,7 @@ async fn closing_kills_a_wedged_runtime_and_the_handshake_times_out() {
 
 #[tokio::test]
 async fn the_pool_starts_and_reuses_a_real_runtime() {
+    let _serial = FIXTURE_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = fake_runtime(dir.path());
     let cfg = DshConfig::for_session(dir.path(), "seed", "fake-model")

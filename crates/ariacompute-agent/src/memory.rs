@@ -260,6 +260,18 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    /// Serialises "write a fake executable, then run it" across this binary.
+    ///
+    /// `execve` refuses with `ETXTBSY` while *any* process holds the target open
+    /// for writing, and a thread that forked between the write and its close
+    /// passes the descriptor to a child that keeps it until its own `execve`.
+    /// Cargo runs these tests in parallel, so two of them writing and running
+    /// their own fakes could fail each other with `Text file busy (os error 26)`
+    /// (seen on ubuntu-latest). Holding this lock across write-then-run removes
+    /// the window; nothing here needs to run side by side.
+    #[cfg(unix)]
+    static FAKE_BIN_LOCK: Mutex<()> = Mutex::new(());
+
     #[derive(Default)]
     struct FakeMemo {
         calls: Mutex<Vec<Vec<String>>>,
@@ -409,6 +421,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_real_runner_reports_a_non_zero_exit() {
+        let _serial = FAKE_BIN_LOCK.lock().unwrap();
         let (bin, _dir) = fake_bin("echo broken >&2; exit 3");
         let memory =
             Memory::new("local", "s", client(), Some(&local_config(bin)), None).expect("memory");
@@ -420,6 +433,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_signalled_runner_is_reported() {
+        let _serial = FAKE_BIN_LOCK.lock().unwrap();
         let (bin, _dir) = fake_bin("kill -9 $$");
         let memory =
             Memory::new("local", "s", client(), Some(&local_config(bin)), None).expect("memory");
@@ -430,6 +444,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_real_runner_reads_stdout() {
+        let _serial = FAKE_BIN_LOCK.lock().unwrap();
         let (bin, _dir) = fake_bin(r#"printf '[{"content":"user: Ada"}]'"#);
         let memory =
             Memory::new("local", "s", client(), Some(&local_config(bin)), None).expect("memory");

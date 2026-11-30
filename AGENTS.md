@@ -144,6 +144,14 @@ kept as an explicit `native` fallback (ADR-0019).
    red for root. Provoke the error with something uid-independent instead — read
    a directory, or make the target path itself a directory (EISDIR), the way
    `core/src/seams/skills.rs` and `rsi/src/skill.rs` do.
+   **A test that writes its own executable and then runs it must serialise the
+   two.** `execve` refuses with `ETXTBSY` while *any* process holds the target
+   open for writing, and cargo runs one binary's tests in parallel: a sibling's
+   `fork` between the write and its close passes the descriptor to a child that
+   keeps it until its own `execve`. `dsh/tests/stdio.rs` and
+   `ariacompute-agent/src/memory.rs` hold one process-wide mutex across
+   write-then-spawn for exactly this reason (ubuntu-latest:
+   `Text file busy (os error 26)`); a retry loop only narrows the window.
 7. **Cloud auth + multi-tenancy.** `aria-agent-cloud` resolves each caller to a
    `Principal` (tenant) from `Authorization: Bearer <key>` / `ApiKey <key>`,
    looked up (sha256) in Postgres `api_keys` (`AGENT_CLOUD_API_KEY` is the
