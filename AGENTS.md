@@ -466,6 +466,7 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   exclusions in `docs/coverage.md` (CI job `coverage`)
 * `just cov` — report only (writes `lcov.info`)
 * `just sdk-js-test` / `just sdk-py-test` — SDK tests
+* `just maven-gate-test` — offline tests for the Maven Central publish gate
 * `just runner-test` — browser runner unit tests (`node --test`, no deps)
 * `just ffi` — regenerate Swift/Kotlin bindings
 * `just cloud` — run the cloud service (needs Postgres **with pgvector**;
@@ -484,11 +485,14 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   evidence that a consumer can install the package**: Central Portal validates
   and releases asynchronously after the upload, and there is no callback. Both
   `publish-maven.yml` and `publish-pypi.yml` therefore end with a registry
-  assertion (poll `repo1.maven.org` for the pom/aar/sources/javadoc, poll
-  `pypi.org/pypi/...` for a wheel and an sdist) — that step is the gate, and
-  `publish-npm.yml` asserts the tarball contents before it publishes. When an
-  assertion goes red with a green upload, read the deployment report at
-  `central.sonatype.com/publishing/deployments` instead of re-running.
+  assertion. Maven first asks the Portal API for the deployment matching the
+  version (`scripts/check_maven_central.py`), fails immediately on `FAILED`
+  with the Portal's validation errors, then waits up to 30 minutes for the
+  pom/aar/sources/javadoc on `repo1.maven.org`; PyPI polls
+  `pypi.org/pypi/...` for a wheel and an sdist. That step is the gate, and
+  `publish-npm.yml` asserts the tarball contents before it publishes. A CDN
+  timeout after Portal says `PUBLISHED` is sync lag, not a validation failure —
+  do not re-upload an immutable version.
 
 Windows build (release matrix `windows-x86_64`, plus the CI `test` matrix): a
 previous release failure was caused by unused-variable warnings in

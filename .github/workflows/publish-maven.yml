@@ -16,13 +16,14 @@ name: Publish Maven Central (com.ariacompute:agent)
 # re-release.
 #
 # Uploading is NOT publishing. Central Portal (SonatypeHost.CENTRAL_PORTAL with
-# automaticRelease) is two-phase: Gradle only uploads the bundle and exits 0,
-# while Portal validates and releases it afterwards. A validation failure
-# (signature, missing sources/javadoc, POM completeness...) never turns this job
-# red, which is exactly how 1.11.1..1.13.3 were "published" eight times while
-# repo1.maven.org stayed at 1.10.0. The last step therefore polls repo1 and
-# fails when the version directory is not there — that step, not the gradle
-# task, is the gate.
+# automaticRelease) is two-phase: Gradle only uploads the bundle with
+# publishingType=AUTOMATIC and exits 0; Portal validates/releases afterwards.
+# A validation failure (signature, missing sources/javadoc, POM completeness...)
+# never turns the Gradle step red — that is how 1.11.1..1.13.3 were "published"
+# while repo1 stayed at 1.10.0, and why the 1.14.0 CDN wait timed out with 404s.
+# The last step queries the Portal deployment status first (printing validation
+# errors on FAILED), then waits up to 30 minutes for repo1 sync. That gate,
+# not the Gradle task, decides whether the release really landed.
 #
 # Secrets required:
 #   SONATYPE_USERNAME / SONATYPE_PASSWORD — central.sonatype.com user token
@@ -87,28 +88,15 @@ jobs:
           gradle -p bindings/kotlin/agent-sdk publishAndReleaseToMavenCentral
       - name: Verify the artifacts reached Maven Central
         shell: bash
+        env:
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
         run: |
           set -euo pipefail
-          base="https://repo1.maven.org/maven2/com/ariacompute/agent/${ARIA_VERSION}"
-          want=(
-            "agent-${ARIA_VERSION}.pom"
-            "agent-${ARIA_VERSION}.aar"
-            "agent-${ARIA_VERSION}-sources.jar"
-            "agent-${ARIA_VERSION}-javadoc.jar"
-          )
-          attempts=40
-          for i in $(seq 1 "$attempts"); do
-            missing=()
-            for f in "${want[@]}"; do
-              code="$(curl -s -o /dev/null -w '%{http_code}' --retry 2 --max-time 20 "${base}/${f}")"
-              [ "$code" = "200" ] || missing+=("${f} (HTTP ${code})")
-            done
-            if [ ${#missing[@]} -eq 0 ]; then
-              echo "OK: ${base}/ carries the pom, aar, sources and javadoc"
-              exit 0
-            fi
-            echo "attempt ${i}/${attempts}: still missing ${missing[*]}"
-            sleep 30
-          done
-          echo "::error::${base}/ is still incomplete after $((attempts * 30))s: ${missing[*]}. The upload succeeded, so the failure is in Central Portal's validation/release stage: open https://central.sonatype.com/publishing/deployments and read that deployment's report (signature, sources/javadoc, POM completeness). A green 'Publish to Maven Central' step only means the bundle was accepted."
-          exit 1
+          python3 scripts/check_maven_central.py \
+            --version "$ARIA_VERSION" \
+            --group com.ariacompute \
+            --artifact agent \
+            --namespace com.ariacompute \
+            --portal-attempts 90 --portal-interval 10 \
+            --registry-attempts 60 --registry-interval 30

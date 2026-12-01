@@ -1285,6 +1285,29 @@ the workflow script, `cargo metadata` resolves and the exact CI
 aria-agent-tools -p aria-agent-memo -p aria-agent-browser -p ariacompute-agent`
 finishes with no errors.
 
+## Post-v1.14.0: Maven Central gate reports the deployment state
+
+Run #53 (`v1.14.0`) failed its final 40 × 30 s `repo1.maven.org` poll with four
+404s while the Gradle upload step was green. vanniktech 0.30.0's
+`publishAndReleaseToMavenCentral` uploads a Central Portal bundle with
+`publishingType=AUTOMATIC` and does not wait for validation; the old step could
+not distinguish "Portal rejected the bundle" from "CDN still syncing", and its
+20-minute budget sat at the low end of the documented 10–30 minute sync window.
+
+`scripts/check_maven_central.py` now finds the deployment by namespace + purl
+through the Portal API, prints the Portal's `errors` and exits immediately on
+`FAILED`, then waits for `PUBLISHED` before polling repo1 for
+pom/aar/sources/javadoc for up to 30 minutes. Credentials are read from
+`SONATYPE_USERNAME` / `SONATYPE_PASSWORD` (never printed), and the helper is
+wired into `publish-maven.yml`, `ci.yml` and `just maven-gate-test`.
+
+Verified locally: `python3 -m unittest discover -s tests -p
+'test_maven_central.py'` **6/6** (PUBLISHED → CDN files, FAILED with validation
+errors, deployment missing, CDN timeout, HTTP 401 without token leakage, missing
+credentials). The 1.14.0 deployment itself still needs to be read in the Portal
+report; if it was rejected, drop it and publish a new patch tag — Central
+versions are immutable.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

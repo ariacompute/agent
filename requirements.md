@@ -204,13 +204,16 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   injection list equal to that closure.
 * `publish-maven.yml` publishes the Kotlin/Android binding to Maven Central
   (`com.ariacompute:agent`) via vanniktech (`secrets.SONATYPE_*`,
-  `secrets.GPG_*`). Uploading is **not** publishing: Central Portal validates and
-  releases asynchronously, so after the upload the job polls
-  `repo1.maven.org/maven2/com/ariacompute/agent/<version>/` for the pom, aar,
-  sources and javadoc and fails when they never land. `publish-pypi.yml` asserts
-  the same way (`pypi.org/pypi/ariacompute-agent/<version>/json` must list both a
-  wheel and an sdist), and `publish-npm.yml` asserts the tarball contents before
-  it publishes.
+  `secrets.GPG_*`). Uploading is **not** publishing: the Gradle plugin sends the
+  bundle with `publishingType=AUTOMATIC` and exits before validation finishes.
+  The gate (`scripts/check_maven_central.py`) first finds the deployment by
+  namespace + purl through the Portal API and prints its `errors` on `FAILED`;
+  only after Portal reports `PUBLISHED` does it poll
+  `repo1.maven.org/maven2/com/ariacompute/agent/<version>/` for pom/aar/sources/
+  javadoc, for up to 30 minutes (CDN sync). `publish-pypi.yml` asserts the same
+  way (`pypi.org/pypi/ariacompute-agent/<version>/json` must list both a wheel
+  and an sdist), and `publish-npm.yml` asserts the tarball contents before it
+  publishes.
 * `publish-npm.yml` publishes `@ariacompute/agent` via npm Trusted Publishing
   (OIDC; no repository secret); `publish-pypi.yml` publishes `ariacompute-agent`
   using `secrets.PYPI_TOKEN`.

@@ -4,8 +4,8 @@ name: CI
 #
 # `test` runs the whole workspace suite on Linux and Windows. `e2e` drives the
 # real-socket HTTP suite; its Postgres/Docker scenarios skip with a reason when
-# their dependencies are absent. `sdk` runs the JS and Python SDK suites;
-# `ffi-drift` regenerates the committed bindings. `coverage` re-runs the suite
+# their dependencies are absent. `sdk` runs the JS and Python SDK suites plus
+# the offline Maven Central publish-gate tests; `ffi-drift` regenerates the committed bindings. `coverage` re-runs the suite
 # under `cargo-llvm-cov` and fails unless every included source line is
 # executed — see `scripts/coverage.sh` and `docs/coverage.md` for the exclusion
 # list.
@@ -81,7 +81,7 @@ jobs:
         run: cargo test -p agent-tests --test e2e_http -- --nocapture
 
   sdk:
-    name: SDK tests (JS + Python)
+    name: SDK + release gate tests (JS + Python)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -105,6 +105,9 @@ jobs:
       - name: Python SDK tests
         working-directory: sdk/python
         run: python3 -m unittest discover -s tests
+
+      - name: Maven Central gate tests
+        run: python3 -m unittest discover -s tests -p 'test_maven_central.py'
 
   browser-runner:
     name: Browser runner unit tests (node)

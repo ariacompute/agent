@@ -99,6 +99,10 @@ runner-test:
 sdk-py-test:
     cd sdk/python && python3 -m unittest discover -s tests
 
+# Verify the Maven Central publish gate offline (no Portal credentials/network).
+maven-gate-test:
+    python3 -m unittest discover -s tests -p 'test_maven_central.py'
+
 fmt:
     cargo fmt --all
 
