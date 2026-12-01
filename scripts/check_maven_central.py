@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 PORTAL_ROOT = "https://central.sonatype.com/api/v1/publisher"
 CENTRAL_ROOT = "https://repo1.maven.org/maven2"
-Opener = Callable[[urllib.request.Request, float], Any]
+Opener = Callable[..., Any]
 
 
 class GateError(RuntimeError):
@@ -86,7 +86,7 @@ class Portal:
         )
         path = urllib.parse.urlsplit(url).path
         try:
-            with self.opener(request, self.settings.http_timeout) as response:
+            with self.opener(request, timeout=self.settings.http_timeout) as response:
                 raw = response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace").strip()
@@ -200,7 +200,7 @@ def check_registry(
         for name, url in settings.artifacts():
             request = urllib.request.Request(url, method="HEAD")
             try:
-                with open_url(request, settings.http_timeout) as response:
+                with open_url(request, timeout=settings.http_timeout) as response:
                     status = getattr(response, "status", None)
                     if status is None:
                         status = response.getcode()

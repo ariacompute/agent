@@ -44,13 +44,15 @@ class FakeResponse:
 
 
 class FakeOpener:
+    # urllib.request.urlopen(url, data=None, timeout=...) takes timeout by
+    # keyword; keep this fake keyword-only so a positional timeout regresses.
     def __init__(self, handler) -> None:
         self.handler = handler
         self.calls: list[urllib.request.Request] = []
 
-    def __call__(self, request: urllib.request.Request, timeout: float):
+    def __call__(self, request: urllib.request.Request, *, timeout: float):
         self.calls.append(request)
-        return self.handler(request, timeout)
+        return self.handler(request, timeout=timeout)
 
 
 def json_response(payload: object) -> FakeResponse:
@@ -108,14 +110,14 @@ class MavenCentralGateTest(unittest.TestCase):
         gate_settings = settings()
         states = iter(["VALIDATING", "PUBLISHED"])
 
-        def portal_handler(request: urllib.request.Request, _: float):
+        def portal_handler(request: urllib.request.Request, *, timeout: float):
             if request.method == "GET":
                 return json_response(deployment_list())
             return json_response({"deploymentState": next(states), "errors": {}})
 
         registry_calls = 0
 
-        def registry_handler(request: urllib.request.Request, _: float):
+        def registry_handler(request: urllib.request.Request, *, timeout: float):
             nonlocal registry_calls
             registry_calls += 1
             if registry_calls <= len(gate_settings.artifacts()):
@@ -139,7 +141,7 @@ class MavenCentralGateTest(unittest.TestCase):
         gate_settings = settings()
         errors = {"agent-1.14.0.aar.asc": ["invalid signature"]}
 
-        def portal_handler(request: urllib.request.Request, _: float):
+        def portal_handler(request: urllib.request.Request, *, timeout: float):
             if request.method == "GET":
                 return json_response(deployment_list())
             return json_response({"deploymentState": "FAILED", "errors": errors})
@@ -151,7 +153,7 @@ class MavenCentralGateTest(unittest.TestCase):
                     portal=central_gate.Portal(gate_settings, FakeOpener(portal_handler)),
                     sleep=no_sleep,
                     registry_opener=FakeOpener(
-                        lambda request, timeout: self.fail("registry must not be queried")
+                        lambda request, *, timeout: self.fail("registry must not be queried")
                     ),
                 )
         message = str(caught.exception)
@@ -162,7 +164,7 @@ class MavenCentralGateTest(unittest.TestCase):
     def test_missing_deployment_fails_after_discovery_attempts(self) -> None:
         gate_settings = settings()
         opener = FakeOpener(
-            lambda request, timeout: json_response(deployment_list(version="1.13.9"))
+            lambda request, *, timeout: json_response(deployment_list(version="1.13.9"))
         )
         with contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(central_gate.GateError, "No Central Portal deployment"):
@@ -171,7 +173,7 @@ class MavenCentralGateTest(unittest.TestCase):
                     portal=central_gate.Portal(gate_settings, opener),
                     sleep=no_sleep,
                     registry_opener=FakeOpener(
-                        lambda request, timeout: self.fail("registry must not be queried")
+                        lambda request, *, timeout: self.fail("registry must not be queried")
                     ),
                 )
         self.assertEqual(len(opener.calls), gate_settings.discovery_attempts)
@@ -179,12 +181,12 @@ class MavenCentralGateTest(unittest.TestCase):
     def test_registry_timeout_reports_missing_files(self) -> None:
         gate_settings = settings()
 
-        def portal_handler(request: urllib.request.Request, _: float):
+        def portal_handler(request: urllib.request.Request, *, timeout: float):
             if request.method == "GET":
                 return json_response(deployment_list())
             return json_response({"deploymentState": "PUBLISHED", "errors": {}})
 
-        def registry_handler(request: urllib.request.Request, _: float):
+        def registry_handler(request: urllib.request.Request, *, timeout: float):
             raise http_error(request, 404)
 
         with contextlib.redirect_stdout(io.StringIO()):
@@ -203,7 +205,7 @@ class MavenCentralGateTest(unittest.TestCase):
     def test_portal_auth_error_fails_fast_without_leaking_token(self) -> None:
         gate_settings = settings()
 
-        def portal_handler(request: urllib.request.Request, _: float):
+        def portal_handler(request: urllib.request.Request, *, timeout: float):
             if request.method == "GET":
                 return json_response(deployment_list())
             raise http_error(request, 401, b'{"message":"Authentication required"}')
@@ -215,7 +217,7 @@ class MavenCentralGateTest(unittest.TestCase):
                     portal=central_gate.Portal(gate_settings, FakeOpener(portal_handler)),
                     sleep=no_sleep,
                     registry_opener=FakeOpener(
-                        lambda request, timeout: self.fail("registry must not be queried")
+                        lambda request, *, timeout: self.fail("registry must not be queried")
                     ),
                 )
         message = str(caught.exception)

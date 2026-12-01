@@ -1304,7 +1304,11 @@ wired into `publish-maven.yml`, `ci.yml` and `just maven-gate-test`.
 Verified locally: `python3 -m unittest discover -s tests -p
 'test_maven_central.py'` **6/6** (PUBLISHED → CDN files, FAILED with validation
 errors, deployment missing, CDN timeout, HTTP 401 without token leakage, missing
-credentials). The 1.14.0 deployment itself still needs to be read in the Portal
+credentials). The first CI run on Python 3.14 then exposed that
+`urllib.request.urlopen`'s second positional argument is `data`, not `timeout`;
+both call sites now pass `timeout=` by keyword and the injected fake opener is
+keyword-only, so a positional timeout fails in the offline suite. The 1.14.0
+deployment itself still needs to be read in the Portal
 report; if it was rejected, drop it and publish a new patch tag — Central
 versions are immutable.
 
