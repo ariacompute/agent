@@ -195,6 +195,13 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   `cargo publish` skips it instead of failing the workspace release. **Adding a
   crate means adding it here or to the list above** — `tests/conventions.rs`
   derives both sides from the manifests and fails otherwise.
+* At release time `publish-cargo.yml` bumps `workspace.package.version` and the
+  `version` requirement of every **published** path workspace dep; a dep on an
+  unpublished crate must stay path-only (`aria-agent-a2a = { path = ... }`). A
+  stale `version = "0.1.0"` there resolves the bumped path crate (`1.14.0`)
+  against `^0.1.0` and fails before `cargo check` starts. `tests/conventions.rs`
+  keeps versioned path deps inside the published closure and the workflow's
+  injection list equal to that closure.
 * `publish-maven.yml` publishes the Kotlin/Android binding to Maven Central
   (`com.ariacompute:agent`) via vanniktech (`secrets.SONATYPE_*`,
   `secrets.GPG_*`). Uploading is **not** publishing: Central Portal validates and

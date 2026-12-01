@@ -1258,6 +1258,33 @@ no lock (its one child-spawning test has no sibling that forks). Coverage reads
 statements in `memory.rs` are instrumented too — with the same 13
 closing-delimiter artifacts and 0 opt-outs.
 
+## Post-v11: crates.io resolution after the v1.14.0 version bump
+
+The `crates.io ariacompute-agent` job failed before compiling anything:
+`publish-cargo.yml` bumps `workspace.package.version` and the version
+requirements of the published path deps to the tag, but `aria-agent-a2a` is
+`publish = false` and still carried `version = "0.1.0"` in
+`[workspace.dependencies]`. `aria-agent-cloud` (also unpublished, but still in
+the resolved workspace) therefore asked for `^0.1.0` while the local path crate
+had become `1.14.0`. Reproduced on a detached worktree with the workflow's own
+injection script and `cargo metadata`.
+
+Fix: `aria-agent-a2a` is now a path-only workspace dep — unpublished deps never
+need a registry requirement. `requirements.md §6` records the invariant, and
+`tests/conventions.rs` gains two guards: versioned path deps must stay inside
+the published closure, and the workflow's injection list must equal that
+closure (plus a reader test for path-only vs. versioned vs. registry-only deps).
+A future unpublished crate with a stale `version` now fails the conventions
+test instead of the release job.
+
+Verified: `cargo fmt --all -- --check` clean; `cargo test --workspace` **1475
+passed / 0 failed** (44 suites; +2 for the new guards), with `cargo test -p
+agent-tests --test conventions` **11/11**; on a clean worktree with `VERSION=1.14.0` injected by
+the workflow script, `cargo metadata` resolves and the exact CI
+`cargo check -p aria-agent-sandbox -p aria-agent-plugin -p aria-agent-core -p
+aria-agent-tools -p aria-agent-memo -p aria-agent-browser -p ariacompute-agent`
+finishes with no errors.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

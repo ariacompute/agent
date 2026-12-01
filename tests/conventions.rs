@@ -14,6 +14,7 @@
 //! `.env.example`), not the assertion; changing the shape of those sections
 //! means updating the readers below.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 fn repo() -> PathBuf {
@@ -69,6 +70,124 @@ fn every_unpublished_crate_is_listed_in_the_release_section() {
              unpublished. Document the crate — do not delete this assertion."
         );
     }
+}
+
+/// `publish-cargo.yml` bumps the tag version into `workspace.package` plus the
+/// `version` requirement of each published path workspace dep. v1.14.0 failed
+/// because `aria-agent-a2a` is unpublished but still carried `version =
+/// "0.1.0"`: the bumped path crate (1.14.0) could not satisfy `^0.1.0`, and
+/// `cargo check` died during resolution. Versioned deps must be a subset of the
+/// published closure (the workflow adds the version to the rest at release), and
+/// the injection list must equal that closure.
+#[test]
+fn versioned_workspace_deps_are_the_published_closure() {
+    let manifest = read("Cargo.toml");
+    let body = bracket_section(&manifest, "[workspace.dependencies]");
+    let mut versioned = BTreeSet::new();
+    let mut published = BTreeSet::new();
+    for (name, dep) in workspace_path_deps(body) {
+        if is_published(&name) {
+            published.insert(name.clone());
+        }
+        if dep.contains(r#"version = ""#) {
+            versioned.insert(name);
+        }
+    }
+    assert!(
+        !published.is_empty(),
+        "no published path workspace dep was found; the reader is broken"
+    );
+    assert!(
+        versioned.is_subset(&published),
+        "unpublished path deps must stay unversioned; found {versioned:?} outside {published:?}. \
+         Drop the version or add the crate to the publish closure"
+    );
+
+    let workflow = read(".github/workflows/publish-cargo.yml");
+    let injected = workflow
+        .lines()
+        .find_map(|line| {
+            let inner = line.trim().strip_prefix("names = [")?.strip_suffix(']')?;
+            Some(
+                inner
+                    .split(',')
+                    .map(|name| name.trim().trim_matches('"').to_string())
+                    .filter(|name| !name.is_empty())
+                    .collect::<BTreeSet<_>>(),
+            )
+        })
+        .expect("publish-cargo.yml has no `names = [...]` injection list");
+    assert_eq!(
+        injected, published,
+        "publish-cargo.yml injects versions into a different set than the published path deps; \
+         keep the injection list in lockstep with the manifests"
+    );
+}
+
+/// The reader ignores registry-only deps and distinguishes an unversioned
+/// unpublished path dep from a versioned published one.
+#[test]
+fn the_workspace_dep_reader_sees_path_and_version_separately() {
+    let body = r#"
+tokio = { version = "1", features = ["full"] }
+aria-agent-a2a = { path = "crates/aria-agent-a2a" }
+aria-agent-core = { path = "crates/aria-agent-core", version = "0.1.0" }
+"#;
+    let deps = workspace_path_deps(body);
+    assert_eq!(
+        deps.len(),
+        2,
+        "registry-only deps must be ignored: {deps:?}"
+    );
+    assert!(
+        !deps[0].1.contains("version ="),
+        "an unpublished path dep must stay unversioned: {:?}",
+        deps[0]
+    );
+    assert!(
+        deps[1].1.contains(r#"version = "0.1.0""#),
+        "a published path dep needs its registry requirement: {:?}",
+        deps[1]
+    );
+}
+
+/// The body of `[workspace.dependencies]` up to the next TOML table.
+fn bracket_section<'a>(doc: &'a str, heading: &str) -> &'a str {
+    let start = doc
+        .find(heading)
+        .unwrap_or_else(|| panic!("Cargo.toml has no `{heading}` table"));
+    let rest = &doc[start + heading.len()..];
+    let end = rest
+        .find("\n[")
+        .map(|offset| start + heading.len() + offset)
+        .unwrap_or(doc.len());
+    &doc[start..end]
+}
+
+/// `(crate name, dependency table body)` for the workspace's own crates.
+fn workspace_path_deps(body: &str) -> Vec<(String, &str)> {
+    body.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (name, value) = line.split_once('=')?;
+            let value = value.trim();
+            if !value.contains("path = \"crates/") {
+                return None;
+            }
+            Some((name.trim().to_string(), value))
+        })
+        .collect()
+}
+
+/// A crate is publishable unless its manifest says `publish = false`.
+fn is_published(name: &str) -> bool {
+    let manifest = read(&format!("crates/{name}/Cargo.toml"));
+    !manifest
+        .lines()
+        .any(|line| line.trim() == "publish = false")
 }
 
 /// `SeamKey::ALL` is the code side of the seam catalogue; §1 is the document
