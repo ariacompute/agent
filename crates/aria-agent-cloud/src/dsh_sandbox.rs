@@ -12,6 +12,8 @@
 //! Everything here is pure configuration plus one `Sandbox` call, so it is unit
 //! tested with a stub backend instead of a daemon.
 
+use agent_core::seams::EgressPolicy;
+use agent_governance::Enforcement;
 use agent_sandbox::{parse_size, proxy_env, Sandbox, SandboxError, SandboxResourceLimits};
 use aria_agent_dsh::{DshSandbox, SandboxMount, CONTAINER_PATH, DEFAULT_BIN, DEFAULT_ROOT};
 
@@ -288,6 +290,40 @@ pub fn is_loopback(url: &str) -> bool {
     }
 }
 
+/// Startup diagnostic for the one intranet case that is not obvious.
+///
+/// With the thinking filter enabled, model traffic leaves from the control plane
+/// and the sandbox only dials the filter (which is in `NO_PROXY`). With it
+/// disabled, a sandboxed dsh calls the gateway itself on the `aria-egress`
+/// network — so an enforcing policy must allow that host. This is a warning,
+/// not a hard failure: a tenant row may already allow it even when the env
+/// bootstrap does not.
+pub fn gateway_egress_warning(
+    gateway_host: Option<&str>,
+    policy: &EgressPolicy,
+    enforcement: Enforcement,
+    filter_enabled: bool,
+    sandboxed: bool,
+) -> Option<String> {
+    if !sandboxed || filter_enabled || enforcement != Enforcement::Network {
+        return None;
+    }
+    let host = gateway_host
+        .map(str::trim)
+        .filter(|host| !host.is_empty())?;
+    let decision = policy.decide(host);
+    if decision.is_allowed() {
+        return None;
+    }
+    Some(format!(
+        "dsh runs on the enforced `aria-egress` network and talks to the model gateway \
+         directly (DSH_THINKING_FILTER=disable), but `{host}` is denied by the egress \
+         policy: {}. Add it to AGENT_EGRESS_ALLOW (or the tenant policy), or keep the \
+         thinking filter enabled.",
+        decision.reason().unwrap_or("no reason")
+    ))
+}
+
 /// Read one setting.
 ///
 /// An explicitly empty value is **not** "unset": `DSH_SANDBOX_IMAGE=` must fail
@@ -556,6 +592,92 @@ mod tests {
         assert!(!is_loopback("http://172.17.0.1:1"));
         // No host at all cannot be reached from a container either.
         assert!(is_loopback(""));
+    }
+
+    fn egress_policy(mode: agent_core::seams::EgressMode, hosts: &[&str]) -> EgressPolicy {
+        let patterns = hosts
+            .iter()
+            .map(|host| {
+                agent_core::seams::HostPattern::parse(host).expect("valid test host pattern")
+            })
+            .collect();
+        EgressPolicy::new(1, mode, patterns, Vec::new())
+    }
+
+    #[test]
+    fn egress_warning_is_scoped_to_a_sandboxed_direct_gateway_on_the_network_boundary() {
+        use agent_core::seams::EgressMode;
+
+        let deny_all = EgressPolicy::deny_all();
+        let warning = gateway_egress_warning(
+            Some("gw.intra"),
+            &deny_all,
+            Enforcement::Network,
+            false,
+            true,
+        )
+        .expect("deny_all is a warning");
+        assert!(warning.contains("gw.intra"), "{warning}");
+        assert!(warning.contains("AGENT_EGRESS_ALLOW"), "{warning}");
+
+        // Allowed by the policy: no warning.
+        let allowlist = egress_policy(EgressMode::Allowlist, &["gw.intra"]);
+        assert!(gateway_egress_warning(
+            Some("gw.intra"),
+            &allowlist,
+            Enforcement::Network,
+            false,
+            true,
+        )
+        .is_none());
+
+        // The filter runs on the control plane, so the sandbox never dials it.
+        assert!(gateway_egress_warning(
+            Some("gw.intra"),
+            &deny_all,
+            Enforcement::Network,
+            true,
+            true,
+        )
+        .is_none());
+        // `proxy` mode does not isolate the sandbox; `off` does not intercept.
+        for enforcement in [Enforcement::Proxy, Enforcement::Off] {
+            assert!(
+                gateway_egress_warning(Some("gw.intra"), &deny_all, enforcement, false, true,)
+                    .is_none()
+            );
+        }
+        // Host mode has no governed network hop.
+        assert!(gateway_egress_warning(
+            Some("gw.intra"),
+            &deny_all,
+            Enforcement::Network,
+            false,
+            false,
+        )
+        .is_none());
+        // No gateway host: nothing to name.
+        assert!(
+            gateway_egress_warning(None, &deny_all, Enforcement::Network, false, true,).is_none()
+        );
+        assert!(
+            gateway_egress_warning(Some("   "), &deny_all, Enforcement::Network, false, true,)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn egress_warning_reports_an_explicit_deny() {
+        let denied = EgressPolicy::new(
+            7,
+            agent_core::seams::EgressMode::Denylist,
+            Vec::new(),
+            vec![agent_core::seams::HostPattern::parse("gw.intra").unwrap()],
+        );
+        let warning =
+            gateway_egress_warning(Some("gw.intra"), &denied, Enforcement::Network, false, true)
+                .expect("denylist is a warning");
+        assert!(warning.contains("explicitly denied"), "{warning}");
     }
 
     /// Put a variable back the way it was (`None` = it was not set).

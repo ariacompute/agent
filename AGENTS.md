@@ -348,6 +348,19 @@ kept as an explicit `native` fallback (ADR-0019).
      `fail_orphans(...)`, so a dead run is never shown as alive. See
      `docs/adr/0028-a2a-server.md` and `docs/followups/agenthub-a2a.md`.
 
+    20. **Intranet delivery has one CA input and one bundle.** `DSH_CA_CERT`
+     (PEM bundle) is the only trust knob: the thinking filter adds it above
+     `webpki-roots`, and the dsh child gets `NODE_EXTRA_CA_CERTS` (host path) or
+     `<DSH_SANDBOX_ROOT>/ca.pem` (uploaded per session with `copy_in`). Missing,
+     empty or non-PEM files fail boot; `NODE_TLS_REJECT_UNAUTHORIZED=0` is never
+     offered. The sandbox image builds offline with
+     `--build-arg DSH_OFFLINE=1 --build-arg DSH_BASE_IMAGE=…` from
+     `vendor/dsh-wheels`; `scripts/offline_bundle.py` (`wheels` / `install-dsh` /
+     `extract-runtime` / `collect` / `verify` / `load`) packages images and
+     wheels, and its unittest suite runs in CI's `sdk` job. The `native` harness
+     keeps `webpki-roots` only, and the cloud image ships pre-built (no cargo
+     vendoring). See `docs/intranet-deployment.md`.
+
 ## SDK（js / python）
 
 端侧/服务端通用的 agent SDK，API 形状对齐 OpenAI Agents SDK（`Agent` / `run` /

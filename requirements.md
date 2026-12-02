@@ -542,3 +542,69 @@ Tracked in `docs/followups/`:
   `MemoryA2aTasks` pins the store lifecycle while `a2a/pg.rs` runs under
   `DATABASE_URL`. ADR: `docs/adr/0028-a2a-server.md`; orchestrator notes:
   `docs/followups/agenthub-a2a.md`.
+
+## 13. Intranet / air-gapped deployment
+
+dsh must run where the host cannot reach the public internet, in **both** runtime
+modes (`DSH_SANDBOX=1` container, `DSH_SANDBOX=0` host process), without changing
+any public-deployment default. Three defaults assume egress: the sandbox image is
+built from apt + PyPI, the thinking filter trusts only the compiled-in
+`webpki-roots`, and governed egress starts at `deny_all`.
+
+* **One CA input.** `DSH_CA_CERT` is the only trust knob and takes a PEM
+  **bundle**. It is added to the thinking filter's `reqwest` client on top of
+  `webpki-roots` (never replacing them) and reaches `dsh` as
+  `NODE_EXTRA_CA_CERTS`: the host path when `DSH_SANDBOX=0`, and
+  `<DSH_SANDBOX_ROOT>/ca.pem` when sandboxed, uploaded once per session through
+  the existing `copy_in` call. A missing file, an empty file and a file with no
+  PEM blocks are boot errors whose message names `DSH_CA_CERT`. DER input is
+  refused. There is no `NODE_TLS_REJECT_UNAUTHORIZED=0` path, and an unknown
+  gateway certificate is never downgraded to a warning.
+* **Offline sandbox image.** `Dockerfile`'s `sandbox` stage accepts
+  `DSH_BASE_IMAGE`, `DSH_OFFLINE`, `PIP_INDEX_URL`, `PIP_TRUSTED_HOST` and
+  `PIP_CERT`; `DSH_OFFLINE=1` skips apt and pip's self-upgrade and installs with
+  `pip install --no-index --find-links /opt/wheels`. `COPY vendor/dsh-wheels
+  /opt/wheels` runs in every build (the directory is committed with a
+  `.gitkeep`; `*.whl` is ignored). `Dockerfile.sandbox-base` produces the
+  pre-built base for a site with no apt source, and the cloud runtime stage
+  accepts the same offline arguments. A build with `--network=none` must
+  succeed.
+* **One bundle.** `scripts/offline_bundle.py` (stdlib, injected command runner)
+  provides `wheels`, `install-dsh`, `extract-runtime`, `collect`, `verify` and
+  `load`. `collect` refuses a missing image rather than pulling it, saves the
+  default set (`aria-agent-cloud`, `aria-dsh-sandbox`, `aria-dsh-sandbox-base`,
+  `aria-egress-proxy`, `pgvector/pgvector:pg16`, `nginx:stable-alpine`,
+  `alpine:latest`) into one `images.tar`, downloads the wheel closure, and
+  writes a `manifest.json` with image IDs and SHA-256 hashes. `verify` needs no
+  Docker or network and rejects a missing or altered file; `load` verifies,
+  `docker load`s, then re-inspects every image. `install-dsh` creates a venv and
+  installs strictly from `wheels/`; `extract-runtime` unpacks the platform
+  wheel's Node SEA executable and its `-rg` sidecar for hosts without Python.
+* **Platform fidelity.** `deepseek-harness-runtime-bin` is a platform wheel;
+  `wheels` / `collect` accept a repeatable `--platform` and an explicit
+  `--python-version`, and fail loudly when the closure contains no runtime
+  wheel. Both manylinux spellings are required because pip does not expand a
+  `2_28` target into `2014`/`2_17` wheels, and the image's Debian base runs
+  Python 3.11 while a host may run 3.12: `pydantic-core` is the dependency that
+  exposes both mismatches. The host-mode closure is downloaded separately
+  (`dist/dsh-wheels-host`), never borrowed from the image closure.
+* **Egress guidance.** `gateway_egress_warning` (pure function) returns an
+  actionable message only when the session is sandboxed, the filter is disabled,
+  enforcement is `network`, and the gateway host is not covered by the policy;
+  boot logs it with `tracing::warn!` and does not fail — a tenant row may allow
+  the host. With the filter enabled the model call leaves from the control
+  plane, so no sandbox allowlist is needed for it.
+* **Documentation.** `docs/intranet-deployment.md` is canonical: delivery paths
+  (intranet mirrors / pre-built bundle / pure air gap), both runtime modes, the
+  CA mount, egress, a verification checklist and troubleshooting. Both READMEs
+  carry the `DSH_CA_CERT` row and a deployment subsection pointing at it;
+  `.env.example` and `docker-compose.yml` explain the mount.
+* **Out of scope, stated in the doc.** The `native` harness keeps validating
+  against `webpki-roots`; `aria-agent-cloud` is shipped pre-built (no cargo
+  vendoring); the six browser images are opt-in via `--image`.
+* **Verification.** dsh unit tests cover host/sandbox CA env, the uploaded tar,
+  missing/empty/malformed bundles and a bad bundle failing before bind; cloud
+  tests cover the warning's branches; `tests/test_offline_bundle.py` covers
+  missing images, `docker save` arguments, checksum rejection, `--no-index`,
+  venv install, ELF extraction, CLI parsing and the Dockerfile offline guards.
+  CI runs it in the `sdk` job.

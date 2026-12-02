@@ -199,6 +199,36 @@ pub fn skill_catalog_tar(catalog: &Path) -> Option<Vec<u8>> {
     builder.into_inner().ok()
 }
 
+/// Pack a PEM bundle as a tar whose single entry is `ca.pem`.
+///
+/// The container cannot see the control plane's filesystem, so an intranet CA
+/// is uploaded exactly like the skill catalog. The tar extracts at the session
+/// root, which is the path `container_env()` advertises through
+/// `NODE_EXTRA_CA_CERTS`.
+pub fn ca_bundle_tar(path: &Path) -> Result<Vec<u8>, CoreError> {
+    let pem = std::fs::read(path).map_err(|e| {
+        CoreError::Config(format!("cannot read DSH_CA_CERT `{}`: {e}", path.display()))
+    })?;
+    if pem.is_empty() {
+        return Err(CoreError::Config(format!(
+            "DSH_CA_CERT `{}` is empty (expected a PEM bundle)",
+            path.display()
+        )));
+    }
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(pem.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "ca.pem", pem.as_slice())
+        // Writing into a `Vec<u8>` cannot fail; an error here would be a bug.
+        .expect("archiving DSH_CA_CERT into memory cannot fail");
+    Ok(builder
+        .into_inner()
+        .expect("finalising the DSH_CA_CERT tar cannot fail"))
+}
+
 /// One live duplex channel to the containerised harness.
 ///
 /// `close` destroys the session container: the process is not the lifetime
@@ -390,6 +420,14 @@ async fn prepare(
             "dsh sandbox cannot prepare {}: exit={} stderr={}",
             sandbox.root, prepared.exit_code, prepared.stderr
         )));
+    }
+    if let Some(ca) = &cfg.ca_cert {
+        let tar = ca_bundle_tar(ca)?;
+        sandbox
+            .sandbox
+            .copy_in(handle, &sandbox.root, tar)
+            .await
+            .map_err(|e| CoreError::Config(format!("dsh sandbox CA bundle: {e}")))?;
     }
     if let Some(tar) = skill_catalog_tar(&cfg.skill_catalog()) {
         sandbox
@@ -916,6 +954,71 @@ mod tests {
     fn a_missing_catalog_produces_no_archive() {
         let temp = tempfile::tempdir().unwrap();
         assert!(skill_catalog_tar(&temp.path().join("absent")).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_ca_bundle_is_uploaded_to_the_session_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let ca = temp.path().join("intranet-ca.pem");
+        std::fs::write(
+            &ca,
+            b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let stub = Arc::new(StubSandbox::with_answer());
+        let cfg = sandbox_cfg(stub.clone(), temp.path()).with_ca_cert(ca);
+        let runtime = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .unwrap();
+        let record = stub.snapshot();
+        let spec = record.specs.first().expect("container spec");
+        assert!(
+            spec.env
+                .iter()
+                .any(|(key, value)| key == "NODE_EXTRA_CA_CERTS"
+                    && value == "/aria/session/ca.pem"),
+            "{:?}",
+            spec.env
+        );
+        let (target, tar) = record.copies.first().expect("uploaded");
+        assert_eq!(target, "/aria/session");
+        assert!(tar.windows(6).any(|w| w == b"ca.pem"), "tar has no ca.pem");
+        drop(record);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_ca_upload_destroys_the_container() {
+        let temp = tempfile::tempdir().unwrap();
+        let ca = temp.path().join("intranet-ca.pem");
+        std::fs::write(
+            &ca,
+            b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let stub = Arc::new(StubSandbox {
+            copy_fail: true,
+            ..Default::default()
+        });
+        let cfg = sandbox_cfg(stub.clone(), temp.path()).with_ca_cert(ca);
+        let err = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .err()
+            .expect("expected an error");
+        assert!(err.to_string().contains("CA bundle"), "{err}");
+        assert_eq!(stub.recording().destroys, 1);
+    }
+
+    #[test]
+    fn a_missing_or_empty_ca_bundle_is_a_config_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let err = ca_bundle_tar(&temp.path().join("absent.pem")).unwrap_err();
+        assert!(err.to_string().contains("DSH_CA_CERT"), "{err}");
+
+        let empty = temp.path().join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        let err = ca_bundle_tar(&empty).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
     }
 
     #[tokio::test]

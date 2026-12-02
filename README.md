@@ -264,6 +264,7 @@ cp .env.example .env
 | `DSH_SANDBOX_CPUS` / `DSH_SANDBOX_MEMORY` / `DSH_SANDBOX_PIDS` | `1.0` / `1g` / `512` | Container budget for the harness, separate from `SANDBOX_*` — dsh is heavier than a shell command. |
 | `DSH_SANDBOX_USER` / `DSH_SANDBOX_HARDEN` | `10001:10001` / `1` | Non-root user inside the image, and drop-all-capabilities + `no-new-privileges`. An empty user keeps the image's own. |
 | `DSH_THINKING_FILTER_BIND` / `DSH_THINKING_FILTER_URL` | `127.0.0.1:0` / _(empty)_ | Where the filter listens, and the address the **container** dials. A container's `127.0.0.1` is itself, so a sandboxed deployment with the filter enabled must set both (e.g. `0.0.0.0:8787` and `http://172.17.0.1:8787`) or boot fails. |
+| `DSH_CA_CERT` | _(empty)_ | Path to an extra PEM **bundle** of roots. It is added to the thinking filter's TLS roots (on top of `webpki-roots`) and exported to `dsh` as `NODE_EXTRA_CA_CERTS`; in sandbox mode the file is uploaded to `<DSH_SANDBOX_ROOT>/ca.pem` once per session. Required for an HTTPS gateway signed by a private CA — a missing or empty file fails boot. See `docs/intranet-deployment.md`. |
 | `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` / `GATEWAY_MODEL` | `https://gateway.ariacompute.com` / `your-api-key` (placeholder) / `ariacompute/ariamodel` | Model gateway config shared by **both** `dsh` and `native`. The value is the gateway root; `native` appends `/v1/chat/completions` and `dsh` appends `/anthropic/v1/messages`. No `OPENAI_*` fallback. `dsh` receives the values through its child-process allow-list. Leave empty only for stub/offline runs. |
 | `AGENT_CLOUD_API_KEY` | `your-api-key` (placeholder) | Bootstrap **admin** key. When set, it is the Admin principal (present as `Authorization: Bearer <key>` / `ApiKey <key>`); admins mint per-tenant keys via `POST /v1/api-keys`. Requests without a valid key get `401`. The template ships a placeholder — replace it. Empty = open (`default` tenant). |
 | `API_KEY_CACHE_TTL_SEC` | `60` | How long a resolved API key stays cached before it is re-checked in Postgres. |
@@ -468,6 +469,32 @@ warning, so the service always boots.
 | Volume | Backed by | Purpose |
 |--------|-----------|---------|
 | `pgdata` | Postgres (pgvector) | `agents` / `runs` metadata **and** `context_fragments` (context memory). |
+
+### 7. Intranet / air-gapped deployment
+
+An intranet deployment needs no code changes, but three defaults assume public
+connectivity: the sandbox image is built from apt + PyPI, the thinking filter
+trusts only `webpki-roots`, and egress starts at `deny_all`.
+
+* **Sandbox image** — build it with mirrors (`--build-arg APT_MIRROR=…`,
+  `PIP_INDEX_URL=…`, `PIP_TRUSTED_HOST=…`), or pre-build
+  `Dockerfile.sandbox-base` once and install from local wheels:
+  `--build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`.
+* **Private CA** — mount a PEM bundle into the `cloud` container and set
+  `DSH_CA_CERT`. It feeds both the filter and the `dsh` child; there is no
+  `NODE_TLS_REJECT_UNAUTHORIZED=0` option.
+* **Delivery** — `just offline-bundle` packages every default image plus the
+  sandbox image's wheel closure; `just offline-verify` checks the SHA-256 sums
+  and `just offline-load` restores with `docker load` (never a pull). Host mode
+  (`DSH_SANDBOX=0`) uses `just offline-wheels-host` and `just dsh-install-offline`,
+  because the image's Python 3.11 and the host's interpreter need different
+  wheels.
+* **Egress** — with the filter enabled the model path leaves from the control
+  plane; with `DSH_THINKING_FILTER=disable`, add the gateway host to
+  `AGENT_EGRESS_ALLOW`.
+
+Full commands, the air-gapped build, the verification checklist and
+troubleshooting: **[`docs/intranet-deployment.md`](docs/intranet-deployment.md)**.
 
 <div align="right">
 
@@ -1523,6 +1550,12 @@ Detailed design records live under [`docs/adr/`](./docs/adr), written in English
 | [Recursive self-improvement](./docs/adr/0026-recursive-self-improvement.md) | Ledger diagnosis, deterministic proposals, replay validation, revision-guarded playbooks, receipted real re-run |
 | [dsh sandbox runtime](./docs/adr/0027-dsh-sandbox-runtime.md) | Containerised harness: keep-alive + attached exec, named-volume session workspace, fail-closed preflight |
 | [A2A server](./docs/adr/0028-a2a-server.md) | The cloud as an A2A remote agent: public cards, JSON-RPC, SSE replay, cancel evicting the runtime |
+
+Operational guides live under [`docs/`](./docs):
+
+| Guide | What it covers |
+|---|---|
+| [Intranet / air-gapped deployment](./docs/intranet-deployment.md) | Offline sandbox image, private CA, delivery bundle, egress and verification |
 
 <div align="right">
 

@@ -15,29 +15,42 @@
 # This stage stays **first**: the legacy (non-BuildKit) builder executes every
 # stage before the one named by `--target`, so putting it after the Rust build
 # would make `--target sandbox` compile the whole workspace and need crates.io.
-FROM debian:bookworm-slim AS sandbox
+#
+# Air-gapped builds reuse a pre-built base (`aria-dsh-sandbox-base:latest`,
+# produced by `Dockerfile.sandbox-base`) and install dsh from `vendor/dsh-wheels`
+# with `--build-arg DSH_OFFLINE=1`, so neither apt nor PyPI is contacted.
+ARG DSH_BASE_IMAGE=debian:bookworm-slim
+FROM ${DSH_BASE_IMAGE} AS sandbox
 
 ARG APT_MIRROR=mirrors.aliyun.com
-RUN if [ -n "${APT_MIRROR}" ]; then \
+ARG BUILD_PROXY=
+ARG DSH_OFFLINE=0
+RUN if [ "${DSH_OFFLINE}" != "1" ] && [ -n "${APT_MIRROR}" ]; then \
         sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null \
         || sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list; \
     fi
 
-ARG BUILD_PROXY=
-RUN if [ -n "${BUILD_PROXY}" ]; then \
+RUN if [ "${DSH_OFFLINE}" != "1" ] && [ -n "${BUILD_PROXY}" ]; then \
         printf 'Acquire::http::Proxy "%s";\nAcquire::https::Proxy "%s";\n' \
             "${BUILD_PROXY}" "${BUILD_PROXY}" > /etc/apt/apt.conf.d/95proxy; \
     fi
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        git \
-        python3 \
-        python3-venv \
-        ripgrep \
-    && rm -rf /var/lib/apt/lists/*
+RUN if [ "${DSH_OFFLINE}" != "1" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            python3 \
+            python3-venv \
+            ripgrep \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# Populated by `scripts/offline_bundle.py wheels` for air-gapped builds. The
+# directory always exists (committed `.gitkeep`), so `COPY` does not fail on a
+# normal online build.
+COPY vendor/dsh-wheels /opt/wheels
 
 ARG DSH_SDK=deepseek-harness-sdk
 # PyPI index for the harness SDK. The runtime wheel is ~100 MB; on a consumer link
@@ -45,17 +58,31 @@ ARG DSH_SDK=deepseek-harness-sdk
 # below served the same file at >1 MB/s. Pass `--build-arg PIP_INDEX_URL=` to fall
 # back to pypi.org.
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+# Internal mirrors: a plain-HTTP index needs `--trusted-host`, and an HTTPS
+# index signed by a private CA needs `--cert`.
+ARG PIP_TRUSTED_HOST=
+ARG PIP_CERT=
 # Let pip retry and resume instead of failing the image on the first stall
 # (`just sandbox-image` has no build cache to fall back on). `--resume-retries`
 # needs pip >= 25.2, which the upgrade below guarantees.
+#
+# `DSH_OFFLINE=1` skips pip's self-upgrade and installs strictly from
+# `/opt/wheels`; a missing wheel fails the build instead of silently reaching
+# for an index.
 RUN python3 -m venv /opt/dsh \
-    && index="${PIP_INDEX_URL:+--index-url ${PIP_INDEX_URL}}" \
-    && /opt/dsh/bin/pip install ${index} --no-cache-dir --upgrade pip \
-    && /opt/dsh/bin/pip install ${index} --no-cache-dir \
-        --retries 20 \
-        --timeout 120 \
-        --resume-retries 50 \
-        "${DSH_SDK}" \
+    && if [ "${DSH_OFFLINE}" = "1" ]; then \
+        /opt/dsh/bin/pip install --no-index --find-links /opt/wheels "${DSH_SDK}"; \
+    else \
+        index="${PIP_INDEX_URL:+--index-url ${PIP_INDEX_URL}}" \
+        && trusted="${PIP_TRUSTED_HOST:+--trusted-host ${PIP_TRUSTED_HOST}}" \
+        && cert="${PIP_CERT:+--cert ${PIP_CERT}}" \
+        && /opt/dsh/bin/pip install ${index} ${trusted} ${cert} --no-cache-dir --upgrade pip \
+        && /opt/dsh/bin/pip install ${index} ${trusted} ${cert} --no-cache-dir \
+            --retries 20 \
+            --timeout 120 \
+            --resume-retries 50 \
+            "${DSH_SDK}"; \
+    fi \
     && ln -sf /opt/dsh/bin/dsh /usr/local/bin/dsh
 
 # Same uid/gid as the control plane image: `DSH_SANDBOX_USER` defaults to it, and
@@ -133,6 +160,13 @@ CMD ["sh", "-c", "while true; do sleep 3600; done"]
 #                 The ~100 MB runtime wheel rarely finishes from pypi.org on a
 #                 consumer link, so `just sandbox-image` uses this mirror unless
 #                 you pass `--build-arg PIP_INDEX_URL=`.
+#   * PIP_TRUSTED_HOST / PIP_CERT  Internal plain-HTTP or private-CA PyPI mirror
+#                 for the dsh install.
+#   * DSH_OFFLINE=1  Install dsh from `vendor/dsh-wheels` with `--no-index`.
+#                 Combine with `DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest`
+#                 (`Dockerfile.sandbox-base`) to skip apt as well.
+#   * DSH_BASE_IMAGE  Base image for the sandbox stage (default
+#                 debian:bookworm-slim).
 # ---------------------------------------------------------------------------
 
 
@@ -245,10 +279,27 @@ RUN apt-get update \
 # native binary shipped inside `deepseek-harness-runtime-bin`, which
 # `deepseek-harness-sdk` pulls in; Python is only used to install it (no Node.js
 # runtime is required). Pin with `--build-arg DSH_SDK=deepseek-harness-sdk==X.Y`.
+#
+# `DSH_OFFLINE=1` installs strictly from `vendor/dsh-wheels` (see the sandbox
+# stage). The cloud image itself still needs apt; the air-gapped delivery ships
+# this image pre-built — rebuilding it inside the air-gap also needs an apt
+# mirror and `cargo vendor`, which are deliberately out of scope.
+ARG DSH_OFFLINE=0
 ARG DSH_SDK=deepseek-harness-sdk
+ARG PIP_INDEX_URL=
+ARG PIP_TRUSTED_HOST=
+ARG PIP_CERT=
+COPY vendor/dsh-wheels /opt/wheels
 RUN python3 -m venv /opt/dsh \
-    && /opt/dsh/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/dsh/bin/pip install --no-cache-dir "${DSH_SDK}"
+    && if [ "${DSH_OFFLINE}" = "1" ]; then \
+        /opt/dsh/bin/pip install --no-index --find-links /opt/wheels "${DSH_SDK}"; \
+    else \
+        index="${PIP_INDEX_URL:+--index-url ${PIP_INDEX_URL}}" \
+        && trusted="${PIP_TRUSTED_HOST:+--trusted-host ${PIP_TRUSTED_HOST}}" \
+        && cert="${PIP_CERT:+--cert ${PIP_CERT}}" \
+        && /opt/dsh/bin/pip install ${index} ${trusted} ${cert} --no-cache-dir --upgrade pip \
+        && /opt/dsh/bin/pip install ${index} ${trusted} ${cert} --no-cache-dir "${DSH_SDK}"; \
+    fi
 ENV DSH_BIN=/opt/dsh/bin/dsh \
     # Per-tenant/per-session homes live under this writable root.
     DSH_HOME_ROOT=/app/.aria/dsh

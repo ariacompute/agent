@@ -361,6 +361,22 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         let pool_max = env_u64("DSH_POOL_MAX", 8) as usize;
         let idle = Duration::from_secs(env_u64("DSH_IDLE_TTL_SEC", 900));
         let bin = std::env::var("DSH_BIN").ok();
+        // Intranet / private-CA gateways: one PEM bundle covers both the
+        // thinking-filter proxy (control plane) and the harness (host or the
+        // uploaded copy inside the sandbox). Fail at boot, not on turn one.
+        let ca_cert = std::env::var("DSH_CA_CERT")
+            .ok()
+            .map(|raw| std::path::PathBuf::from(raw.trim()))
+            .filter(|path| !path.as_os_str().is_empty());
+        if let Some(path) = &ca_cert {
+            if !path.is_file() {
+                return Err(format!(
+                    "DSH_CA_CERT `{}` is not a file (expected a PEM bundle)",
+                    path.display()
+                )
+                .into());
+            }
+        }
         // Both harnesses are configured from the same GATEWAY_* values.
         let model_override = gateway_model();
         let gateway_base = gateway_base_url();
@@ -395,6 +411,31 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         // gateway, for a dsh build whose adapter handles it.
         let thinking_filter =
             parse_filter_mode(std::env::var("DSH_THINKING_FILTER").ok().as_deref())?;
+        // Intranet diagnostic: with the filter disabled, a sandboxed dsh dials the
+        // gateway itself on the governed network, so the env bootstrap policy
+        // must allow that host. A tenant row can still allow it, so this warns
+        // instead of failing a boot that may be perfectly serviceable.
+        if let Some(host) = gateway_base
+            .as_deref()
+            .and_then(aria_agent_cloud::dsh_sandbox::host_of)
+        {
+            let bootstrap = agent_governance::GovernanceConfig::from_agent_config(
+                &agent_core::AgentConfig::default(),
+            )
+            .map_err(|e| format!("governance configuration: {e}"))?;
+            if let Some(warning) = aria_agent_cloud::dsh_sandbox::gateway_egress_warning(
+                Some(host),
+                &bootstrap.egress,
+                bootstrap.enforcement,
+                thinking_filter,
+                sandboxed.is_some(),
+            ) {
+                tracing::warn!(
+                    %warning,
+                    "dsh model gateway may be unreachable under the egress policy"
+                );
+            }
+        }
         // A sandboxed harness cannot reach the control plane's loopback, so the
         // bind address is configurable and the advertised URL is separate.
         let filter_bind = std::env::var("DSH_THINKING_FILTER_BIND")
@@ -412,9 +453,12 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                                      (expected e.g. 0.0.0.0:8787)"
                                 )
                             })?;
-                            ThinkingFilterProxy::start_on(base, addr).await?
+                            ThinkingFilterProxy::start_on_with_ca(base, addr, ca_cert.as_deref())
+                                .await?
                         }
-                        None => ThinkingFilterProxy::start(base).await?,
+                        None => {
+                            ThinkingFilterProxy::start_with_ca(base, ca_cert.as_deref()).await?
+                        }
                     };
                     tracing::info!(
                         local = %proxy.local_base_url(),

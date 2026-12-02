@@ -109,6 +109,9 @@ jobs:
       - name: Maven Central gate tests
         run: python3 -m unittest discover -s tests -p 'test_maven_central.py'
 
+      - name: Offline deployment bundle tests
+        run: python3 -m unittest discover -s tests -p 'test_offline_bundle.py'
+
   browser-runner:
     name: Browser runner unit tests (node)
     runs-on: ubuntu-latest

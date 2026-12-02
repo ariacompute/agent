@@ -1,5 +1,34 @@
 # 发布说明
 
+## 内网与气隙部署也能跑 dsh
+
+部署链路有三处默认假设能上公网：沙箱镜像从 apt + PyPI 构建、思考过滤器只信任编译进
+二进制的 `webpki-roots`、以及没有任何把镜像搬到不能 pull 的现场的手段。企业 CA 签发的
+网关在第一轮就 TLS 失败。现在每一处要么变成显式配置，要么变成显式交付物，公网部署的
+默认行为不变。
+
+### 主要变更
+
+- **单一 CA 入口** —— `DSH_CA_CERT` 接受 PEM bundle，同时喂给两段：思考过滤器把根证书
+  叠加在 `webpki-roots` 之上，`dsh` 拿到 `NODE_EXTRA_CA_CERTS`（host 模式是原路径，
+  sandbox 模式是每会话上传到 `<DSH_SANDBOX_ROOT>/ca.pem` 的那份）。文件缺失、为空或
+  不是 PEM 都启动失败；不提供 `NODE_TLS_REJECT_UNAUTHORIZED=0`。
+- **沙箱镜像可以离线构建** —— `--build-arg DSH_OFFLINE=1` 跳过 apt 与 pip 自升级，改用
+  `vendor/dsh-wheels` + `--no-index --find-links`；`Dockerfile.sandbox-base` 为没有 Debian
+  镜像源的现场预置 apt 包。`--network=none` 构建已实测通过。
+- **一个交付包，或一个 venv** —— `scripts/offline_bundle.py`（wheels / install-dsh /
+  extract-runtime / collect / verify / load）把镜像与 wheel 闭包打成一个带 SHA-256
+  清单的包；`load` 先校验再 `docker load`，绝不 pull。宿主机模式（`DSH_SANDBOX=0`）用
+  同一份 wheel 严格离线安装，目标没有 Python 时用 `extract-runtime` 直接取 Node SEA 二进制。
+- **ABI 也是契约** —— `--platform` 可以重复传，因为 pip 不会把 `manylinux_2_28` 展开成
+  `manylinux2014`；`--python-version` 必须写镜像里的 3.11。`pydantic-core` 同时暴露这两处
+  错配。宿主闭包与镜像闭包分开下载。
+- **出网给建议，而不是静默拒绝** —— 过滤器关闭时，沙箱里的 dsh 自己拨网关；`network`
+  强制模式没放行该主机时启动只告警（不失败），修法是 `AGENT_EGRESS_ALLOW` 或租户策略行。
+  过滤器开启时模型流量由控制面发出。
+- **文档** —— `docs/intranet-deployment.md` 覆盖三种交付路径、两种运行方式、CA 挂载、
+  出网、验证清单与排障；两个 README、`.env.example` 与 compose 都指向它。
+
 ## env 出网路径恢复，浏览器 runner 必须自证协议版本
 
 上一轮有两半没闭合：有文档的 `AGENT_EGRESS_*` 路径其实是死的（无行租户被 `deny_all` 覆盖，

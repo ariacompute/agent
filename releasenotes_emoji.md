@@ -1,5 +1,25 @@
 # 发布说明 ✨
 
+## 🏢 内网与气隙部署也能跑 dsh
+
+部署链路有三处默认假设能上公网：沙箱镜像从 apt + PyPI 构建、思考过滤器只信任编译进二进制的 `webpki-roots`、而且没有办法把镜像搬到不能 pull 的现场。企业 CA 签发的网关第一轮就 TLS 失败。现在每一处都变成显式配置或显式交付物，公网默认行为不变。
+
+### 🔐 信任
+
+- 🪪 `DSH_CA_CERT` 是唯一入口：PEM bundle 同时给思考过滤器（叠加在 `webpki-roots` 之上）和 `dsh`（`NODE_EXTRA_CA_CERTS`；沙箱里是每会话上传的 `<DSH_SANDBOX_ROOT>/ca.pem`）。缺失、空、非 PEM 一律启动失败，没有 `NODE_TLS_REJECT_UNAUTHORIZED=0` 这种开关。
+
+### 📦 离线
+
+- 🏗️ `--build-arg DSH_OFFLINE=1` 跳过 apt 与 pip 自升级，从 `vendor/dsh-wheels` 走 `--no-index --find-links`；`Dockerfile.sandbox-base` 预置没有 Debian 源时的 apt 包。`--network=none` 实测构建成功。
+- 🧳 `scripts/offline_bundle.py` 提供 wheels / install-dsh / extract-runtime / collect / verify / load：镜像 + wheel 闭包打成一个 SHA-256 清单，`load` 先校验再 `docker load`，绝不 pull；宿主机模式用同一份 wheel 离线装，没 Python 就解出 Node SEA。
+- 🧬 `--platform` 可重复传（pip 不展开 `manylinux_2_28` → `manylinux2014`），`--python-version` 必须是镜像里的 3.11；`pydantic-core` 同时暴露这两处错配。宿主闭包单独下载。
+- 🚦 过滤器关闭 + `network` 强制 + 网关未放行时，启动打一条可操作的 warn（不失败），修法是 `AGENT_EGRESS_ALLOW` 或租户策略行；过滤器开启时模型流量由控制面发出。
+- 📖 `docs/intranet-deployment.md` 写全三种交付路径、两种运行方式、CA 挂载、出网、验证清单与排障；README、`.env.example` 与 compose 都指向它。
+
+### 🧪 门禁
+
+- ✅ dsh / cloud 单测与 17 条离线包用例全绿，`./scripts/coverage.sh` 仍是 100% included lines；气隙镜像、在线镜像、真实 collect → verify → load 与宿主机安装都实跑过。
+
 ## 🔁 env 出网路径恢复，runner 必须自证协议版本
 
 上一轮有两半没闭合：有文档的 `AGENT_EGRESS_*` 路径是死的（无行租户被 `deny_all` 覆盖），浏览器复查只取决于镜像里的 runner，而它没有任何版本字段、也没有一条测试。这次都补上——镜像构建不进 CI（按需求排除），握手的作用是让旧镜像**大声失败**。

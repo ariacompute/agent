@@ -40,6 +40,19 @@ fn provider_from_env(value: Option<String>) -> String {
         .unwrap_or_else(|| DEFAULT_DSH_PROVIDER.to_string())
 }
 
+/// `DSH_CA_CERT`, with blank values treated as "not configured".
+fn ca_cert_from_env() -> Option<PathBuf> {
+    ca_cert_from_var(std::env::var("DSH_CA_CERT").ok())
+}
+
+/// Normalise the variable's value without touching the process environment, so
+/// the trimming/blank rules are testable in isolation.
+fn ca_cert_from_var(value: Option<String>) -> Option<PathBuf> {
+    value
+        .map(|raw| PathBuf::from(raw.trim()))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
 pub(crate) fn dsh_base_url(base_url: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -87,6 +100,13 @@ pub struct DshConfig {
     /// `skills` tool family and RSI's sink use); tests and non-standard
     /// deployments pin it explicitly.
     pub skills: Option<PathBuf>,
+    /// PEM bundle trusted by the harness (intranet / private-CA gateways).
+    ///
+    /// Host mode forwards it as `NODE_EXTRA_CA_CERTS`; sandbox mode uploads the
+    /// same bytes into the session volume and points the container at
+    /// `<DSH_SANDBOX_ROOT>/ca.pem`. The thinking-filter proxy loads this file
+    /// too, so one knob covers both halves of the model path.
+    pub ca_cert: Option<PathBuf>,
     /// Deployment-owned root the per-session directories are derived from.
     ///
     /// Kept explicitly so `acquire` can re-derive a session's `home`/`cwd`
@@ -118,6 +138,7 @@ impl DshConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             extra_env: Vec::new(),
             skills: None,
+            ca_cert: ca_cert_from_env(),
             session_root: root.to_path_buf(),
             session: session.to_string(),
             sandbox: None,
@@ -196,6 +217,12 @@ impl DshConfig {
         self
     }
 
+    /// Trust an additional PEM bundle (intranet / private-CA gateways).
+    pub fn with_ca_cert(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca_cert = Some(path.into());
+        self
+    }
+
     /// Fail closed on anything dsh would reject only after a 30 s handshake.
     pub fn validate(&self) -> Result<(), CoreError> {
         if !PERMISSION_MODES.contains(&self.permission_mode.as_str()) {
@@ -212,6 +239,14 @@ impl DshConfig {
         }
         if self.model.trim().is_empty() {
             return Err(CoreError::Config("dsh model is empty".into()));
+        }
+        if let Some(ca) = &self.ca_cert {
+            if !ca.is_file() {
+                return Err(CoreError::Config(format!(
+                    "DSH_CA_CERT `{}` is not a file (expected a PEM bundle)",
+                    ca.display()
+                )));
+            }
         }
         if let Some(sandbox) = &self.sandbox {
             if sandbox.image.trim().is_empty() {
@@ -275,6 +310,16 @@ impl DshConfig {
                 std::env::var("PATH").unwrap_or_default(),
             ),
         ];
+        // A host-mode harness reads the operator's PEM directly. Sandboxed runs
+        // use the uploaded copy, so the host path must not leak into a container.
+        if self.sandbox.is_none() {
+            if let Some(ca) = &self.ca_cert {
+                env.push((
+                    "NODE_EXTRA_CA_CERTS".to_string(),
+                    ca.to_string_lossy().to_string(),
+                ));
+            }
+        }
         env.extend(self.extra_env.iter().cloned());
         env
     }
@@ -294,6 +339,16 @@ impl DshConfig {
                 crate::sandbox::CONTAINER_PATH.to_string(),
             ),
         ];
+        // `prepare()` uploads the operator's PEM to this exact path before the
+        // harness starts; the value is a container path, never the host's.
+        if let Some(sandbox) = &self.sandbox {
+            if self.ca_cert.is_some() {
+                env.push((
+                    "NODE_EXTRA_CA_CERTS".to_string(),
+                    crate::sandbox::container_path(&sandbox.root, "ca.pem"),
+                ));
+            }
+        }
         env.extend(self.extra_env.iter().cloned());
         env
     }
@@ -735,6 +790,67 @@ mod tests {
         let (key, home) = env.iter().find(|(key, _)| key == "DSH_HOME").unwrap();
         assert_eq!(key, "DSH_HOME");
         assert_eq!(*home, cfg.home.to_string_lossy());
+    }
+
+    #[test]
+    fn a_host_mode_ca_reaches_the_child_but_not_a_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(
+            &ca,
+            b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let cfg = DshConfig::for_session(Path::new("/srv"), "s1", "m").with_ca_cert(ca.clone());
+        assert_eq!(cfg.ca_cert.as_deref(), Some(ca.as_path()));
+        let env = cfg.child_env();
+        assert!(
+            env.iter().any(|(key, value)| key == "NODE_EXTRA_CA_CERTS"
+                && value == &ca.to_string_lossy().to_string()),
+            "{env:?}"
+        );
+        assert!(!cfg
+            .container_env()
+            .iter()
+            .any(|(key, _)| key == "NODE_EXTRA_CA_CERTS"));
+        cfg.validate().expect("the PEM exists");
+    }
+
+    #[test]
+    fn a_sandboxed_ca_is_advertised_at_the_uploaded_container_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, b"pem").unwrap();
+        let cfg = sandboxed_cfg().with_ca_cert(ca);
+        let env = cfg.container_env();
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "NODE_EXTRA_CA_CERTS"
+                    && value == "/aria/session/ca.pem"),
+            "{env:?}"
+        );
+        assert!(!cfg
+            .child_env()
+            .iter()
+            .any(|(key, _)| key == "NODE_EXTRA_CA_CERTS"));
+    }
+
+    #[test]
+    fn a_missing_ca_is_rejected_before_the_handshake() {
+        let cfg = DshConfig::for_session(Path::new("/srv"), "s1", "m")
+            .with_ca_cert("/nonexistent/intranet-ca.pem");
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("DSH_CA_CERT"), "{err}");
+    }
+
+    #[test]
+    fn a_ca_path_is_trimmed_and_blank_is_unset() {
+        assert_eq!(
+            ca_cert_from_var(Some("  /etc/aria/ca.pem ".into())).as_deref(),
+            Some(Path::new("/etc/aria/ca.pem"))
+        );
+        assert!(ca_cert_from_var(Some("   ".into())).is_none());
+        assert!(ca_cert_from_var(None).is_none());
     }
 
     #[test]

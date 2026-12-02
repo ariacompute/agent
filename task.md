@@ -1312,6 +1312,52 @@ deployment itself still needs to be read in the Portal
 report; if it was rejected, drop it and publish a new patch tag — Central
 versions are immutable.
 
+## Intranet / air-gapped dsh deployment
+
+Goal: run the default `dsh` harness on a host without public internet, in both
+`DSH_SANDBOX=1` and `DSH_SANDBOX=0` modes, without changing public defaults.
+Plan: `docs/intranet-deployment.md` (canonical), requirements §13.
+
+1. **Trust chain.** `DshConfig.ca_cert` reads `DSH_CA_CERT`; `validate()` rejects
+   a non-file; host mode exports `NODE_EXTRA_CA_CERTS` at the original path,
+   sandbox mode at `<DSH_SANDBOX_ROOT>/ca.pem`. `sandbox::ca_bundle_tar` packages
+   the single `ca.pem` (mode 0644) and `prepare()` uploads it after `mkdir`.
+   `thinking_proxy::start_with_ca` / `start_on_with_ca` add the bundle's roots to
+   `reqwest` above `webpki-roots`; an empty PEM list is a `CoreError::Config`.
+   `main.rs` checks the file at boot and passes it to the filter.
+   `crates/aria-agent-dsh/tests/fixtures/test-ca.pem` is a throwaway self-signed
+   CA used by the tests (no key material is shipped for a real deployment).
+2. **Offline image.** `Dockerfile` gained `DSH_BASE_IMAGE`, `DSH_OFFLINE`,
+   `PIP_TRUSTED_HOST`, `PIP_CERT`; the sandbox and cloud runtime stages install
+   from `vendor/dsh-wheels` with `--no-index`, and skip apt when offline.
+   `Dockerfile.sandbox-base` provides the apt-only base. `just` recipes:
+   `sandbox-base-image`, `sandbox-image-offline`, `offline-wheels`,
+   `offline-bundle`, `offline-verify`, `offline-load`, `dsh-install-offline`.
+3. **Bundle.** `scripts/offline_bundle.py` implements `wheels`, `install-dsh`,
+   `extract-runtime`, `collect`, `verify`, `load`; `tests/test_offline_bundle.py`
+   covers 17 normal/failure paths with an injected runner, plus a static guard on
+   the Dockerfile's offline arguments. `--platform` is repeatable because pip
+   does not expand `manylinux_2_28` into older tags, and `--python-version` must
+   match the sandbox image's 3.11 (the host closure is a separate directory).
+   CI's `sdk` job now runs the suite.
+4. **Egress hint.** `dsh_sandbox::gateway_egress_warning` returns a message only
+   for sandboxed + filter-disabled + `Enforcement::Network` + uncovered host;
+   the harness factory logs it.
+
+Verified locally:
+`cargo test -p aria-agent-dsh --lib` **139 passed**;
+`cargo test -p aria-agent-cloud --lib` **333 passed**;
+`python3 -m unittest discover -s tests -p 'test_offline_bundle.py'` **17/17**;
+`./scripts/coverage.sh` **100.00%** included lines (38746/38746).
+The air-gapped build (`--network=none --build-arg DSH_OFFLINE=1` from the
+pre-built base) succeeded, as did the online mirror path (`just sandbox-image`),
+and `dsh --version` inside the image prints `0.2.2-rc.2`. A real `collect` of
+the two dsh images → `verify` → `load` restored a deliberately deleted
+`aria-dsh-sandbox-base`. `install-dsh` (host Python closure) and
+`extract-runtime` both ran `dsh --version` with an explicit `DSH_HOME`. The
+default 7-image `collect` still needs the remaining images pulled on a connected
+host; the unit tests only fake that command.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

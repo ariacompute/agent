@@ -23,6 +23,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use agent_core::CoreError;
@@ -237,18 +238,50 @@ fn model_err<E: std::fmt::Display>(context: &'static str) -> impl FnOnce(E) -> C
 }
 
 /// Build the client used for upstream calls. `rustls-tls` uses the compiled-in
-/// webpki-roots 1.0.10+ store, never the system CA bundle (eMudhra/emSign CA
-/// compromise, 2026-10).
-fn build_client() -> Result<Client, CoreError> {
+/// webpki-roots 1.0.10+ store (eMudhra/emSign CA compromise, 2026-10).
+///
+/// An intranet gateway is usually signed by a private CA, so an explicitly
+/// configured PEM bundle is **added** to that store rather than replacing it.
+/// The egress proxy deliberately has no TLS interception; this is the only
+/// place the model path needs to trust a non-public root.
+fn build_client_with_ca(ca: Option<&Path>) -> Result<Client, CoreError> {
+    let roots = load_ca(ca)?;
     build_client_with(|| {
-        Client::builder()
+        let mut builder = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .build()
+            .read_timeout(READ_TIMEOUT);
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+        builder.build()
     })
 }
 
-/// Seam for [`build_client`]: the TLS backend cannot be made to fail on demand.
+/// Read a PEM bundle, if one was configured. Missing files and unparsable
+/// bundles are configuration errors: a silently ignored CA would surface as an
+/// opaque TLS failure on the first turn.
+fn load_ca(ca: Option<&Path>) -> Result<Vec<reqwest::Certificate>, CoreError> {
+    let Some(path) = ca else {
+        return Ok(Vec::new());
+    };
+    let pem = std::fs::read(path).map_err(config_err(
+        "cannot read DSH_CA_CERT (expected a PEM bundle)",
+    ))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(config_err(
+        "cannot parse DSH_CA_CERT (expected a PEM bundle)",
+    ))?;
+    if certs.is_empty() {
+        // `from_pem_bundle` accepts a file with no PEM blocks as an empty list;
+        // silently trusting nothing would surface as an opaque TLS failure later.
+        return Err(CoreError::Config(format!(
+            "DSH_CA_CERT `{}` contains no certificates (expected a PEM bundle)",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+/// Seam for [`build_client_with_ca`]: the TLS backend cannot be made to fail on demand.
 fn build_client_with<B, E>(build: B) -> Result<Client, CoreError>
 where
     B: FnOnce() -> Result<Client, E>,
@@ -291,7 +324,12 @@ impl ThinkingFilterProxy {
     /// Bind an ephemeral loopback port and start the accept loop. A failure to
     /// bind or build the TLS client is a hard error (fail closed).
     pub async fn start(upstream_root: &str) -> Result<Self, CoreError> {
-        Self::start_with(upstream_root, || TcpListener::bind("127.0.0.1:0")).await
+        Self::start_with(upstream_root, None, || TcpListener::bind("127.0.0.1:0")).await
+    }
+
+    /// [`Self::start`] with an explicit trust bundle for the upstream gateway.
+    pub async fn start_with_ca(upstream_root: &str, ca: Option<&Path>) -> Result<Self, CoreError> {
+        Self::start_with(upstream_root, ca, || TcpListener::bind("127.0.0.1:0")).await
     }
 
     /// Bind at an explicit address.
@@ -302,11 +340,24 @@ impl ThinkingFilterProxy {
     /// `DSH_THINKING_FILTER_URL` — the bound address and the advertised one are
     /// deliberately separate facts.
     pub async fn start_on(upstream_root: &str, addr: SocketAddr) -> Result<Self, CoreError> {
-        Self::start_with(upstream_root, || TcpListener::bind(addr)).await
+        Self::start_with(upstream_root, None, || TcpListener::bind(addr)).await
+    }
+
+    /// [`Self::start_on`] with an explicit trust bundle for the upstream gateway.
+    pub async fn start_on_with_ca(
+        upstream_root: &str,
+        addr: SocketAddr,
+        ca: Option<&Path>,
+    ) -> Result<Self, CoreError> {
+        Self::start_with(upstream_root, ca, || TcpListener::bind(addr)).await
     }
 
     /// `bind` is a seam so tests can exercise the binding and address failures.
-    async fn start_with<L, B, F>(upstream_root: &str, bind: B) -> Result<Self, CoreError>
+    async fn start_with<L, B, F>(
+        upstream_root: &str,
+        ca: Option<&Path>,
+        bind: B,
+    ) -> Result<Self, CoreError>
     where
         L: ProxyListener,
         B: FnOnce() -> F,
@@ -318,7 +369,7 @@ impl ThinkingFilterProxy {
                 "thinking filter proxy: empty upstream root".into(),
             ));
         }
-        let client = build_client()?;
+        let client = build_client_with_ca(ca)?;
         let listener = bind()
             .await
             .map_err(config_err("cannot bind thinking filter proxy"))?;
@@ -1185,7 +1236,7 @@ mod tests {
         client.write_all(request).await.expect("write request");
         client.shutdown().await.expect("shutdown");
         let base = dsh_base_url(&format!("http://{upstream}"));
-        let http = build_client().expect("client");
+        let http = build_client_with_ca(None).expect("client");
         handle_connection(&mut server, &http, &base).await?;
         drop(server);
         let mut response = String::new();
@@ -1534,7 +1585,7 @@ mod tests {
     async fn proxy_reads_a_body_that_arrives_after_the_head() {
         let (upstream, captured) = spawn_upstream(UpstreamReply::Json("{}".into())).await;
         let base = dsh_base_url(&format!("http://{upstream}"));
-        let http = build_client().expect("client");
+        let http = build_client_with_ca(None).expect("client");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(async move { handle_connection(&mut server, &http, &base).await });
         client
@@ -1575,6 +1626,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_on_with_ca_binds_the_requested_address() {
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test-ca.pem");
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let proxy =
+            ThinkingFilterProxy::start_on_with_ca("https://gateway.example", addr, Some(&ca))
+                .await
+                .expect("proxy with the private root");
+        assert!(
+            proxy.local_base_url().starts_with("http://127.0.0.1:"),
+            "{}",
+            proxy.local_base_url()
+        );
+    }
+
+    #[tokio::test]
     async fn start_on_reports_a_bind_failure() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = listener.local_addr().unwrap();
@@ -1590,7 +1656,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_reports_a_bind_failure() {
-        let err = ThinkingFilterProxy::start_with("https://gateway.example", || async {
+        let err = ThinkingFilterProxy::start_with("https://gateway.example", None, || async {
             Err::<AcceptFailingListener, _>(io::Error::other("address in use"))
         })
         .await
@@ -1604,7 +1670,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_reports_an_address_failure() {
-        let err = ThinkingFilterProxy::start_with("https://gateway.example", || async {
+        let err = ThinkingFilterProxy::start_with("https://gateway.example", None, || async {
             Ok(AddressFailingListener)
         })
         .await
@@ -1617,7 +1683,7 @@ mod tests {
 
     #[tokio::test]
     async fn accept_failures_end_the_accept_loop() {
-        let proxy = ThinkingFilterProxy::start_with("https://gateway.example", || async {
+        let proxy = ThinkingFilterProxy::start_with("https://gateway.example", None, || async {
             Ok(AcceptFailingListener)
         })
         .await
@@ -1635,6 +1701,38 @@ mod tests {
             err.to_string().contains("cannot build proxy TLS client"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_configured_pem_bundle_is_added_to_the_client() {
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test-ca.pem");
+        let certs = load_ca(Some(&ca)).expect("valid PEM");
+        assert_eq!(certs.len(), 1);
+        build_client_with_ca(Some(&ca)).expect("client with the private root");
+        assert!(load_ca(None).expect("no CA configured").is_empty());
+    }
+
+    #[test]
+    fn a_missing_or_malformed_pem_bundle_is_a_config_error() {
+        let err = load_ca(Some(Path::new("/nonexistent/intranet-ca.pem"))).expect_err("missing");
+        assert!(err.to_string().contains("DSH_CA_CERT"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.pem");
+        std::fs::write(&bad, b"not a certificate").unwrap();
+        let err = load_ca(Some(&bad)).expect_err("malformed");
+        assert!(err.to_string().contains("DSH_CA_CERT"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn start_with_ca_fails_before_binding_on_a_bad_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.pem");
+        std::fs::write(&bad, b"not a certificate").unwrap();
+        let err = ThinkingFilterProxy::start_with_ca("https://gateway.example", Some(&bad))
+            .await
+            .expect_err("bad CA");
+        assert!(err.to_string().contains("DSH_CA_CERT"), "{err}");
     }
 
     #[tokio::test]
@@ -1745,7 +1843,7 @@ mod tests {
             b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec(),
         ))
         .await;
-        let http = build_client().expect("client");
+        let http = build_client_with_ca(None).expect("client");
         let response = http
             .get(format!("http://{upstream}/anthropic/v1/messages"))
             .send()

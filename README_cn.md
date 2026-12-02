@@ -258,6 +258,7 @@ cp .env.example .env
 | `DSH_SANDBOX_CPUS` / `DSH_SANDBOX_MEMORY` / `DSH_SANDBOX_PIDS` | `1.0` / `1g` / `512` | harness 容器的资源预算，与 `SANDBOX_*` 相互独立——dsh 比一条 shell 命令重得多。 |
 | `DSH_SANDBOX_USER` / `DSH_SANDBOX_HARDEN` | `10001:10001` / `1` | 镜像内的非 root 用户，以及丢弃全部 capability + `no-new-privileges`。user 留空表示沿用镜像自带用户。 |
 | `DSH_THINKING_FILTER_BIND` / `DSH_THINKING_FILTER_URL` | `127.0.0.1:0` / _（空）_ | 过滤器的监听地址，以及**容器**实际拨号的地址。容器里的 `127.0.0.1` 就是它自己，所以「沙箱 + 过滤器开启」必须两者都设（例如 `0.0.0.0:8787` 与 `http://172.17.0.1:8787`），否则启动失败。 |
+| `DSH_CA_CERT` | _（空）_ | 额外根证书 PEM **bundle** 的路径。它叠加到思考过滤器的 TLS 根（`webpki-roots` 之上），并以 `NODE_EXTRA_CA_CERTS` 传给 `dsh`；沙箱模式下每个会话会把该文件上传到 `<DSH_SANDBOX_ROOT>/ca.pem`。网关由私有 CA 签发时必须设置；文件缺失或为空启动即失败。见 `docs/intranet-deployment.md`。 |
 | `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` / `GATEWAY_MODEL` | `https://gateway.ariacompute.com` / `your-api-key`（占位） / `ariacompute/ariamodel` | **两种运行时（`dsh` 与 `native`）共用**的模型网关配置。该值是网关根地址；`native` 追加 `/v1/chat/completions`，`dsh` 追加 `/anthropic/v1/messages`。不再回退 `OPENAI_*`。`dsh` 通过子进程白名单接收这些值。仅 stub/离线可留空。 |
 | `AGENT_CLOUD_API_KEY` | `your-api-key`（占位） | 引导/管理员密钥。设置后作为 Admin principal（以 `Authorization: Bearer <key>` 或 `ApiKey <key>` 携带）；管理员可经 `POST /v1/api-keys` 发放租户密钥。无有效密钥的请求返回 `401`。模板里是占位值，务必替换；留空则为开放模式（`default` 租户）。 |
 | `API_KEY_CACHE_TTL_SEC` | `60` | API key 解析结果的缓存时间（秒）。 |
@@ -434,6 +435,28 @@ echo "DOCKER_GID set to $DOCKER_GID"
 | 卷 | 存储后端 | 用途 |
 |----|----------|------|
 | `pgdata` | Postgres（pgvector） | `agents` / `runs` 元数据 **与** `context_fragments`（上下文记忆）。 |
+
+### 7. 内网 / 气隙部署
+
+内网部署不需要改代码，但有三处默认值假设你能访问公网：沙箱镜像从 apt + PyPI
+构建、思考过滤器只信任 `webpki-roots`、出网默认 `deny_all`。
+
+* **沙箱镜像**——用镜像源在线构建（`--build-arg APT_MIRROR=…`、
+  `PIP_INDEX_URL=…`、`PIP_TRUSTED_HOST=…`），或先构建一次
+  `Dockerfile.sandbox-base`，再用本地 wheel：
+  `--build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`。
+* **私有 CA**——把 PEM bundle 挂进 `cloud` 容器并设置 `DSH_CA_CERT`。它同时作用于
+  过滤器和 `dsh` 子进程；不提供 `NODE_TLS_REJECT_UNAUTHORIZED=0` 这种开关。
+* **交付包**——`just offline-bundle` 收集全部默认镜像与沙箱镜像所需的 wheel 闭包；
+  `just offline-verify` 校验 SHA-256，`just offline-load` 用 `docker load` 恢复
+  （绝不 pull）。宿主机模式（`DSH_SANDBOX=0`）用 `just offline-wheels-host` 与
+  `just dsh-install-offline`，因为镜像里的 Python 3.11 与宿主解释器需要不同的
+  wheel。
+* **出网**——过滤器开启时模型流量由控制面发出；`DSH_THINKING_FILTER=disable`
+  时需把网关主机加入 `AGENT_EGRESS_ALLOW`。
+
+完整命令、气隙构建、验证清单与排障见
+**[`docs/intranet-deployment.md`](docs/intranet-deployment.md)**。
 
 <div align="right">
 
@@ -1395,6 +1418,12 @@ docker compose up
 | [递归自我改进](./docs/adr/0026-recursive-self-improvement.md) | 账本诊断、确定性提案、重放验证、带版本号的手册、有回执的真实重跑 |
 | [dsh 沙箱运行时](./docs/adr/0027-dsh-sandbox-runtime.md) | 容器化 harness：keep-alive + attach exec、命名卷会话工作区、失败即失败的 preflight |
 | [A2A 服务端](./docs/adr/0028-a2a-server.md) | 云端作为 A2A 远端 agent：公开卡、JSON-RPC、SSE 重放、取消时驱逐运行时 |
+
+运维指南位于 [`docs/`](./docs)：
+
+| 指南 | 覆盖内容 |
+|---|---|
+| [内网 / 气隙部署](./docs/intranet-deployment.md) | 离线沙箱镜像、私有 CA、交付包、出网与验证 |
 
 <div align="right">
 

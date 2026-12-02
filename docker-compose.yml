@@ -103,6 +103,11 @@ services:
       # process's 127.0.0.1, so binding + advertising are separate settings.
       DSH_THINKING_FILTER_BIND: ${DSH_THINKING_FILTER_BIND:-127.0.0.1:0}
       DSH_THINKING_FILTER_URL: ${DSH_THINKING_FILTER_URL:-}
+      # Extra TLS roots for a private-CA HTTPS gateway (a PEM bundle). The same
+      # file feeds the thinking filter and the dsh child. With compose, mount
+      # the PEM into this container (see the commented volume below) and set the
+      # container path here, e.g. DSH_CA_CERT=/etc/aria/ca.pem
+      DSH_CA_CERT: ${DSH_CA_CERT:-}
       # Sandboxed dsh runtime (ADR-0027). The harness runs inside a container on
       # the governed network; its workspace and DSH_HOME live on a per-session
       # named volume that the daemon owns (this service is Docker-out-of-Docker,
@@ -143,6 +148,8 @@ services:
     # line out (and the `DOCKER_GID` build arg is then unused).
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      # Private-CA gateway: uncomment together with DSH_CA_CERT above.
+      # - ./certs/intranet-ca.pem:/etc/aria/ca.pem:ro
     # Direct access to the cloud API (debug / when nginx is not needed).
     ports:
       - "${CLOUD_PORT:-3000}:3000"

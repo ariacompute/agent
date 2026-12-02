@@ -1,5 +1,46 @@
 # Release notes
 
+## dsh runs on an intranet or air-gapped host
+
+The deployment assumed public internet in three places: the sandbox image was
+built from apt + PyPI, the thinking filter trusted only the compiled-in
+`webpki-roots`, and there was no way to deliver the image set to a site that
+cannot pull. A gateway signed by a corporate CA failed on the first turn. Each
+assumption is now an explicit setting or an explicit artifact, and the public
+deployment defaults are unchanged.
+
+### Highlights
+
+- **One CA input** — `DSH_CA_CERT` takes a PEM bundle and feeds both halves: the
+  thinking filter adds its roots above `webpki-roots`, and `dsh` receives
+  `NODE_EXTRA_CA_CERTS` (the host path, or `<DSH_SANDBOX_ROOT>/ca.pem` uploaded
+  once per session). A missing, empty or non-PEM file fails boot; there is no
+  `NODE_TLS_REJECT_UNAUTHORIZED=0` switch.
+- **The sandbox image builds without a network** — `--build-arg DSH_OFFLINE=1`
+  skips apt and pip's self-upgrade and installs from `vendor/dsh-wheels` with
+  `--no-index --find-links`; `Dockerfile.sandbox-base` carries the apt packages
+  for a site with no Debian mirror. A `--network=none` build was verified end to
+  end.
+- **One bundle, or a venv** — `scripts/offline_bundle.py` (wheels /
+  install-dsh / extract-runtime / collect / verify / load) packages the images
+  and the wheel closure with a SHA-256 manifest; `load` verifies and
+  `docker load`s, never pulls. Host mode (`DSH_SANDBOX=0`) installs strictly
+  from the same wheels, or extracts the Node SEA binary when the target has no
+  Python.
+- **The ABI is part of the contract** — `--platform` is repeatable because pip
+  does not expand `manylinux_2_28` into `manylinux2014`, and `--python-version`
+  must name the image's 3.11; `pydantic-core` is the dependency that exposes
+  both mismatches. The host closure is downloaded separately from the image
+  closure.
+- **Egress advice instead of a silent refusal** — with the filter disabled a
+  sandboxed dsh dials the gateway itself, so boot warns (without failing) when
+  `network` enforcement does not cover that host; the fix is
+  `AGENT_EGRESS_ALLOW` or a tenant row. With the filter enabled the model call
+  leaves from the control plane.
+- **Docs** — `docs/intranet-deployment.md` covers the three delivery paths, both
+  runtime modes, the CA mount, egress, a verification checklist and
+  troubleshooting; both READMEs, `.env.example` and compose point at it.
+
 ## The env egress path works again, and the browser runner must prove its protocol
 
 Two halves of the previous round were still open. The documented `AGENT_EGRESS_*` path was
