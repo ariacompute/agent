@@ -515,6 +515,10 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   imagetools`). Local Docker/Compose/`just` use the same names, so a pulled image
   needs no rename: `:latest` for the first three, `:local` for the egress
   sidecar (`EGRESS_PROXY_IMAGE`) and for `offline_bundle.py`'s default set.
+  `tests/conventions.rs` (`the_image_names_are_the_published_agent_names`) pins
+  the four names across the workflow's two matrices, compose, `justfile`,
+  `.env.example` and `offline_bundle.py`, and rejects the old unprefixed
+  references; `tests/test_offline_bundle.py` pins `DEFAULT_IMAGES`.
   `images` needs `build` and no step is `continue-on-error`, so a broken image
   fails the release. Secrets:
   `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`, `QUAY_USERNAME` / `QUAY_TOKEN`,

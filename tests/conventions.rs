@@ -315,6 +315,99 @@ fn the_egress_image_copies_every_workspace_member() {
     assert!(seen > 0, "the workspace member reader is broken");
 }
 
+/// The four images have exactly one name. A release publishes
+/// `ariacompute/agent-*`; the local recipes, compose, `.env.example`, the cloud's
+/// default and the offline bundle must use that same reference. When they drift,
+/// a pulled image is invisible to compose (or `collect` saves an image nothing
+/// runs) and the failure only shows up at boot on a fresh host.
+#[test]
+fn the_image_names_are_the_published_agent_names() {
+    use aria_agent_cloud::dsh_sandbox::DEFAULT_IMAGE;
+
+    let cloud = "ariacompute/agent-cloud";
+    let sandbox = DEFAULT_IMAGE;
+    let base = "ariacompute/agent-dsh-sandbox-base:latest";
+    let egress = "ariacompute/agent-egress-proxy:local";
+
+    assert_eq!(
+        sandbox, "ariacompute/agent-dsh-sandbox:latest",
+        "the cloud's `DSH_SANDBOX_IMAGE` default must be the published sandbox name"
+    );
+
+    let env = read(".env.example");
+    let compose = read("docker-compose.yml");
+    let justfile = read("justfile");
+    let bundle = read("scripts/offline_bundle.py");
+
+    let cases = [
+        (".env.example", env.as_str(), vec![sandbox, egress]),
+        (
+            "docker-compose.yml",
+            compose.as_str(),
+            vec![cloud, sandbox, egress],
+        ),
+        ("justfile", justfile.as_str(), vec![sandbox, base, egress]),
+        (
+            "scripts/offline_bundle.py",
+            bundle.as_str(),
+            vec![cloud, sandbox, base, egress],
+        ),
+    ];
+    for (file, body, references) in cases {
+        for reference in references {
+            assert!(
+                reference.starts_with("ariacompute/agent-"),
+                "`{reference}` in {file} is not under the published `ariacompute/agent-` prefix"
+            );
+            assert!(
+                body.contains(reference),
+                "`{reference}` is missing from {file}: the local and published image \
+                 names must stay identical"
+            );
+        }
+    }
+
+    // The release workflow is the other side of the contract: one `images`
+    // matrix row per image and the same four in the merge matrix.
+    let release = read(".github/workflows/release.yml");
+    for name in [
+        "agent-cloud",
+        "agent-dsh-sandbox",
+        "agent-dsh-sandbox-base",
+        "agent-egress-proxy",
+    ] {
+        assert!(
+            release.contains(&format!("- repository: {name}")),
+            "`{name}` has no `images` matrix row in release.yml"
+        );
+        assert!(
+            release.contains(&format!("          - {name}")),
+            "`{name}` has no `images-merge` row in release.yml"
+        );
+    }
+
+    // A rename applied to only one side leaves the old reference behind.
+    for stale in [
+        "aria-dsh-sandbox:latest",
+        "aria-dsh-sandbox-base:latest",
+        "aria-egress-proxy:local",
+        "image: aria-agent-cloud",
+        "-t aria-agent-cloud",
+    ] {
+        for (file, body) in [
+            (".env.example", env.as_str()),
+            ("docker-compose.yml", compose.as_str()),
+            ("justfile", justfile.as_str()),
+            ("scripts/offline_bundle.py", bundle.as_str()),
+        ] {
+            assert!(
+                !body.contains(stale),
+                "`{stale}` still appears in {file}: use the `ariacompute/agent-*` name"
+            );
+        }
+    }
+}
+
 /// Prefixes that mark a string literal as a server-deployment knob. Test seams
 /// (`ARIA_TEST_*`, `ARIA_MEMO_BIN`, `ARIA_E2E_DOCKER`, …), child-process
 /// variables (`DSH_HOME`, `PATH`) and OS variables (`HOME`, `XDG_RUNTIME_DIR`)

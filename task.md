@@ -1411,11 +1411,18 @@ The `ariacompute/agent-*` rename covers the published names and everything that
 builds or references them locally: the `just` image recipes, `docker-compose.yml`
 defaults, the cloud's `DEFAULT_IMAGE`, the dsh/sandbox test literals,
 `offline_bundle.py`'s default set and the docs. Only the egress sidecar keeps a
-`:local` tag, so pulling `:latest` for it needs one `docker tag`. Verified:
-`cargo test --workspace` **1489 passed**; `cargo clippy --workspace --all-targets
--- -D warnings`; `cargo fmt --all -- --check`; `./scripts/coverage.sh`
+`:local` tag, so pulling `:latest` for it needs one `docker tag`. Two guards pin
+the contract: `tests/conventions.rs`
+(`the_image_names_are_the_published_agent_names`) ties the four names across
+`release.yml` (both matrices), compose, `justfile`, `.env.example` and
+`offline_bundle.py` — including the cloud's `DEFAULT_IMAGE` — and rejects the old
+unprefixed references; `tests/test_offline_bundle.py`
+(`test_default_images_are_the_published_agent_images`) asserts the agent entries
+of `DEFAULT_IMAGES` and that third-party images keep their upstream names.
+Verified: `cargo test --workspace` **1490 passed**; `cargo clippy --workspace
+--all-targets -- -D warnings`; `cargo fmt --all -- --check`; `./scripts/coverage.sh`
 **100.00%** included lines (38763/38763); `python3 -m unittest discover -s tests
--p 'test_offline_bundle.py'` **17/17**; `docker compose config` expands to the
+-p 'test_offline_bundle.py'` **18/18**; `docker compose config` expands to the
 new names and `just -n` prints them for the three image recipes.
 
 ## Open follow-ups

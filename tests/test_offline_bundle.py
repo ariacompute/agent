@@ -210,6 +210,26 @@ class OfflineBundleTest(unittest.TestCase):
             with self.assertRaisesRegex(bundle.BundleError, "escapes"):
                 bundle.extract_runtime(wheels, Path(tmp) / "out2")
 
+    def test_default_images_are_the_published_agent_images(self) -> None:
+        agent = [
+            image
+            for image in bundle.DEFAULT_IMAGES
+            if image.startswith("ariacompute/agent-")
+        ]
+        self.assertEqual(
+            agent,
+            [
+                "ariacompute/agent-cloud",
+                "ariacompute/agent-dsh-sandbox:latest",
+                "ariacompute/agent-dsh-sandbox-base:latest",
+                "ariacompute/agent-egress-proxy:local",
+            ],
+        )
+        # Third-party dependencies keep their upstream names.
+        self.assertIn("pgvector/pgvector:pg16", bundle.DEFAULT_IMAGES)
+        self.assertIn("nginx:stable-alpine", bundle.DEFAULT_IMAGES)
+        self.assertIn("alpine:latest", bundle.DEFAULT_IMAGES)
+
     def test_collect_requires_every_image_and_writes_the_manifest(self) -> None:
         import tempfile
 
