@@ -236,6 +236,13 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY tests ./tests
+# `store/pg.rs` embeds the orchestration DDL with `include_str!`, which rustc
+# resolves against the source file at **compile** time. The files are in git but
+# not in the image unless they are copied, and the failure only surfaces in the
+# container build: "couldn't read .../migrations/0006_scheduled_jobs.sql".
+# `tests/conventions.rs` (the_cloud_image_copies_every_compile_time_file) derives
+# this list from every `include_str!` / `include_bytes!` under `crates/`.
+COPY migrations ./migrations
 
 # Build just the cloud binary (pulls in its deps only) in release mode.
 # `--features web` is explicit even though the crate defaults to it: the shipped

@@ -555,7 +555,14 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   copies a hand-picked member list: `tests/conventions.rs`
   (`the_egress_image_copies_every_workspace_member`) derives the members from
   `Cargo.toml` and fails unless each has a `COPY <member> <member>` — cargo
-  loads every member manifest even when the crate compiles none of them.
+  loads every member manifest even when the crate compiles none of them. The
+  cloud Dockerfile has the same hazard for **data** files: `store/pg.rs` embeds
+  `migrations/*.sql` with `include_str!`, so the builder stage copies
+  `migrations` too and `tests/conventions.rs`
+  (`the_cloud_image_copies_every_compile_time_file`) derives every
+  `include_str!` / `include_bytes!` path under `crates/` and requires a
+  `COPY <top> ./<top>` for each. Local builds cannot catch this — the file is in
+  git, only the container is missing it.
 
 Windows build (release matrix `windows-x86_64`, plus the CI `test` matrix): a
 previous release failure was caused by unused-variable warnings in

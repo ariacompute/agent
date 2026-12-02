@@ -194,6 +194,14 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   instead of publishing silently. Secrets: `DOCKERHUB_USERNAME` /
   `DOCKERHUB_TOKEN`, `QUAY_USERNAME` / `QUAY_TOKEN`, and `ARIACOMPUTE_TOKEN`
   with `packages:write` for GHCR.
+* **The cloud image carries every compile-time read.** Its builder stage copies
+  `crates`, `tests` and `migrations`; `store/pg.rs` embeds the orchestration DDL
+  with `include_str!`, which rustc resolves against the source file at compile
+  time — a directory present in git but absent from the image fails only inside
+  the container build. `tests/conventions.rs`
+  (`the_cloud_image_copies_every_compile_time_file`) derives the list from every
+  `include_str!` / `include_bytes!` under `crates/` and requires a matching
+  `COPY <top> ./<top>` in `Dockerfile`.
 * **The six browser images are published by the same workflow**, because
   `BrowserCatalog` names them as its defaults: `ariacompute/agent-browser-`
   `{chromium,camoufox,lightpanda,obscura,servo,gosub}:latest`, built from

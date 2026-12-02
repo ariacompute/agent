@@ -15,7 +15,7 @@
 //! means updating the readers below.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -299,6 +299,98 @@ fn the_cloud_binary_ships_the_web_tool_family() {
     assert!(
         cloud_build.contains("--features web"),
         "the cloud image build must pass `--features web` explicitly: {cloud_build}"
+    );
+}
+
+/// The literal of every `include_str!("…")` / `include_bytes!("…")`.
+fn include_targets(source: &str) -> Vec<&str> {
+    let mut targets = Vec::new();
+    for marker in ["include_str!(\"", "include_bytes!(\""] {
+        let mut rest = source;
+        while let Some(offset) = rest.find(marker) {
+            rest = &rest[offset + marker.len()..];
+            let Some(end) = rest.find('"') else { break };
+            targets.push(&rest[..end]);
+            rest = &rest[end + 1..];
+        }
+    }
+    targets
+}
+
+/// Collapse `.` / `..` so `a/b/../../c` and `c` compare equal.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The cloud image copies a **partial** build context, but `include_str!` is
+/// resolved by rustc at compile time: `store/pg.rs` embeds `migrations/*.sql`,
+/// which were in git and absent from the image, so `Image agent-cloud` failed
+/// with `couldn't read .../migrations/0006_scheduled_jobs.sql` while every local
+/// build stayed green. Derive both sides — every compile-time read under
+/// `crates/` must resolve to a real file, and its top-level directory must be
+/// copied into the builder stage.
+#[test]
+fn the_cloud_image_copies_every_compile_time_file() {
+    let root = repo();
+    let dockerfile = read("Dockerfile");
+    let sources = rust_sources(&root.join("crates"));
+
+    let mut seen = 0;
+    for source in &sources {
+        let text = std::fs::read_to_string(source)
+            .unwrap_or_else(|e| panic!("{} is unreadable: {e}", source.display()));
+        let mut base = source
+            .strip_prefix(&root)
+            .unwrap_or_else(|_| panic!("{} is outside the repository", source.display()))
+            .to_path_buf();
+        base.pop();
+        for target in include_targets(&text) {
+            let resolved = normalize(&base.join(target));
+            assert!(
+                root.join(&resolved).is_file(),
+                "{} reads `{target}` at compile time, but that path does not resolve \
+                 to a file: `cargo build` would fail with `couldn't read`",
+                source.display()
+            );
+            let top = resolved
+                .components()
+                .find_map(|component| match component {
+                    Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .expect("an include path with no first component");
+            assert!(
+                dockerfile.contains(&format!("COPY {top} ./{top}")),
+                "{} embeds `{target}` at compile time, but the cloud image has no \
+                 `COPY {top} ./{top}`: the release build fails with `couldn't read` \
+                 while local builds pass. Add it to Dockerfile's builder stage.",
+                source.display()
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "the include_str reader is broken");
+    assert_eq!(
+        include_targets("include_str!(\"a\"); include_bytes!(\"b\")"),
+        ["a", "b"],
+        "the include reader takes both macros"
+    );
+    assert_eq!(
+        normalize(Path::new(
+            "crates/a/src/store/../../../../migrations/0006_scheduled_jobs.sql"
+        )),
+        PathBuf::from("migrations/0006_scheduled_jobs.sql"),
+        "`..` is collapsed before the top-level directory is read"
     );
 }
 

@@ -1544,6 +1544,39 @@ updated in the same round: `README.md` / `README_cn.md` (published browser image
 `docs/intranet-deployment.md` (pull list, known limits, boot-time PEM) and
 `.env.example`.
 
+## Post-v1.15.0 fix: the cloud image did not copy `migrations/`
+
+The `Image agent-cloud` job failed at `cargo build -p aria-agent-cloud --release
+--features web` in every arch:
+
+```
+error: couldn't read `crates/aria-agent-cloud/src/store/../../../../migrations/0006_scheduled_jobs.sql`: No such file or directory
+```
+
+`store/pg.rs` embeds `0006_scheduled_jobs.sql`, `0007_agent_teams.sql`,
+`0008_session_titles.sql` and `0010_a2a_tasks.sql` with `include_str!` so a
+Postgres boot creates the orchestration tables it implements. `include_str!` is
+resolved by rustc at **compile** time, but the builder stage copied only
+`Cargo.toml` / `Cargo.lock` / `crates` / `tests`. Every local and CI `cargo test`
+passed because the files are in git; only the image's partial context lacked
+them, which is why no earlier gate saw it.
+
+`Dockerfile` now adds `COPY migrations ./migrations`, and `tests/conventions.rs`
+gains `the_cloud_image_copies_every_compile_time_file`: it walks every `.rs` under
+`crates/`, extracts each `include_str!` / `include_bytes!` literal, resolves it
+against that file's directory (collapsing `.` / `..`), asserts the target is a
+real file, and requires a `COPY <top> ./<top>` for its top-level directory.
+`include_targets` / `normalize` are pinned in the same test, so the reader cannot
+quietly stop seeing the macros. Negative control: deleting the new line makes the
+guard fail with the source file, the literal, the missing `COPY` and the
+`couldn't read` failure mode.
+
+Verified locally: `cargo test -p agent-tests --test conventions` **19 passed**;
+`cargo clippy -p agent-tests --all-targets -- -D warnings`; `cargo fmt --all --
+--check` clean. The image itself was not rebuilt here (a full release compile);
+the guard covers the failure mode and the pipeline job is the end-to-end check.
+Docs updated: `requirements.md` §6 and `AGENTS.md`.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.
