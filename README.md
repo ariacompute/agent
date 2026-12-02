@@ -298,7 +298,7 @@ cp .env.example .env
 > when the tenant egress policy can reach a *public* host — an `allowlist` with a
 > public-spelling entry, or a `denylist`. Under the default `deny_all` the family
 > is not registered at all, because every call would be a refusal. Agent assembly
-> seeds that policy from the `/v1/governance/policy` store, so runtime tightening
+> seeds that policy from the `/v1/governance/egress-policy` store, so runtime tightening
 > reaches the next agent too. Both the web provider and A2A push call
 > `no_proxy()`: they deliberately ignore `HTTP(S)_PROXY`, since a proxy would
 > resolve the target name itself and move it past the public-target gate. A
@@ -1460,7 +1460,7 @@ Every outbound request crosses one boundary that decides, substitutes and record
 Defaults are closed and come from `AgentConfig` only, so a CLI and a
 cloud deployment cannot disagree about what the default is.
 
-In the cloud a **tenant policy row** (`PUT /v1/governance/policy`) is authoritative
+In the cloud a **tenant policy row** (`PUT /v1/governance/egress-policy`) is authoritative
 once it exists — including a stored `deny_all`. A tenant with **no row** keeps the
 `AGENT_EGRESS_*` policy below, and the egress sidecar applies the same fallback, so
 adding a host here is enough to open the family for a fresh tenant (v11 F1).

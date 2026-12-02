@@ -111,7 +111,7 @@ kept as an explicit `native` fallback (ADR-0019).
    value but never introduce a different default, and the resolved values are
    logged at startup. In the cloud the **tenant governance store is
    authoritative once a row exists**: `build_agent` seeds from it with
-   `PolicyStore::seed` (keeping its revision), so `/v1/governance/policy`
+   `PolicyStore::seed` (keeping its revision), so `/v1/governance/egress-policy`
    tightening reaches `web_*` on the next agent. A tenant with **no row** keeps
    the `AGENT_EGRESS_*` policy — the fallback is implemented through
    `GovernanceStore::stored_policy() -> None` (env bootstrap, v11 F1) and is

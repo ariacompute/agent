@@ -549,7 +549,7 @@ Tracked in `docs/followups/`:
   *publicly spelt* host (not just any entry), or a `denylist` — so the default
   `deny_all` deployment never gets two tools whose every call would be refused
   (`app.rs::web_family_is_servable`, ADR-0016; v10 F3). `build_agent` seeds that
-  policy from the tenant governance store used by `/v1/governance/policy`, so a
+  policy from the tenant governance store used by `/v1/governance/egress-policy`, so a
   runtime tightening also removes the family from the next agent (v10 F5).
   `web_fetch` / `web_search` refuse a non-public target before any
   request — spelling *and* resolution, as above — follow at most 5 redirects and

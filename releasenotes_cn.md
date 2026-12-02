@@ -67,7 +67,7 @@ v14 完整性评估里有两条「文档与测试各说各话」的行为：crea
 - **无行即 env 策略** —— `GovernanceStore::stored_policy()` 把「没有行」与「存了 `deny_all`」
   分开：`build_agent` 只在有行时 seed，`/internal/egress/policy` 用同一个回落（同一个 env
   reader；非法覆盖 fail closed 到 `deny_all`），启动日志写明来源
-  （`tenant_store` / `env_bootstrap`）。`GET /v1/governance/policy` 仍返回存储行——它的
+  （`tenant_store` / `env_bootstrap`）。`GET /v1/governance/egress-policy` 仍返回存储行——它的
   revision 正是带守卫的 `PATCH` 要回填的那个。
 - **runner 协议带版本号** —— 每条回答都带 `protocol`；第一个操作之前先做 `version` 握手，
   每条回答再复查。无法自证 `>= 1` 的镜像、或 Playwright 结果缺 `data.url`，一律**拒绝执行

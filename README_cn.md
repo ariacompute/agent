@@ -291,7 +291,7 @@ cp .env.example .env
 > **Web 工具、出网策略与代理。** 只有租户 egress 策略确实能到达某个**公网**主机时
 > （`allowlist` 有公网拼写的条目，或 `denylist`），才会挂载 `web_fetch` /
 > `web_search`；默认的 `deny_all` 下整族不注册，因为每次调用都只会被拒。agent
-> 组装会从 `/v1/governance/policy` 的存储播种该策略，运行时收紧同样作用于下一个
+> 组装会从 `/v1/governance/egress-policy` 的存储播种该策略，运行时收紧同样作用于下一个
 > agent。web provider 与 A2A push 都调用
 > `no_proxy()`：**有意忽略 `HTTP(S)_PROXY`**，否则代理会替进程解析目标域名，把目标
 > 挪到公网闸门之外。经代理出网的企业部署必须放行这两条直连。
@@ -1336,7 +1336,7 @@ scripts/check-emudhra.sh /etc/ssl/certs/ca-certificates.crt
 每个出站请求都经过同一条边界：判定、替换、记录。默认值一律收紧，且只来自
 `AgentConfig`，因此 CLI 与云端部署不会对「默认是什么」产生分歧。
 
-云端一旦存在**租户策略行**（`PUT /v1/governance/policy`），该行就是权威（包括存下来的
+云端一旦存在**租户策略行**（`PUT /v1/governance/egress-policy`），该行就是权威（包括存下来的
 `deny_all`）。**没有行**的租户继续沿用下面这套 `AGENT_EGRESS_*` 策略，出网 sidecar 用的是
 同一个回落，所以新租户只要在这里加主机就能开出网（v11 F1）。
 

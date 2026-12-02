@@ -75,7 +75,7 @@ pub struct AppState {
     pub schedule: Arc<dyn agent_core::seams::ScheduleSeam>,
     /// Session titles: the `SessionEvent::TitleSet` projection.
     pub titles: Arc<dyn TitleStore>,
-    /// Tenant egress policy, same store the `/v1/governance/policy` routes use.
+    /// Tenant egress policy, same store the `/v1/governance/egress-policy` routes use.
     /// Agent assembly seeds from it so a runtime tightening reaches `web_*`.
     pub governance: Arc<dyn GovernanceStore>,
     /// In-memory cache for API-key resolution (with revocation TTL).
@@ -349,7 +349,7 @@ pub(crate) async fn build_agent_inner_with(
     .map_err(|e| AppError::BadRequest(format!("governance: {e}")))?;
     // The tenant policy is authoritative for this agent, not just for the egress
     // proxy: seed the resolved stack from the same store the governance routes
-    // write, so `PATCH /v1/governance/policy` also tightens `web_fetch` (v10 F5).
+    // write, so `PATCH /v1/governance/egress-policy` also tightens `web_fetch` (v10 F5).
     // `seed` keeps the store's revision, so audit records and the governance API agree.
     //
     // A tenant with **no** stored row keeps the `AGENT_EGRESS_*` policy resolved

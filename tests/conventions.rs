@@ -1159,3 +1159,216 @@ fn badge_count(doc: &str, readme: &str) -> usize {
         .parse()
         .unwrap_or_else(|_| panic!("{readme} badge count is not a number: `{}`", &after[..end]))
 }
+
+/// The path literal of every `.route("…")` call, including the multi-line form
+/// used by most handlers (`.route(\n    "/v1/governance/egress-policy", …)`).
+fn route_paths(source: &str) -> Vec<&str> {
+    let mut paths = Vec::new();
+    let mut rest = source;
+    while let Some(offset) = rest.find(".route(") {
+        let body = rest[offset + ".route(".len()..].trim_start_matches(char::is_whitespace);
+        let Some(quoted) = body.strip_prefix('"') else {
+            rest = body;
+            continue;
+        };
+        let Some(end) = quoted.find('"') else { break };
+        paths.push(&quoted[..end]);
+        rest = &quoted[end + 1..];
+    }
+    paths
+}
+
+/// Every markdown document in the repository, except build output and the
+/// plan files of other assessments kept under `.codebuddy/`.
+fn markdown_docs(root: &Path) -> Vec<PathBuf> {
+    const SKIP: [&str; 4] = [".git", "target", "dist", ".codebuddy"];
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{} is unreadable: {e}", dir.display()))
+        {
+            let path = entry.expect("directory entry").path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if !SKIP.contains(&name) {
+                    stack.push(path);
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn is_path_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '{' | '}' | '.' | '?' | '*' | '-' | '_')
+}
+
+/// `/v1/…` literals mentioned on one line. Backticks, commas and sentence
+/// punctuation end a literal; a query string stays attached and is removed by
+/// `path_segments()` before matching.
+fn documented_v1_paths(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(offset) = rest.find("/v1/") {
+        let body = &rest[offset..];
+        let end = body.find(|c: char| !is_path_char(c)).unwrap_or(body.len());
+        let literal = body[..end]
+            .trim_end_matches(['.', ',', ';', ')', ']', '>', '`'])
+            .to_string();
+        if !literal.is_empty() {
+            out.push(literal);
+        }
+        rest = &body[end..];
+    }
+    out
+}
+
+fn path_segments(path: &str) -> Vec<&str> {
+    path.split('?')
+        .next()
+        .unwrap_or(path)
+        .trim_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// Both router spellings (`:id`) and prose spellings (`{id}`) are placeholders;
+/// a concrete id in a doc example is allowed to stand in for one as well.
+fn is_parameter(segment: &str) -> bool {
+    segment.starts_with(':') || (segment.starts_with('{') && segment.ends_with('}'))
+}
+
+fn matches_route(route: &str, literal: &str) -> bool {
+    let expected = path_segments(route);
+    let actual = path_segments(literal);
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(&actual)
+            .all(|(route, doc)| *route == *doc || is_parameter(route))
+}
+
+/// Explicit, reasoned exceptions — a path is skipped only when it was never
+/// meant to be a cloud route.
+fn is_non_route_reference(path: &str) -> bool {
+    let head = path.split('?').next().unwrap_or(path);
+    head.contains('*') // family shorthands: `/v1/agents/**`, `/v1/sessions*`
+        || head.ends_with('/') // prefix shorthands: `/v1/agents/`
+        || head == "/v1/chat/completions" // external model gateway
+        || head == "/v1/messages" // external model gateway
+        || head == "/v1/sessions" // ADR-0009: superseded OpenAI Beta contract
+        || head.starts_with("/v1/sessions/")
+}
+
+fn check_reference_lines(label: &str, body: &str, comments_only: bool, routes: &[String]) -> usize {
+    let mut checked = 0;
+    for (line_no, line) in body.lines().enumerate() {
+        if comments_only && !line.trim_start().starts_with("//") {
+            continue;
+        }
+        for literal in documented_v1_paths(line) {
+            if is_non_route_reference(&literal) {
+                continue;
+            }
+            assert!(
+                routes.iter().any(|route| matches_route(route, &literal)),
+                "{label}:{} documents `{literal}`, which is not a registered cloud route; \
+                 fix the document or add the route under crates/aria-agent-cloud/src",
+                line_no + 1
+            );
+            checked += 1;
+        }
+    }
+    checked
+}
+
+/// v12/v15 F4: thirteen places named `/v1/governance/policy`, which never
+/// existed — the real route is `GET|PUT|PATCH /v1/governance/egress-policy`.
+/// Derive the routes from their registrations instead of hard-coding them, so
+/// a ghost endpoint in any document or source comment fails the build.
+#[test]
+fn documented_v1_paths_are_registered_routes() {
+    let root = repo();
+    let mut routes: Vec<String> = Vec::new();
+    for source in rust_sources(&root.join("crates/aria-agent-cloud/src")) {
+        let body = std::fs::read_to_string(&source)
+            .unwrap_or_else(|e| panic!("{} is unreadable: {e}", source.display()));
+        routes.extend(route_paths(&body).into_iter().map(str::to_string));
+    }
+    assert!(
+        routes.len() > 60,
+        "the `.route(` reader is broken: only {} routes found",
+        routes.len()
+    );
+    assert!(
+        routes
+            .iter()
+            .any(|route| route == "/v1/governance/egress-policy"),
+        "the governance egress-policy route is no longer registered"
+    );
+
+    let mut checked = 0;
+    for path in markdown_docs(&root) {
+        let body = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is unreadable: {e}", path.display()));
+        let label = path
+            .strip_prefix(&root)
+            .expect("a document inside the repository")
+            .display()
+            .to_string();
+        checked += check_reference_lines(&label, &body, false, &routes);
+    }
+    for path in rust_sources(&root.join("crates")) {
+        let body = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is unreadable: {e}", path.display()));
+        let label = path
+            .strip_prefix(&root)
+            .expect("a source inside the repository")
+            .display()
+            .to_string();
+        checked += check_reference_lines(&label, &body, true, &routes);
+    }
+    assert!(
+        checked > 20,
+        "the `/v1/` reader is broken: {checked} paths checked"
+    );
+}
+
+#[test]
+fn documented_v1_path_reader_handles_placeholders_queries_and_families() {
+    let line = "`/v1/agents/{id}/a2a`, `/v1/chat/completions`, `/v1/agents/**`, \
+                `/v1/agents/sessions/{id}/memory?text=x`.";
+    let found = documented_v1_paths(line);
+    let found: Vec<&str> = found.iter().map(String::as_str).collect();
+    assert_eq!(
+        found,
+        [
+            "/v1/agents/{id}/a2a",
+            "/v1/chat/completions",
+            "/v1/agents/**",
+            "/v1/agents/sessions/{id}/memory?text",
+        ]
+    );
+    assert!(matches_route(
+        "/v1/agents/:agent_id/a2a",
+        "/v1/agents/{id}/a2a"
+    ));
+    assert!(matches_route(
+        "/v1/agents/sessions/:session_id/memory",
+        "/v1/agents/sessions/{id}/memory?text=x"
+    ));
+    assert!(!matches_route(
+        "/v1/governance/egress-policy",
+        "/v1/governance/policy"
+    ));
+    assert!(!matches_route("/v1/agents/:agent_id", "/v1/agents/a/b"));
+    assert!(is_non_route_reference("/v1/chat/completions"));
+    assert!(is_non_route_reference("/v1/sessions/:id/runs"));
+    assert!(is_non_route_reference("/v1/agents/**"));
+    assert!(!is_non_route_reference("/v1/governance/policy"));
+}

@@ -37,7 +37,7 @@ resolved once at assembly and never per tool call.
 ### One store, two consumers
 
 The tenant `egress_policies` row is the single source of truth **once it
-exists**. `/v1/governance/policy` reads and writes it with revision guards; the
+exists**. `/v1/governance/egress-policy` reads and writes it with revision guards; the
 egress sidecar asks about it through `/internal/egress/*`; and `build_agent`
 seeds the resolved per-agent policy stack from the same row (`PolicyStore::seed`,
 which keeps the store's revision). So `web_fetch` / `web_search` — and whether
@@ -59,7 +59,7 @@ tenant with no row, and `build_agent` only calls `seed` when a row exists. The
 startup log names the source (`source = "tenant_store"` or `"env_bootstrap"`),
 so an operator can tell which policy is actually in force.
 
-`GET /v1/governance/policy` still reports the **stored** row (no row reads as
+`GET /v1/governance/egress-policy` still reports the **stored** row (no row reads as
 `deny_all`): its revision is what a guarded `PATCH` must echo, and inventing a
 revision for a row that does not exist would make that guard meaningless.
 

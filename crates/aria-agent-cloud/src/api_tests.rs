@@ -3106,7 +3106,7 @@ async fn an_env_bootstrap_policy_serves_the_web_family_without_a_stored_row() {
     assert!(!names.contains(&"web_search"), "{names:?}");
 }
 
-/// v10 F5: tightening `/v1/governance/policy` at runtime must reach the next
+/// v10 F5: tightening `/v1/governance/egress-policy` at runtime must reach the next
 /// agent's `web_*` family, not just the egress proxy's decision.
 #[cfg(feature = "web")]
 #[tokio::test]

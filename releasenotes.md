@@ -92,7 +92,7 @@ loud instead of silent.
   row" from "a stored `deny_all`". `build_agent` seeds only when a row exists,
   `/internal/egress/policy` applies the same bootstrap (shared env reader, invalid override
   fails closed), and the startup log names the source (`tenant_store` / `env_bootstrap`).
-  `GET /v1/governance/policy` still reports the stored row, because its revision is what a
+  `GET /v1/governance/egress-policy` still reports the stored row, because its revision is what a
   guarded `PATCH` must echo.
 - **The runner protocol is versioned** — every answer carries `protocol`; a `version`
   handshake runs **before the first op** and every response is re-checked. An image that
