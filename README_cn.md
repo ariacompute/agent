@@ -108,7 +108,7 @@ provider；云端与原生前端共享同一套 `recall → runtime → memorize
 |------|------|
 | **aria-agent-memo** | 端侧/嵌入式**上下文存储**（aria memo / SQLite，与 `aria-memo` CLI 同款 `memories` 表结构），实现 `aria-agent-core::context` 契约。 |
 | **aria-agent-sandbox** | 可插拔 `Sandbox`：Docker（默认）/ Kata / Cube / Browser。 |
-| **aria-agent-browser** | 浏览器 sandbox：六镜像 `BrowserCatalog` + `BrowserSandbox`（复用 Docker/Kata）+ 浏览器工具族。 |
+| **aria-agent-browser** | 浏览器 sandbox：四引擎 `BrowserCatalog` + `BrowserSandbox`（复用 Docker/Kata）+ 浏览器工具族。 |
 | **aria-agent-core** | Agent 外壳：`recall → runtime → memorize`、接缝定义（含 `agent_loop`）、会话事件流、工具管线、提示词装配。 |
 | **aria-agent-dsh** | `agent_loop` 接缝的 DeepSeek Harness 提供方：stdio JSON-RPC 传输、按会话复用的运行时池、容器化的会话工作区、审批/提问桥接、通知 → `AgentEvent` 映射。 |
 | **aria-agent-plugin** | 插件注册表：manifest、接缝键/角色、依赖拓扑排序、环与 core 唯一性校验、冻结快照。 |
@@ -281,8 +281,8 @@ cp .env.example .env
 | `SANDBOX_MEMORY` | `512m` | 每个工具的 sandbox 内存上限，可读单位（`512m`、`1g` …）。作用于 Docker 与 Kata；Cube 为 best-effort。 |
 | `SANDBOX_PIDS_LIMIT` | `256` | sandbox 内最大进程数（pids cgroup）。作用于 Docker 与 Kata；Cube 为 best-effort。 |
 | `NGINX_PORT` | `80` | `nginx` 反向代理对外暴露的主机端口（转发到 `cloud:3000`）。 |
-| `ARIACOMPUTE_BROWSER_ENGINE` | `chromium` | 浏览器 run 启动时的引擎（`servo` \| `obscura` \| `chromium` \| `gosub` \| `camoufox` \| `lightpanda`）。未识别的值回落 Chromium，不会让启动失败。 |
-| `ARIACOMPUTE_BROWSER_IMAGE_<KIND>` | _(未设置)_ | 浏览器 sandbox 按引擎的镜像覆盖；`<KIND>` ∈ `SERVO` / `OBSCURA` / `CHROMIUM` / `GOSUB` / `CAMOUFOX` / `LIGHTPANDA`（如 `ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM=my/playwright:latest`）。缺省回退内置默认值。 |
+| `ARIACOMPUTE_BROWSER_ENGINE` | `chromium` | 浏览器 run 启动时的引擎（`obscura` \| `chromium` \| `camoufox` \| `lightpanda`）。未识别的值——包括已移除的 `servo` / `gosub`——回落 Chromium，不会让启动失败。 |
+| `ARIACOMPUTE_BROWSER_IMAGE_<KIND>` | _(未设置)_ | 浏览器 sandbox 按引擎的镜像覆盖；`<KIND>` ∈ `OBSCURA` / `CHROMIUM` / `CAMOUFOX` / `LIGHTPANDA`（如 `ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM=my/playwright:latest`）。缺省回退内置默认值。 |
 
 > `.env` 已被 git 忽略；`.env.example` 是提交到仓库的模板。Compose 会自动加载
 > `.env` 做变量替换，且 `cloud` 服务通过 `env_file` 直接读取它，因此容器进程能
@@ -319,7 +319,7 @@ docker pull quay.io/ariacompute/agent-dsh-sandbox:<tag>   # Quay.io
 docker pull ghcr.io/ariacompute/agent-egress-proxy:<tag>  # GHCR
 ```
 
-同一次发布还会构建**六个浏览器镜像**——它们就是 `BrowserCatalog` 默认拉取的引用，
+同一次发布还会构建**四个浏览器镜像**——它们就是 `BrowserCatalog` 默认拉取的引用，
 因此从未本地构建过镜像的部署也能直接用 `browser_*`：
 
 ```bash
@@ -327,14 +327,12 @@ docker pull ariacompute/agent-browser-chromium:latest
 docker pull ariacompute/agent-browser-camoufox:latest
 docker pull ariacompute/agent-browser-lightpanda:latest
 docker pull ariacompute/agent-browser-obscura:latest
-docker pull ariacompute/agent-browser-servo:latest
-docker pull ariacompute/agent-browser-gosub:latest
 ```
 
-这六个用会移动的 `latest` 标签（catalog 就是这么写的），per-arch 标签仍带发布 tag，
-可追溯回具体发布。`servo` / `gosub` 只装 runner、不构建引擎本体：协议握手能通过，
-`navigate` / `extract` 会报 `servo failed: …`，直到部署方自行叠加引擎二进制。
-要固定别的引用用 `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`。
+这四个用会移动的 `latest` 标签（catalog 就是这么写的），per-arch 标签仍带发布 tag，
+可追溯回具体发布。要固定别的引用用 `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`。原先的
+`servo` / `gosub` 引擎已移除：镜像里只有 runner、没有引擎本体，`navigate` /
+`extract` 本来就不可能工作。
 
 compose 与 `just` 用的是同一套本地镜像名，拉下来的镜像无需改名：直接拉 `:latest`
 即可运行，或把 `:<tag>` 重打为 `:latest`。egress sidecar 以
@@ -601,7 +599,7 @@ bind 源路径会在守护进程那台机器上解析；正因如此，会话既
 受 `SANDBOX_CPUS`、`SANDBOX_MEMORY`、`SANDBOX_PIDS_LIMIT` 限制，并经由
 `DOCKER_HOST` / `ARIA_DOCKER_SOCKET` 访问守护进程，与 shell 工具完全一致。
 
-`BrowserCatalog` 登记了 **六** 种浏览器镜像，每种各自作为一个独立的 sandbox 容器
+`BrowserCatalog` 登记了 **四** 种浏览器镜像，每种各自作为一个独立的 sandbox 容器
 启动：
 
 | Kind | 引擎 | 说明 |
@@ -610,12 +608,10 @@ bind 源路径会在守护进程那台机器上解析；正因如此，会话既
 | `camoufox` | Camoufox（基于 Firefox） | 反检测 / 反爬画像；Playwright 兼容。 |
 | `lightpanda` | Lightpanda | 面向 AI 的原生无头浏览器；轻量抽取。 |
 | `obscura` | Chromium 隐身层 | 在 Chromium 之上叠加指纹对抗 / 反机器人层（`obscura`）。 |
-| `servo` | Servo（Rust） | 原生引擎；仅 navigate + extract，其余操作降级为 `Unsupported`。 |
-| `gosub` | Gosub engine（Rust） | 原生引擎；仅 navigate + extract，其余操作降级为 `Unsupported`。 |
 
 每种引擎都由 `release.yml` 发布为 `ariacompute/agent-browser-<kind>:latest`，
-因此没有本地构建的部署可以直接拉到 catalog 写的镜像。`servo` / `gosub` 只带
-runner、不带引擎本体（见上文构建小节）。
+因此没有本地构建的部署可以直接拉到 catalog 写的镜像。原先的 `servo` / `gosub`
+原生引擎已移除：它们的镜像从未包含引擎本体。
 
 该族在每次 run 都可用——`sandbox_provider` 不决定它是否挂载（见下），默认从
 `chromium` 引擎起步。可在启动时选择引擎，**也可在运行时切换**——`browser_use` 工具会
@@ -1410,7 +1406,8 @@ docker compose up
 `GET /v1/governance/status` 会报告 `enforcement: "network"` 以及代理的容器、网络、镜像与启动时的健康状态。
 
 云端端点（全部按 `principal_id` 分片）：`GET|PUT|PATCH /v1/governance/egress-policy`（修订号
-守卫；过期写入返回 `409`）、`GET /v1/governance/audit`、`GET /v1/governance/audit/export`、
+守卫；过期写入返回 `409`，不带 `expected_revision` 的 `PUT` 是 create-only——已有行时同样
+返回 `409`）、`GET /v1/governance/audit`、`GET /v1/governance/audit/export`、
 `GET /v1/governance/usage`、`GET /v1/governance/status`、`/v1/governance/credentials` 下的凭据
 元数据，以及 `/v1/governance/checkpoints` 下的检查点（恢复会派生新 sandbox，并走与创建相同的
 配额闸门）。
@@ -1440,7 +1437,7 @@ docker compose up
 | [OpenAI beta Agents API](./docs/adr/0009-openai-beta-agents-api.md) | 流式事件信封契约 |
 | [上下文存储 pgvector](./docs/adr/0010-context-storage-pgvector.md) | 云端上下文为何强制 pgvector |
 | [记忆后端切换](./docs/adr/0011-memory-backend-switch.md) | `cloud` / `local` / `both` 选择与合并 |
-| [浏览器 sandbox](./docs/adr/0012-browser-sandbox.md) | 六镜像 `BrowserCatalog` 与 `BrowserSandbox` |
+| [浏览器 sandbox](./docs/adr/0012-browser-sandbox.md) | 四引擎 `BrowserCatalog` 与 `BrowserSandbox` |
 | [Agent–memo 集成](./docs/adr/0013-agent-memo-integration.md) | 记忆图、自动压缩、memo 工具族 |
 | [插件能力 seam](./docs/adr/0014-plugin-capability-seams.md) | capability seam、插件注册表、优先级与冻结快照 |
 | [会话事件流](./docs/adr/0015-session-event-stream.md) | append-only 会话事件、replay 投影、usage 与压缩 |

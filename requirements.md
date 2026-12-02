@@ -110,20 +110,20 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   (ADR-0018).
 * **Browser sandbox** (`aria-agent-browser`): reuses the same Docker/Kata
   container path and `SandboxResourceLimits` via a `BrowserSandbox` that
-  implements both `Sandbox` and `BrowserEngine`. A `BrowserCatalog` registers six
-  browser images — `servo`, `obscura`, `chromium`, `gosub`, `camoufox`,
-  `lightpanda` — each a separate sandbox container image: the Playwright family
-  (Chromium / Camoufox / Lightpanda) shares a base image plus a per-engine runner
-  (Chromium wires up `playwright-captcha`; Obscura is a Chromium stealth layer),
-  while Servo / Gosub are minimal native-engine images. Images are overridable by
+  implements both `Sandbox` and `BrowserEngine`. A `BrowserCatalog` registers four
+  browser images — `obscura`, `chromium`, `camoufox`, `lightpanda` — each a
+  separate sandbox container image: all four are Playwright-driven, the
+  Chromium / Camoufox / Lightpanda variants share a base image plus a per-engine
+  runner (Chromium wires up `playwright-captcha`; Obscura is a Chromium stealth
+  layer). Images are overridable by
   `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`. The agent can **dynamically select /
   switch** the active browser image at runtime via `sandbox_provider = "browser"`
   (default kind `chromium`) and the `browser_use` tool (destroys the current
   container, re-pulls the chosen image, safe rollback on failure). Browser
   capabilities (navigate / extract / click / fill / screenshot / evaluate /
   solve_captcha) are exposed as a browser tool family routed through a
-  `ToolHandler` before the shell fallback; native engines degrade unsupported ops
-  to `BrowserError::Unsupported` (ADR-0012).   `browser_navigate` accepts **public
+  `ToolHandler` before the shell fallback; an op the runner refuses maps to
+  `BrowserError::Unsupported` (ADR-0012).   `browser_navigate` accepts **public
   `http(s)` targets only**, on both halves: the spelling gate
   (`agent_core::seams::is_public_url`) and a control-plane address lookup judged
   by `dns_guard::PublicResolver` both run in `BrowserSandbox::navigate` before
@@ -202,18 +202,19 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   (`the_cloud_image_copies_every_compile_time_file`) derives the list from every
   `include_str!` / `include_bytes!` under `crates/` and requires a matching
   `COPY <top> ./<top>` in `Dockerfile`.
-* **The six browser images are published by the same workflow**, because
+* **The four browser images are published by the same workflow**, because
   `BrowserCatalog` names them as its defaults: `ariacompute/agent-browser-`
-  `{chromium,camoufox,lightpanda,obscura,servo,gosub}:latest`, built from
+  `{chromium,camoufox,lightpanda,obscura}:latest`, built from
   `crates/aria-agent-browser/docker/` (the three Playwright variants share
   `Dockerfile.playwright` and differ only by `ENGINE=`), pushed to the same
   three registries and merged per architecture. They are moving `latest` tags —
   the catalog pulls exactly that — while their per-arch tags keep the release
-  tag for traceability. `servo` / `gosub` ship the runner but not the engine
-  binary, so `navigate` / `extract` report the missing binary instead of the
-  image being absent. `tests/conventions.rs`
+  tag for traceability. `tests/conventions.rs`
   (`the_browser_images_are_published_agent_names`) ties the catalog defaults to
-  the workflow's two matrices, and there is no other build of these images.
+  the workflow's two matrices, and there is no other build of these images. The
+  removed `servo` / `gosub` rows and Dockerfiles must stay absent (v14 F5): their
+  images shipped the runner without the engine binary, so those engines could
+  never navigate.
 * `publish-cargo.yml` publishes to crates.io in topological order
   `aria-agent-sandbox` → `aria-agent-plugin` → `aria-agent-core` →
   `aria-agent-tools` → `aria-agent-memo` → `aria-agent-browser` →
@@ -644,9 +645,8 @@ built from apt + PyPI, the thinking filter trusts only the compiled-in
   `.env.example` and `docker-compose.yml` explain the mount.
 * **Out of scope, stated in the doc.** The `native` harness keeps validating
   against `webpki-roots`; `aria-agent-cloud` is shipped pre-built (no cargo
-  vendoring); the six browser images are opt-in in the bundle (`--image`) even
-  though every release publishes them as `ariacompute/agent-browser-<kind>:latest`,
-  and `servo` / `gosub` images carry the runner without the engine binary.
+  vendoring); the four browser images are opt-in in the bundle (`--image`) even
+  though every release publishes them as `ariacompute/agent-browser-<kind>:latest`.
 * **Verification.** dsh unit tests cover host/sandbox CA env, the uploaded tar,
   missing/empty/malformed bundles and a bad bundle failing before bind; cloud
   tests cover the warning's branches; `tests/test_offline_bundle.py` covers

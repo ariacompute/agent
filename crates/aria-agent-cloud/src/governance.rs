@@ -49,13 +49,16 @@ pub trait GovernanceStore: Send + Sync {
             .unwrap_or_else(EgressPolicy::deny_all))
     }
 
-    /// Replace the policy, guarded by `expected_revision` (`None` = create only).
+    /// Replace the policy, guarded by `expected_revision`.
     ///
-    /// The tenant's **first** stored row lands at revision 2: revision 1 is the
-    /// virtual `deny_all` [`Self::policy`] reports while no row exists, so a
-    /// caller that read r1 and echoed it (`GET` -> `PATCH`) must be able to
-    /// create the row rather than conflict with itself. Both backends implement
-    /// that arithmetic identically.
+    /// `None` is **create-only**: it creates the tenant's first row and
+    /// conflicts when a row already exists, so a repeated `PUT` cannot replace
+    /// an allowlist behind the caller's back. The tenant's **first** stored row
+    /// lands at revision 2: revision 1 is the virtual `deny_all`
+    /// [`Self::policy`] reports while no row exists, so a caller that read r1
+    /// and echoed it (`GET` -> `PATCH`) must be able to create the row rather
+    /// than conflict with itself. Both backends implement that arithmetic
+    /// identically, including the create-only message.
     async fn replace_policy(
         &self,
         principal_id: &str,
@@ -113,10 +116,22 @@ impl GovernanceStore for MemoryGovernanceStore {
         next.validate()
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
         let mut policies = self.policies.lock().await;
-        let current = policies
-            .get(principal_id)
-            .cloned()
-            .unwrap_or_else(EgressPolicy::deny_all);
+        let current = match policies.get(principal_id) {
+            Some(stored) => {
+                if expected_revision.is_none() {
+                    // Create-only means exactly that: a row already exists, so
+                    // the write loses instead of silently replacing a
+                    // security-critical allowlist. `PgGovernanceStore` answers
+                    // the same way (`ON CONFLICT DO NOTHING` -> zero rows).
+                    return Err(AppError::Conflict(format!(
+                        "policy revision conflict: expected none (create-only), current r{}",
+                        stored.revision
+                    )));
+                }
+                stored.clone()
+            }
+            None => EgressPolicy::deny_all(),
+        };
         if let Some(expected) = expected_revision {
             if expected != current.revision {
                 return Err(AppError::Conflict(format!(
@@ -1555,6 +1570,44 @@ mod tests {
             store.policy("tenant").await.unwrap().mode,
             EgressMode::Allowlist
         );
+    }
+
+    /// v14 F4: `None` is create-only on **both** backends. The in-memory store
+    /// used to skip the conflict check and overwrite an existing row, while
+    /// Postgres answered 409 — a `PUT` without `expected_revision` could
+    /// silently replace an egress allowlist.
+    #[tokio::test]
+    async fn a_create_only_write_never_overwrites_an_existing_row() {
+        let store = MemoryGovernanceStore::new();
+        let created = store
+            .replace_policy(
+                "tenant",
+                None,
+                EgressPolicy::new(
+                    0,
+                    EgressMode::Allowlist,
+                    vec![HostPattern::parse("example.com").unwrap()],
+                    Vec::new(),
+                ),
+            )
+            .await
+            .expect("first create");
+        assert_eq!(created.revision, 2);
+
+        let err = store
+            .replace_policy("tenant", None, EgressPolicy::deny_all())
+            .await
+            .expect_err("a second create-only write must conflict");
+        assert!(
+            matches!(&err, AppError::Conflict(message)
+                if message.contains("none (create-only)") && message.contains("current r2")),
+            "{err:?}"
+        );
+
+        let unchanged = store.policy("tenant").await.unwrap();
+        assert_eq!(unchanged.revision, 2);
+        assert_eq!(unchanged.mode, EgressMode::Allowlist);
+        assert_eq!(unchanged.allowed, created.allowed);
     }
 
     #[test]

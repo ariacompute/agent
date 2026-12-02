@@ -1,5 +1,23 @@
 # 发布说明 ✨
 
+## 🧹 create-only 写入返回 409，浏览器目录只剩四引擎
+
+v14 评估里两条「文档和测试对不上」的地方：内存实现把 create-only 写入写成了覆盖，生产却回 409；目录里还挂着两个从未带过引擎本体的镜像。
+
+### 🛡️ 治理
+
+- 🔒 `replace_policy` 先解析现有行：有行 + 没带 `expected_revision` → `policy revision conflict: expected none (create-only), current rN`，**不写入**；没行时照旧建 r2，虚拟 r1 的 `GET` → `PATCH` 不变。
+- 🧾 trait 文档与 PG 模块文档同一份契约（PG SQL 未动）；E2E 断言 409 之后 revision 与 allowlist 原样。
+
+### 🌐 浏览器
+
+- ✂️ servo / gosub 直接删掉：镜像只带 runner 与地址表、从不构建引擎，`navigate` / `extract` 必然失败。`BrowserKind` 只剩 obscura / chromium / camoufox / lightpanda。
+- 🔀 `parse("servo")` / `parse("gosub")` 返回 `None`；env 写成这两个名字走既有的「未知值回落 Chromium」，不会启动失败。
+- 🐳 `release.yml` 只构建 8 个镜像（4 服务 + 4 浏览器），`Dockerfile.servo` / `Dockerfile.gosub` 删除，`the_browser_images_are_published_agent_names` 反向钉住删掉的仓库名。
+- 📐 四引擎都走 Playwright，`is_playwright()` 与 `playwright_based` 删除；`BrowserSandbox` 不再豁免 native 结果的 `data.url`，缺了就是协议违规。`runner.mjs` 去掉 `node:child_process` / `nativeArgs` / `runNative`。
+- ⚠️ 对嵌入方是破坏性变更：匹配过那两个枚举变体或读过 `playwright_based` 的下游要跟改。
+- ✅ `cargo test --workspace` 1501 条、`--all-features` 1502 条全绿；conventions 19 条、`e2e_http` 24 条、runner 10 条；覆盖率统计行 38793/38793（100.00%）。
+
 ## 🏢 内网与气隙部署也能跑 dsh
 
 部署链路有三处默认假设能上公网：沙箱镜像从 apt + PyPI 构建、思考过滤器只信任编译进二进制的 `webpki-roots`、而且没有办法把镜像搬到不能 pull 的现场。企业 CA 签发的网关第一轮就 TLS 失败。现在每一处都变成显式配置或显式交付物，公网默认行为不变。

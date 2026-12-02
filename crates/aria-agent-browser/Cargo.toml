@@ -3,7 +3,7 @@ name = "aria-agent-browser"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Browser capability for the agent platform: pluggable engine (servo/obscura/chromium/gosub/camoufox/lightpanda), a browser Sandbox backend, and a browser tool family."
+description = "Browser capability for the agent platform: pluggable engine (obscura/chromium/camoufox/lightpanda), a browser Sandbox backend, and a browser tool family."
 
 [lib]
 name = "agent_browser"

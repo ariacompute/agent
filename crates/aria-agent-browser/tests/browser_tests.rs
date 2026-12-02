@@ -242,15 +242,16 @@ async fn empty_url_is_invalid_param() {
 
 #[tokio::test]
 async fn unsupported_op_degrades_gracefully() {
-    // Servo/Gosub return `unsupported` for interactive ops.
+    // The runner answers `unsupported` for ops an engine cannot perform; the
+    // sandbox maps that to `BrowserError::Unsupported` instead of a hard error.
     let bs = sandbox_with(
-        r#"{"ok":false,"error":"unsupported op click for servo"}"#,
-        BrowserKind::Servo,
+        r#"{"ok":false,"error":"unsupported op click for chromium"}"#,
+        BrowserKind::Chromium,
     );
     let err = bs
         .click("button")
         .await
-        .expect_err("servo click unsupported");
+        .expect_err("the runner refused the click");
     assert!(matches!(err, BrowserError::Unsupported(_, _)));
 }
 
@@ -288,7 +289,7 @@ async fn switch_to_rolls_back_on_spawn_failure() {
     // Prime the initial container.
     let _ = bs.navigate("https://x.com").await;
     let err = bs
-        .switch_to(BrowserKind::Gosub, None)
+        .switch_to(BrowserKind::Lightpanda, None)
         .await
         .expect_err("switch must fail");
     assert!(matches!(err, BrowserError::Spawn(_)));

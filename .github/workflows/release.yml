@@ -4,7 +4,7 @@ name: Release
 #
 # 1. Rust binaries and FFI libraries (job `build`) attached to the GitHub
 #    release.
-# 2. Ten container images for linux/amd64 + linux/arm64 (jobs `images` and
+# 2. Eight container images for linux/amd64 + linux/arm64 (jobs `images` and
 #    `images-merge`), published to three registries, all under the
 #    `ariacompute/agent-*` prefix:
 #
@@ -12,7 +12,7 @@ name: Release
 #      ariacompute/agent-dsh-sandbox:<tag>
 #      ariacompute/agent-dsh-sandbox-base:<tag>
 #      ariacompute/agent-egress-proxy:<tag>
-#      ariacompute/agent-browser-{chromium,camoufox,lightpanda,obscura,servo,gosub}:latest
+#      ariacompute/agent-browser-{chromium,camoufox,lightpanda,obscura}:latest
 #      quay.io/ariacompute/agent-<name>:<tag>
 #      ghcr.io/ariacompute/agent-<name>:<tag>
 #
@@ -21,7 +21,7 @@ name: Release
 #    a pulled image needs no rename.
 #
 #    The first four are the service images and publish `<tag>` plus `latest`.
-#    The six browser images are what `crates/aria-agent-browser/src/engine.rs`
+#    The four browser images are what `crates/aria-agent-browser/src/engine.rs`
 #    pulls by default (`.../agent-browser-<kind>:latest`), so they publish
 #    `latest` only; their per-arch tags keep the release tag so an image can
 #    still be traced back to a release. This is the only workflow that builds
@@ -45,7 +45,7 @@ name: Release
 #
 # Registry prerequisites: every repository must exist before it is pushed —
 # DockerHub auto-creates on push, but **Quay.io does not**, and GHCR packages
-# default to private. That is ten repositories per registry.
+# default to private. That is eight repositories per registry.
 on:
   release:
     types:
@@ -307,16 +307,6 @@ jobs:
             file: crates/aria-agent-browser/docker/Dockerfile.obscura
             target: ""
             build_args: ""
-          - repository: agent-browser-servo
-            context: crates/aria-agent-browser/docker
-            file: crates/aria-agent-browser/docker/Dockerfile.servo
-            target: ""
-            build_args: ""
-          - repository: agent-browser-gosub
-            context: crates/aria-agent-browser/docker
-            file: crates/aria-agent-browser/docker/Dockerfile.gosub
-            target: ""
-            build_args: ""
         arch: [amd64, arm64]
     steps:
       - name: Checkout the release tag
@@ -416,7 +406,7 @@ jobs:
       matrix:
         include:
           # `tag: ""` publishes the release tag and `latest`. `tag: latest` is
-          # for the six browser images: the catalog pulls
+          # for the four browser images: the catalog pulls
           # `ariacompute/agent-browser-<kind>:latest` and there is no versioned
           # name to publish, so only `latest` is rewritten on each release.
           - repository: agent-cloud
@@ -434,10 +424,6 @@ jobs:
           - repository: agent-browser-lightpanda
             tag: latest
           - repository: agent-browser-obscura
-            tag: latest
-          - repository: agent-browser-servo
-            tag: latest
-          - repository: agent-browser-gosub
             tag: latest
     steps:
       - name: Set up Buildx

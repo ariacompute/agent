@@ -322,27 +322,22 @@ impl BrowserSandbox {
         // that URL is non-public, the op reached an internal page through a
         // click / evaluate / fill and its content must never reach the model.
         //
-        // A Playwright-backed result **without** `url` is a protocol violation,
-        // not an old-but-compatible runner: the version handshake already proved
-        // the image is current, so the missing field means the re-check would be
-        // skipped — exactly the v10 F2 hole. Native engines (servo / gosub) keep
-        // no page across calls and are exempt.
-        match res.data.get("url").and_then(|v| v.as_str()) {
-            Some(url) => {
-                if !agent_core::seams::is_public_url(url) {
-                    return Err(BrowserError::Engine(format!(
-                        "refusing a browser result from a non-public URL: {url}"
-                    )));
-                }
-            }
-            None if self.kind().is_playwright() => {
-                return Err(BrowserError::Protocol(format!(
-                    "the `{}` runner returned a result without `url`; the page cannot be \
-                     re-checked, so the result is refused",
-                    self.kind().as_str()
-                )))
-            }
-            None => {}
+        // A success **without** `url` is a protocol violation, not an
+        // old-but-compatible runner: the version handshake already proved the
+        // image is current, so the missing field means the re-check would be
+        // skipped — exactly the v10 F2 hole. Every shipped engine is
+        // Playwright-backed and reports the page it ended on.
+        let Some(url) = res.data.get("url").and_then(|v| v.as_str()) else {
+            return Err(BrowserError::Protocol(format!(
+                "the `{}` runner returned a result without `url`; the page cannot be \
+                 re-checked, so the result is refused",
+                self.kind().as_str()
+            )));
+        };
+        if !agent_core::seams::is_public_url(url) {
+            return Err(BrowserError::Engine(format!(
+                "refusing a browser result from a non-public URL: {url}"
+            )));
         }
         Ok(BrowserResult {
             ok: true,

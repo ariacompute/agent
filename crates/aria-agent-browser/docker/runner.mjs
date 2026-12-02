@@ -6,7 +6,7 @@
  *     node /runner/runner.mjs '<BrowserRequest JSON>'
  *
  * where BrowserRequest = { "engine": "chromium"|"camoufox"|"lightpanda"|
- *                          "obscura"|"servo"|"gosub",
+ *                          "obscura",
  *                          "op": { "op": "navigate", "url": "..." }, ... }
  *
  * It writes a single JSON line to stdout:
@@ -22,15 +22,10 @@
  * The address rule lives in `address-rules.json` (one table, shared with the
  * Rust gate through `crates/aria-agent-browser/tests/runner_rules.rs`); this
  * file implements no address logic of its own.
- *
- * Native engines (servo, gosub) only support navigate + extract; every other
- * op returns { "ok": false, "error": "unsupported ..." } so the Rust side maps
- * it to BrowserError::Unsupported instead of panicking.
  */
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import child_process from "node:child_process";
 import dns from "node:dns";
 import net from "node:net";
 
@@ -309,31 +304,6 @@ async function dispatch(page, op, deps) {
 }
 
 /**
- * `argv` for a native engine, or `null` when the op is not supported.
- *
- * The URL is one argv element, never interpolated into a shell string: it comes
- * from the model, and `execSync("bin " + url)` would hand it a command line.
- */
-export function nativeArgs(engine, op) {
-  const bin = engine === "gosub" ? "gosub" : "servo";
-  if (op.op === "navigate") return op.url ? [bin, op.url] : null;
-  if (op.op === "extract") return [bin, "--dump"];
-  return null;
-}
-
-function runNative(engine, op, execFile = child_process.execFileSync) {
-  const argv = nativeArgs(engine, op);
-  if (!argv) return { ok: false, error: `unsupported op ${op.op} for ${engine}` };
-  try {
-    const out = execFile(argv[0], argv.slice(1), { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    if (op.op === "navigate") return { ok: true, data: { title: op.url, url: op.url } };
-    return { ok: true, data: { text: out ?? "" } };
-  } catch (e) {
-    return { ok: false, error: `${engine} failed: ${e.message}` };
-  }
-}
-
-/**
  * Answer one parsed request. Exported so the unit tests exercise the same
  * dispatch the container runs.
  */
@@ -346,9 +316,6 @@ export async function answer(request, deps = {}) {
   // The handshake: answer without loading a browser, so it also works in
   // images where playwright is absent.
   if (op.op === "version") return { ok: true, data: {} };
-  if (engine === "servo" || engine === "gosub") {
-    return runNative(engine, op, deps.execFile);
-  }
   return runPlaywright(engine, op, deps);
 }
 

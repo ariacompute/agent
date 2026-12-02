@@ -1,5 +1,31 @@
 # 发布说明
 
+## 治理 create-only 写入返回 409，浏览器目录只剩四个引擎
+
+v14 完整性评估里有两条「文档与测试各说各话」的行为：create-only 的治理写入在内存实现里
+能静默覆盖租户策略，而生产路径回 409；目录里还挂着两个引擎，可它们的镜像从来没带过引擎本体。
+
+### 主要变更
+
+- **create-only 就是 create-only** —— `MemoryGovernanceStore::replace_policy` 原先把
+  `expected_revision: None` 当成「不设守卫」，直接在存储行上写 `revision + 1`；
+  `PgGovernanceStore` 的 `ON CONFLICT DO NOTHING` 却回 `409`。现在内存实现先解析现有行：
+  有行且没带 revision → 返回 `policy revision conflict: expected none (create-only), current rN`
+  且**不写入**；没有行时照旧建 r2，对虚拟 r1 的 `GET` → `PATCH` 不受影响。trait 文档与 PG
+  模块文档写同一份契约（PG SQL 未改）。E2E 用例现在断言 409，且事后 revision 与 allowlist
+  原样未变。
+- **servo / gosub 是删除，不是弃用** —— 两个镜像只带 runner 与地址表、从不构建引擎本体，
+  `navigate` / `extract` 必然失败。`BrowserKind` 只留 obscura / chromium / camoufox /
+  lightpanda；`parse("servo")` 与 `parse("gosub")` 返回 `None`，env 默认值写成这两个名字会走
+  既有的「未知值回落 Chromium」。`release.yml` 只构建 8 个镜像（4 服务 + 4 浏览器），
+  `Dockerfile.servo` / `Dockerfile.gosub` 已删除。
+- **结果契约只剩一种** —— 原生引擎退场后 `is_playwright()` 与 `BrowserSpec::playwright_based`
+  没有调用者，一并删除；`BrowserSandbox` 不再给「native」结果豁免 `data.url`，任何引擎成功却
+  没带 URL 都算协议违规。`runner.mjs` 的 `node:child_process` 路径与 `nativeArgs` / `runNative`
+  同批删除。
+- **对嵌入方是破坏性变更** —— 下游若匹配过那两个枚举变体、或读过 `playwright_based`，需要跟着
+  改；保留的四个引擎名字、镜像与 env 覆盖都不变。
+
 ## 内网与气隙部署也能跑 dsh
 
 部署链路有三处默认假设能上公网：沙箱镜像从 apt + PyPI 构建、思考过滤器只信任编译进

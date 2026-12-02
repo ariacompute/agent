@@ -3025,11 +3025,13 @@ async fn cloud_builds_agents_with_the_web_family() {
     assert!(denied.content.contains("allowlist"), "{}", denied.content);
 
     // A denylist reaches every host it does not name, so the family is offered.
+    // The write is guarded by the revision the previous store call returned:
+    // `None` is create-only and would conflict with the existing row now.
     h.state
         .governance
         .replace_policy(
             &principal.id,
-            None,
+            Some(revision),
             EgressPolicy::new(0, EgressMode::Denylist, Vec::new(), Vec::new()),
         )
         .await
@@ -3144,7 +3146,7 @@ async fn a_runtime_policy_tightening_removes_the_web_family() {
     tenant.allowed.clear();
     h.state
         .governance
-        .replace_policy(&principal.id, None, tenant)
+        .replace_policy(&principal.id, Some(tenant.revision), tenant)
         .await
         .expect("tenant deny_all");
 

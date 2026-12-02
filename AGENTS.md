@@ -18,7 +18,7 @@ kept as an explicit `native` fallback (ADR-0019).
   `aria-agent-orchestrator` (sub-agents, teams, scheduled jobs), `aria-agent-sandbox`,
   `aria-agent-memo` (aria memo), `ariacompute-agent` (UniFFI cloud API client
   for Swift/Kotlin — no embedded runtime), `aria-agent-cloud`,
-  `aria-agent-ffigen`, `aria-agent-browser` (browser sandbox: six-image
+  `aria-agent-ffigen`, `aria-agent-browser` (browser sandbox: four-engine
   `BrowserCatalog` + `BrowserSandbox` + browser tool family),
   `aria-agent-rsi` (`publish = false`: event ledger, deterministic proposer,
   replay validation, versioned playbooks, skill sink, sweep)
@@ -118,7 +118,10 @@ kept as an explicit `native` fallback (ADR-0019).
    shared with `/internal/egress/policy`, so the sidecar and the in-process tools
    agree. The startup log names the source (`tenant_store` / `env_bootstrap`).
    Policy mutations are revision-guarded: a stale write gets
-   `409 Conflict`, never a last-writer-wins overwrite. `SandboxLifecycle` and task
+   `409 Conflict`, never a last-writer-wins overwrite. A write without
+   `expected_revision` is create-only on **both** stores — it creates the first
+   row (r2) and conflicts once a row exists, never silently replacing an
+   allowlist (v14 F4). `SandboxLifecycle` and task
    state are orthogonal — never report one as the other. Credential rotation has
    no cache window. Idle detection uses five signals (HTTP, exec, processes,
    connections, jobs), never inbound HTTP alone. See ADR-0021..0025.
@@ -190,15 +193,14 @@ kept as an explicit `native` fallback (ADR-0019).
 12. **Browser sandbox (sandbox-embedded browser).** The `aria-agent-browser`
     crate provides a pluggable `BrowserEngine` and a `BrowserSandbox` that
     reuses the existing Docker/Kata container path and `SandboxResourceLimits`.
-    A `BrowserCatalog` registers six browser images — `servo`, `obscura`,
-    `chromium`, `gosub`, `camoufox`, `lightpanda` — each a separate sandbox
-    container image (Playwright-family Chromium/Camoufox/Lightpanda share a base
-    image + per-engine runner; Obscura is a Chromium stealth layer; Servo/Gosub
-    are minimal native-engine images). Every release publishes them as
-    `ariacompute/agent-browser-<kind>:latest`; the Servo/Gosub images carry the
-    runner and its address table but **not** the engine binary, so their
-    `navigate` / `extract` report the missing binary instead of the image.
-    Images are overridable per kind via
+    A `BrowserCatalog` registers four browser images — `obscura`, `chromium`,
+    `camoufox`, `lightpanda` — each a separate sandbox container image. All four
+    are Playwright-driven: Chromium/Camoufox/Lightpanda share a base image +
+    per-engine runner, and Obscura is a Chromium stealth layer. Every release
+    publishes them as `ariacompute/agent-browser-<kind>:latest`. The former
+    Servo/Gosub engines were removed (v14 F5): their images carried the runner
+    and its address table but **not** the engine binary, so `navigate` /
+    `extract` could never work. Images are overridable per kind via
     `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`. The agent can **dynamically
     select/switch** the active browser image at runtime via the `browser_use`
     tool, which tears down the current container and re-pulls the chosen image,
@@ -220,8 +222,8 @@ kept as an explicit `native` fallback (ADR-0019).
     (`docker/address-rules.json`) with one corpus, asserted from both sides by
     `tests/runner_rules.rs` (cargo) and `docker/runner.test.mjs`
     (`just runner-test`). The lexical guard in `browser_evaluate` is an early
-    failure only — never grow it expecting a boundary. Native engines (servo,
-    gosub) gracefully degrade unsupported ops to `BrowserError::Unsupported`. See
+    failure only — never grow it expecting a boundary. An op the runner refuses
+    degrades to `BrowserError::Unsupported`. See
     `docs/adr/0012-browser-sandbox.md`.
 13. **Memo is fully wired into the run loop.** The `aria-agent-memo` store is not
     just a recall/memorize backend — the agent (a) supplements vector `recall`
@@ -528,8 +530,8 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   runners and publishes them to DockerHub, Quay.io and GHCR under those same
   names (tag + `latest`; the per-arch `:<tag>-amd64` / `:<tag>-arm64` stay
   published and `images-merge` creates the multi-arch manifest with `buildx
-  imagetools`). It also builds the **six browser images** —
-  `ariacompute/agent-browser-{chromium,camoufox,lightpanda,obscura,servo,gosub}`,
+  imagetools`). It also builds the **four browser images** —
+  `ariacompute/agent-browser-{chromium,camoufox,lightpanda,obscura}`,
   from `crates/aria-agent-browser/docker/` with the context pointed at that
   directory; the three Playwright variants share `Dockerfile.playwright` and
   differ only by `ENGINE=`. Because `BrowserCatalog` names them, they publish

@@ -1577,12 +1577,76 @@ Verified locally: `cargo test -p agent-tests --test conventions` **19 passed**;
 the guard covers the failure mode and the pipeline job is the end-to-end check.
 Docs updated: `requirements.md` §6 and `AGENTS.md`.
 
+## v14 assessment fixes (F4 / F5)
+
+Reference: `agent-completeness-assessment-v14.md` §6.
+
+**F4 — a create-only policy write could silently replace the tenant's egress
+policy.** `MemoryGovernanceStore::replace_policy` treated
+`expected_revision: None` as "ignore the guard": it read the row (or the virtual
+`deny_all` at r1) and wrote `revision + 1`, while `PgGovernanceStore` ran
+`ON CONFLICT DO NOTHING` and answered `409`. The in-memory store now resolves the
+stored row first: with a row present and no expected revision it returns
+`policy revision conflict: expected none (create-only), current rN` **without
+writing**; with no row it still creates r2, so `GET` → `PATCH` against the
+virtual r1 still works. The `GovernanceStore` trait doc and the PG module doc now
+state the same contract. Tests: new
+`a_create_only_write_never_overwrites_an_existing_row` (the row stays at r2 with
+its allowlist after the 409), `patch_is_the_first_write_for_a_tenant_without_a_row`
+still pins the r1 bootstrap, and
+`governance_policy_revisions_and_scopes_over_a_real_socket` adds the HTTP 409 +
+unchanged r3 assertions. Two api tests that did a second create-only write now
+send the revision they just read.
+
+**F5 — servo and gosub removed (feature and images).** Both images carried the
+runner and its address table but never built the engine binary, so their
+`navigate` / `extract` could only fail; the catalog still advertised six engines.
+The removal is complete rather than a "bring your own engine" label:
+
+- `BrowserKind` has four variants (obscura, chromium, camoufox, lightpanda);
+  `parse("servo")` / `parse("gosub")` are `None`, and an env default naming them
+  falls back to Chromium through the existing unknown-value path.
+- `BrowserKind::is_playwright()` and `BrowserSpec::playwright_based` are gone
+  (all four are Playwright-driven), and `BrowserSandbox` no longer exempts
+  "native" results from `data.url` — a success without it is a protocol
+  violation for every engine.
+- `runner.mjs` lost the `node:child_process` import, `nativeArgs` / `runNative`
+  and the servo/gosub branch; a removed name takes the Playwright path and
+  degrades to "playwright is not installed".
+- `Dockerfile.servo` / `Dockerfile.gosub` are deleted; `release.yml` builds eight
+  images (four service + four browser) instead of ten.
+  `the_browser_images_are_published_agent_names` now pins the four catalog rows
+  and asserts the removed names, release rows, images and Dockerfiles stay absent.
+- Docs and env tables (`README*`, `requirements.md`, `AGENTS.md`, ADR-0012,
+  `.env.example`, `docs/intranet-deployment.md`, `docs/sandbox-dsh-feasibility.md`)
+  describe four engines and note the removal.
+
+**Release notes** — `releasenotes.md` / `releasenotes_cn.md` /
+`releasenotes_emoji.md` gain one top section covering both findings (the 409 on an
+unguarded create-only write, the two removed engines, 10 → 8 images, the single
+`data.url` contract, and the breaking enum/`playwright_based` removal). No earlier
+section carried a stale "six engines" or servo/gosub claim, so nothing was
+rewritten.
+
+Verified: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets
+-- -D warnings` and the same with `--all-features`; `cargo test --workspace`
+**1501 passed / 0 failed / 0 ignored**; `cargo test --workspace --all-features`
+**1502 / 0 / 0**; `cargo test -p agent-tests --test conventions` **19 passed**;
+`cargo test -p agent-tests --test e2e_http` **24/24**; `node --test
+crates/aria-agent-browser/docker/runner.test.mjs` **10/10**; `./scripts/coverage.sh`
+**38793/38806 measured, 38793/38793 included (100.00%)**, 13 closing-delimiter
+artifacts, both passes exit 0. PG-gated `store::governance` cases skip
+without `DATABASE_URL`; the PG SQL was not touched.
+
+API note: dropping the two enum variants, `is_playwright()` and the
+`playwright_based` field is a breaking change for downstream code that matched
+them; the four remaining engines keep their names, images and env overrides.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.
 * Exercise the published browser images from CI: `release.yml` builds and pushes
-  all six, but nothing spawns one — a live `browser_*` run is only covered
-  locally and `servo` / `gosub` still ship the runner without the engine binary.
-  Runtime orchestration itself is tested without a daemon.
+  all four, but nothing spawns one — a live `browser_*` run is only covered
+  locally. Runtime orchestration itself is tested without a daemon.
 * Downstream migrations (not in this repo): `docs/followups/playground-migration.md`,
   `docs/followups/serve-copy-migration.md`, `docs/followups/cockpit-client-migration.md`.

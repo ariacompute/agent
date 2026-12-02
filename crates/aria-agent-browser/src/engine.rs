@@ -1,16 +1,15 @@
 //! `BrowserEngine` abstraction, the op/result wire protocol, and the browser
 //! image catalog.
 //!
-//! The agent supports **six** browser engines, each shipped as its own sandbox
+//! The agent supports **four** browser engines, each shipped as its own sandbox
 //! container image under the published `ariacompute/agent-browser-<kind>` name:
-//! `servo`, `obscura`, `chromium` (Playwright + playwright‑captcha), `gosub`,
-//! `camoufox`, `lightpanda`. `release.yml` builds and publishes all six, so the
-//! defaults below are pullable rather than local-only tags. A single
-//! `runner.mjs` (baked into every
-//! image) reads a JSON op on its command line and emits a JSON result, so the
-//! Rust side only has to spawn a container and forward ops — no engine‑specific
-//! code path is needed here. Native engines (Servo/Gosub) return
-//! `Unsupported` for operations they cannot perform instead of panicking.
+//! `obscura`, `chromium` (Playwright + playwright‑captcha), `camoufox`,
+//! `lightpanda`. `release.yml` builds and publishes all four, so the defaults
+//! below are pullable rather than local-only tags. A single `runner.mjs` (baked
+//! into every image) reads a JSON op on its command line and emits a JSON
+//! result, so the Rust side only has to spawn a container and forward ops — no
+//! engine‑specific code path is needed here. Every engine is Playwright‑driven,
+//! so every success must report the page URL it ended on.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -24,14 +23,10 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserKind {
-    /// Rust browser engine (research/WIP). Navigate + extract only.
-    Servo,
     /// Anti‑bot / stealth layer (Chromium‑based fingerprint evasion + captcha).
     Obscura,
     /// Chromium via Playwright, with the playwright‑captcha integration. Default.
     Chromium,
-    /// Rust browser engine (WIP). Navigate + extract only.
-    Gosub,
     /// Firefox‑based anti‑detect browser (Playwright compatible).
     Camoufox,
     /// Lightweight headless browser purpose‑built for AI agents.
@@ -42,10 +37,8 @@ impl BrowserKind {
     /// Parse the stable string form (case‑insensitive).
     pub fn parse(s: &str) -> Option<BrowserKind> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "servo" => Some(BrowserKind::Servo),
             "obscura" => Some(BrowserKind::Obscura),
             "chromium" => Some(BrowserKind::Chromium),
-            "gosub" => Some(BrowserKind::Gosub),
             "camoufox" => Some(BrowserKind::Camoufox),
             "lightpanda" => Some(BrowserKind::Lightpanda),
             _ => None,
@@ -55,25 +48,11 @@ impl BrowserKind {
     /// The stable string form.
     pub fn as_str(&self) -> &'static str {
         match self {
-            BrowserKind::Servo => "servo",
             BrowserKind::Obscura => "obscura",
             BrowserKind::Chromium => "chromium",
-            BrowserKind::Gosub => "gosub",
             BrowserKind::Camoufox => "camoufox",
             BrowserKind::Lightpanda => "lightpanda",
         }
-    }
-
-    /// Whether this engine is driven through the Playwright protocol (Chromium,
-    /// Camoufox, Lightpanda, Obscura). Native engines (Servo, Gosub) are not.
-    pub fn is_playwright(&self) -> bool {
-        matches!(
-            self,
-            BrowserKind::Chromium
-                | BrowserKind::Camoufox
-                | BrowserKind::Lightpanda
-                | BrowserKind::Obscura
-        )
     }
 }
 
@@ -200,8 +179,6 @@ pub struct BrowserSpec {
     pub kind: BrowserKind,
     /// Container image used to spawn the browser sandbox.
     pub image: String,
-    /// Drives the runner via the Playwright protocol.
-    pub playwright_based: bool,
     /// Enables fingerprint / anti‑bot stealth.
     pub stealth: bool,
     /// Enables captcha solving (playwright‑captcha / obscura).
@@ -235,7 +212,6 @@ impl BrowserCatalog {
             BrowserSpec {
                 kind: Chromium,
                 image: "ariacompute/agent-browser-chromium:latest".into(),
-                playwright_based: true,
                 stealth: false,
                 captcha: true,
             },
@@ -245,7 +221,6 @@ impl BrowserCatalog {
             BrowserSpec {
                 kind: Camoufox,
                 image: "ariacompute/agent-browser-camoufox:latest".into(),
-                playwright_based: true,
                 stealth: true,
                 captcha: true,
             },
@@ -255,7 +230,6 @@ impl BrowserCatalog {
             BrowserSpec {
                 kind: Lightpanda,
                 image: "ariacompute/agent-browser-lightpanda:latest".into(),
-                playwright_based: true,
                 stealth: false,
                 captcha: false,
             },
@@ -265,29 +239,8 @@ impl BrowserCatalog {
             BrowserSpec {
                 kind: Obscura,
                 image: "ariacompute/agent-browser-obscura:latest".into(),
-                playwright_based: true,
                 stealth: true,
                 captcha: true,
-            },
-        );
-        specs.insert(
-            Servo,
-            BrowserSpec {
-                kind: Servo,
-                image: "ariacompute/agent-browser-servo:latest".into(),
-                playwright_based: false,
-                stealth: false,
-                captcha: false,
-            },
-        );
-        specs.insert(
-            Gosub,
-            BrowserSpec {
-                kind: Gosub,
-                image: "ariacompute/agent-browser-gosub:latest".into(),
-                playwright_based: false,
-                stealth: false,
-                captcha: false,
             },
         );
         Self { specs }
@@ -398,10 +351,8 @@ mod tests {
     #[test]
     fn kind_roundtrip_parse_and_str() {
         for k in [
-            BrowserKind::Servo,
             BrowserKind::Obscura,
             BrowserKind::Chromium,
-            BrowserKind::Gosub,
             BrowserKind::Camoufox,
             BrowserKind::Lightpanda,
         ] {
@@ -413,32 +364,20 @@ mod tests {
         }
         assert_eq!(BrowserKind::parse("nope"), None);
         assert_eq!(BrowserKind::parse(""), None);
-    }
-
-    #[test]
-    fn is_playwright_flags() {
-        assert!(BrowserKind::Chromium.is_playwright());
-        assert!(BrowserKind::Camoufox.is_playwright());
-        assert!(BrowserKind::Lightpanda.is_playwright());
-        assert!(BrowserKind::Obscura.is_playwright());
-        assert!(!BrowserKind::Servo.is_playwright());
-        assert!(!BrowserKind::Gosub.is_playwright());
+        // v14 F5: the two native engines were removed, names included.
+        assert_eq!(BrowserKind::parse("servo"), None);
+        assert_eq!(BrowserKind::parse("gosub"), None);
     }
 
     #[test]
     fn catalog_contains_all_kinds() {
         // `image_for` reads the environment, so clear the overrides while this
         // runs instead of racing with the override tests.
-        let _env = EnvGuard::apply(&[
-            ("ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM", None),
-            ("ARIACOMPUTE_BROWSER_IMAGE_SERVO", None),
-        ]);
+        let _env = EnvGuard::apply(&[("ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM", None)]);
         let cat = BrowserCatalog::builtin();
         for k in [
-            BrowserKind::Servo,
             BrowserKind::Obscura,
             BrowserKind::Chromium,
-            BrowserKind::Gosub,
             BrowserKind::Camoufox,
             BrowserKind::Lightpanda,
         ] {

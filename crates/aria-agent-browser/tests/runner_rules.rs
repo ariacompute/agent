@@ -222,12 +222,7 @@ fn the_runner_and_the_control_plane_agree_on_the_protocol() {
 /// The table is only the rule if the images actually carry it.
 #[test]
 fn every_browser_image_copies_the_rule_table() {
-    for dockerfile in [
-        "docker/Dockerfile.playwright",
-        "docker/Dockerfile.obscura",
-        "docker/Dockerfile.servo",
-        "docker/Dockerfile.gosub",
-    ] {
+    for dockerfile in ["docker/Dockerfile.playwright", "docker/Dockerfile.obscura"] {
         let source = read(dockerfile);
         assert!(
             source.contains("COPY address-rules.json /runner/address-rules.json"),

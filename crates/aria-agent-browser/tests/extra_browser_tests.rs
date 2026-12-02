@@ -376,12 +376,12 @@ async fn engine_errors_round_trip_from_the_runner() {
     assert!(matches!(bs.extract().await, Err(BrowserError::Engine(_))));
     // Unsupported ops name the engine.
     let bs = sandbox(
-        r#"{"ok":false,"error":"unsupported op for gosub"}"#,
-        BrowserKind::Gosub,
+        r#"{"ok":false,"error":"unsupported op for lightpanda"}"#,
+        BrowserKind::Lightpanda,
     );
     assert!(matches!(
         bs.screenshot().await,
-        Err(BrowserError::Unsupported(kind, _)) if kind == "gosub"
+        Err(BrowserError::Unsupported(kind, _)) if kind == "lightpanda"
     ));
 }
 
@@ -454,21 +454,21 @@ async fn handler_covers_the_whole_tool_family() {
         .run(
             &call(
                 "browser_use",
-                json!({"engine": "servo", "image": "custom/servo:1"}),
+                json!({"engine": "lightpanda", "image": "custom/lightpanda:1"}),
             ),
             &ctx,
             "s",
         )
         .await;
     assert!(!switched.is_error, "{}", switched.content);
-    assert_eq!(bs.kind(), BrowserKind::Servo);
+    assert_eq!(bs.kind(), BrowserKind::Lightpanda);
 
     // `browser_use` without an engine keeps the active one.
     let kept = handler
         .run(&call("browser_use", json!({})), &ctx, "s")
         .await;
     assert!(!kept.is_error, "{}", kept.content);
-    assert_eq!(bs.kind(), BrowserKind::Servo);
+    assert_eq!(bs.kind(), BrowserKind::Lightpanda);
 }
 
 #[tokio::test]
@@ -626,15 +626,6 @@ async fn a_playwright_result_without_a_page_url_is_refused() {
         matches!(&err, BrowserError::Protocol(m) if m.contains("without `url`")),
         "{err}"
     );
-}
-
-/// Native engines keep no page across calls, so they legitimately report no
-/// URL; the protocol handshake still applies to them.
-#[tokio::test]
-async fn a_native_engine_result_needs_no_page_url() {
-    let inner = FakeSandbox::no_url(r#"{"ok":true,"data":{"title":"servo","text":"body"}}"#);
-    let bs = sandbox_with(inner, BrowserKind::Servo);
-    assert_eq!(bs.extract().await.unwrap().data()["text"], "body");
 }
 
 /// A non-public URL in the runner's report is still refused (v10 F2), and a

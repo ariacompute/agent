@@ -21,7 +21,6 @@ import {
   isPublicAddress,
   isPublicTarget,
   loadRules,
-  nativeArgs,
   withProtocol,
 } from "./runner.mjs";
 
@@ -78,10 +77,6 @@ test("the version op answers without a browser", async () => {
     { engine: "chromium", op: { op: "version" } },
     {
       playwright: {},
-      // Any real page work would need this; a version probe must not touch it.
-      execFile: () => {
-        throw new Error("the version probe must not run a command");
-      },
     }
   );
   assert.deepEqual(result, { ok: true, data: {} });
@@ -100,56 +95,14 @@ test("unknown and malformed requests never throw", async () => {
   assert.deepEqual(await answer(null), { ok: false, error: "missing request argument" });
   assert.deepEqual(await answer({ engine: "chromium" }), { ok: false, error: "missing op" });
 
-  const unsupported = await answer(
-    { engine: "servo", op: { op: "click", selector: "#x" } },
-    { execFile: () => "" }
+  // A removed engine name is no longer special-cased: it takes the Playwright
+  // path, which reports the missing browser instead of pretending to run.
+  const removed = await answer(
+    { engine: "servo", op: { op: "navigate", url: "https://example.com/" } },
+    { playwright: {} }
   );
-  assert.equal(unsupported.ok, false);
-  assert.match(unsupported.error, /unsupported op click for servo/);
-
-  const noUrl = await answer({ engine: "servo", op: { op: "navigate" } }, { execFile: () => "" });
-  assert.equal(noUrl.ok, false);
-  assert.match(noUrl.error, /unsupported op navigate for servo/);
-});
-
-test("native engines get an argv, never a shell string", async () => {
-  const hostile = "https://x.test/; id";
-  assert.deepEqual(nativeArgs("servo", { op: "navigate", url: hostile }), ["servo", hostile]);
-  assert.deepEqual(nativeArgs("gosub", { op: "extract" }), ["gosub", "--dump"]);
-  assert.equal(nativeArgs("servo", { op: "screenshot" }), null);
-
-  // A hostile URL stays one argument: `execFile` never sees a shell string.
-  let seen;
-  const result = await answer(
-    { engine: "gosub", op: { op: "navigate", url: hostile } },
-    {
-      execFile: (bin, argv) => {
-        seen = [bin, ...argv];
-        return "";
-      },
-    }
-  );
-  assert.deepEqual(seen, ["gosub", hostile]);
-  assert.equal(result.ok, true);
-  assert.equal(result.data.url, hostile);
-
-  const extract = await answer(
-    { engine: "servo", op: { op: "extract" } },
-    { execFile: () => "page text" }
-  );
-  assert.equal(extract.ok, true);
-  assert.equal(extract.data.text, "page text");
-
-  const broken = await answer(
-    { engine: "servo", op: { op: "navigate", url: "https://x.test/" } },
-    {
-      execFile: () => {
-        throw new Error("servo: not found");
-      },
-    }
-  );
-  assert.equal(broken.ok, false);
-  assert.match(broken.error, /servo failed: servo: not found/);
+  assert.equal(removed.ok, false);
+  assert.match(removed.error, /playwright is not installed/);
 });
 
 test("isPublicTarget refuses internal spellings and resolves names", async () => {

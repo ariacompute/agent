@@ -1,9 +1,9 @@
 //! `agent-browser` — browser capability for the agent platform.
 //!
 //! Provides:
-//! * [`BrowserKind`] / [`BrowserCatalog`] — the six browser engines and their
-//!   container images (servo, obscura, chromium, gosub, camoufox, lightpanda),
-//!   with env‑override and graceful degradation for native engines.
+//! * [`BrowserKind`] / [`BrowserCatalog`] — the four Playwright‑driven browser
+//!   engines and their container images (obscura, chromium, camoufox,
+//!   lightpanda), with per‑engine env overrides.
 //! * [`BrowserEngine`] — the stable operation contract (navigate / extract /
 //!   click / fill / screenshot / evaluate / solve_captcha / switch_to).
 //! * [`BrowserSandbox`] — a sandbox backend that runs a browser inside a

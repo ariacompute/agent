@@ -5,9 +5,9 @@
 #   docker build -f Dockerfile.playwright --build-arg ENGINE=camoufox   -t ariacompute/agent-browser-camoufox:latest .
 #   docker build -f Dockerfile.playwright --build-arg ENGINE=lightpanda -t ariacompute/agent-browser-lightpanda:latest .
 #
-# `release.yml` builds all six browser images (this file x3, plus obscura,
-# servo and gosub) for linux/amd64 + linux/arm64 and publishes them to
-# DockerHub, Quay.io and GHCR under those names.
+# `release.yml` builds all four browser images (this file x3, plus obscura)
+# for linux/amd64 + linux/arm64 and publishes them to DockerHub, Quay.io and
+# GHCR under those names.
 #
 # The runner is engine-agnostic; only the installed browser binaries differ.
 ARG PLAYWRIGHT_TAG=1.47.0

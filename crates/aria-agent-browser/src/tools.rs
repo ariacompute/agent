@@ -83,7 +83,7 @@ pub fn browser_tools() -> Vec<Tool> {
         Tool {
             name: "browser_use".into(),
             description:
-                "Switch the active browser engine at runtime (servo|obscura|chromium|gosub|camoufox|lightpanda). \
+                "Switch the active browser engine at runtime (obscura|chromium|camoufox|lightpanda). \
                  Optionally override the container image."
                     .into(),
             parameters: json!({

@@ -6,7 +6,9 @@
 //! written at revision 2 (revision 1 is the virtual `deny_all` a tenant reads
 //! before it has a row), and it can be created either by a create-only write
 //! (`expected_revision: None`, i.e. `PUT`) or by a guarded write that echoed that
-//! virtual r1 (`GET` -> `PATCH`) — both leave the same row behind.
+//! virtual r1 (`GET` -> `PATCH`) — both leave the same row behind. A create-only
+//! write against a tenant that already has a row conflicts; it never replaces
+//! the stored policy. The in-memory backend applies the same rules (v14 F4).
 //!
 //! DB-backed behaviour is exercised by tests gated on `DATABASE_URL` (they skip
 //! when it is unset — never faked).

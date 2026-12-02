@@ -1,5 +1,41 @@
 # Release notes
 
+## A create-only policy write is a 409, and the browser catalog is down to four engines
+
+Two findings from the v14 completeness assessment were places where the docs and
+the tests told different stories. A create-only governance write could silently
+replace the tenant policy in the in-memory store while production answered 409,
+and two browser engines sat in the catalog although their images never carried an
+engine binary.
+
+### Highlights
+
+- **Create-only means create-only** — `MemoryGovernanceStore::replace_policy`
+  treated `expected_revision: None` as "no guard" and wrote `revision + 1` over
+  the stored row, while `PgGovernanceStore` answered `409` from
+  `ON CONFLICT DO NOTHING`. The in-memory store now resolves the row first: a row
+  present with no expected revision returns
+  `policy revision conflict: expected none (create-only), current rN` **without
+  writing**; no row still creates r2, so `GET` → `PATCH` against the virtual r1
+  keeps working. The trait doc and the PG module doc state the same contract (the
+  PG SQL is untouched). The E2E test now asserts the 409 and that the revision
+  and allowlist are unchanged afterwards.
+- **servo and gosub are removed, not deprecated** — both images shipped the
+  runner and its address table but never built the engine, so `navigate` /
+  `extract` could only fail. `BrowserKind` keeps obscura / chromium / camoufox /
+  lightpanda; `parse("servo")` and `parse("gosub")` are `None`, and an env default
+  naming either falls back to Chromium through the existing unknown-value path.
+  `release.yml` builds eight images (four service + four browser) instead of ten,
+  and `Dockerfile.servo` / `Dockerfile.gosub` are deleted.
+- **One result contract** — with the native engines gone, `is_playwright()` and
+  `BrowserSpec::playwright_based` had no remaining caller and are gone too, and
+  `BrowserSandbox` no longer exempts a "native" result from `data.url`: a success
+  without it is a protocol violation on every engine. `runner.mjs` lost its
+  `node:child_process` path together with `nativeArgs` / `runNative`.
+- **Breaking for embedders** — downstream code that matched the two enum
+  variants or read `playwright_based` has to be updated; the four remaining
+  engines keep their names, images and env overrides.
+
 ## dsh runs on an intranet or air-gapped host
 
 The deployment assumed public internet in three places: the sandbox image was

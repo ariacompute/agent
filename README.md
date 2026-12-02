@@ -111,7 +111,7 @@ of truth for both persistence and SSE streaming.
 |--------|------------|
 | **aria-agent-memo** | On-device / embedded **context store** (aria memo / SQLite, the same `memories` schema as the `aria-memo` CLI) implementing `aria-agent-core::context`. |
 | **aria-agent-sandbox** | Pluggable `Sandbox`: Docker (default) / Kata / Cube / Browser. |
-| **aria-agent-browser** | Browser sandbox: six-image `BrowserCatalog` + `BrowserSandbox` (reuses Docker/Kata) + browser tool family. |
+| **aria-agent-browser** | Browser sandbox: four-engine `BrowserCatalog` + `BrowserSandbox` (reuses Docker/Kata) + browser tool family. |
 | **aria-agent-core** | Agent shell: `recall → runtime → memorize`, seams (`agent_loop` included), session event stream, tool pipeline, prompt assembly. |
 | **aria-agent-dsh** | The `agent_loop` seam's DeepSeek Harness provider: stdio JSON-RPC transport, per-session runtime pool, containerised session workspace, approval/question bridge, notification → `AgentEvent` mapping. |
 | **aria-agent-plugin** | Plugin registry: manifests, seam keys/roles, dependency topo-sort, cycle + core-uniqueness checks, frozen snapshot. |
@@ -287,8 +287,8 @@ cp .env.example .env
 | `SANDBOX_MEMORY` | `512m` | Per-tool sandbox memory cap, human-readable units (`512m`, `1g`, …). Applied to Docker & Kata; best-effort for Cube. |
 | `SANDBOX_PIDS_LIMIT` | `256` | Max processes inside the sandbox (pids cgroup). Applied to Docker & Kata; best-effort for Cube. |
 | `NGINX_PORT` | `80` | Host port published by the `nginx` reverse proxy (forwards to `cloud:3000`). |
-| `ARIACOMPUTE_BROWSER_ENGINE` | `chromium` | Engine a browser run starts with (`servo` \| `obscura` \| `chromium` \| `gosub` \| `camoufox` \| `lightpanda`). Unrecognized values fall back to Chromium instead of failing boot. |
-| `ARIACOMPUTE_BROWSER_IMAGE_<KIND>` | _(unset)_ | Per-browser image override for the browser sandbox; `<KIND>` ∈ `SERVO` / `OBSCURA` / `CHROMIUM` / `GOSUB` / `CAMOUFOX` / `LIGHTPANDA` (e.g. `ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM=my/playwright:latest`). Falls back to the built-in default. |
+| `ARIACOMPUTE_BROWSER_ENGINE` | `chromium` | Engine a browser run starts with (`obscura` \| `chromium` \| `camoufox` \| `lightpanda`). Unrecognized values — including the removed `servo` / `gosub` names — fall back to Chromium instead of failing boot. |
+| `ARIACOMPUTE_BROWSER_IMAGE_<KIND>` | _(unset)_ | Per-browser image override for the browser sandbox; `<KIND>` ∈ `OBSCURA` / `CHROMIUM` / `CAMOUFOX` / `LIGHTPANDA` (e.g. `ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM=my/playwright:latest`). Falls back to the built-in default. |
 
 > `.env` is git-ignored; `.env.example` is the committed template. Compose
 > auto-loads `.env` for variable substitution and the `cloud` service also reads
@@ -329,7 +329,7 @@ docker pull quay.io/ariacompute/agent-dsh-sandbox:<tag>   # Quay.io
 docker pull ghcr.io/ariacompute/agent-egress-proxy:<tag>  # GHCR
 ```
 
-The same release also builds the **six browser images** — they are what
+The same release also builds the **four browser images** — they are what
 `BrowserCatalog` pulls by default, so `browser_*` works on a deployment that
 never builds anything locally:
 
@@ -338,16 +338,13 @@ docker pull ariacompute/agent-browser-chromium:latest
 docker pull ariacompute/agent-browser-camoufox:latest
 docker pull ariacompute/agent-browser-lightpanda:latest
 docker pull ariacompute/agent-browser-obscura:latest
-docker pull ariacompute/agent-browser-servo:latest
-docker pull ariacompute/agent-browser-gosub:latest
 ```
 
-Those six are moving `latest` tags (the catalog names them that way); the
-per-arch tags carry the release tag so an image can still be traced back.
-`servo` / `gosub` ship the runner but not the engine binary: the protocol
-handshake succeeds and `navigate` / `extract` report `servo failed: …` until a
-deployment layers the engine in. Use `ARIACOMPUTE_BROWSER_IMAGE_<KIND>` to pin a
-different reference.
+Those four are moving `latest` tags (the catalog names them that way); the
+per-arch tags carry the release tag so an image can still be traced back. Use
+`ARIACOMPUTE_BROWSER_IMAGE_<KIND>` to pin a different reference. The former
+`servo` / `gosub` engines were removed: their images carried the runner but not
+the engine binary, so `navigate` / `extract` could never work.
 
 Compose and `just` use the same names locally, so a pulled image needs no
 rename: pull `:latest` to run it directly, or tag a `:<tag>` to `:latest`. The
@@ -658,7 +655,7 @@ execution, so every browser container is capped by `SANDBOX_CPUS`,
 `SANDBOX_MEMORY`, and `SANDBOX_PIDS_LIMIT` and reaches the daemon through
 `DOCKER_HOST` / `ARIA_DOCKER_SOCKET` exactly like a shell tool.
 
-A `BrowserCatalog` registers **six** browser images, each launched as its own
+A `BrowserCatalog` registers **four** browser images, each launched as its own
 sandbox container:
 
 | Kind | Engine | Notes |
@@ -667,13 +664,11 @@ sandbox container:
 | `camoufox` | Camoufox (Firefox-based) | Anti-detect / anti-bot profile; Playwright-compatible. |
 | `lightpanda` | Lightpanda | AI-native headless browser; lightweight extraction. |
 | `obscura` | Chromium stealth layer | Fingerprint / bot-mitigation layer over Chromium (`obscura`). |
-| `servo` | Servo (Rust) | Native engine; navigate + extract only, other ops degrade to `Unsupported`. |
-| `gosub` | Gosub engine (Rust) | Native engine; navigate + extract only, other ops degrade to `Unsupported`. |
 
 Each kind is published as `ariacompute/agent-browser-<kind>:latest` by
 `release.yml`, so a deployment without a local build can pull the image the
-catalog names. `servo` / `gosub` ship the runner without the engine binary (see
-the build section above).
+catalog names. The former `servo` / `gosub` native engines were removed because
+their images never carried the engine binary.
 
 The family is on for every run — `sandbox_provider` does not gate it (see below) —
 and starts on the `chromium` engine. Choose a different engine either at startup
@@ -1547,7 +1542,8 @@ Coverage and limits:
 container, network, image and boot-time health.
 
 Cloud endpoints (all `principal_id`-scoped): `GET|PUT|PATCH
-/v1/governance/egress-policy` (revision-guarded; stale writes get `409`), `GET
+/v1/governance/egress-policy` (revision-guarded; stale writes get `409`, and a
+`PUT` without `expected_revision` is create-only — `409` once a row exists), `GET
 /v1/governance/audit`, `GET /v1/governance/audit/export`, `GET
 /v1/governance/usage`, `GET /v1/governance/status`, credential metadata under
 `/v1/governance/credentials`, and checkpoints under `/v1/governance/checkpoints`
@@ -1579,7 +1575,7 @@ Detailed design records live under [`docs/adr/`](./docs/adr), written in English
 | [OpenAI beta Agents API](./docs/adr/0009-openai-beta-agents-api.md) | Streaming event envelope contract |
 | [Context storage pgvector](./docs/adr/0010-context-storage-pgvector.md) | Why pgvector is mandatory for cloud context |
 | [Memory backend switch](./docs/adr/0011-memory-backend-switch.md) | `cloud` / `local` / `both` selection and merge |
-| [Browser sandbox](./docs/adr/0012-browser-sandbox.md) | Six-image `BrowserCatalog` and `BrowserSandbox` |
+| [Browser sandbox](./docs/adr/0012-browser-sandbox.md) | Four-engine `BrowserCatalog` and `BrowserSandbox` |
 | [Agent–memo integration](./docs/adr/0013-agent-memo-integration.md) | Memory graph, auto-compact, memo tool family |
 | [Plugin capability seams](./docs/adr/0014-plugin-capability-seams.md) | Capability seams, plugin registry, precedence and the frozen snapshot |
 | [Session event stream](./docs/adr/0015-session-event-stream.md) | Append-only session events, replay projection, usage and compaction |

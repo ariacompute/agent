@@ -91,9 +91,9 @@ docker tag "ariacompute/agent-dsh-sandbox-base:${TAG}" ariacompute/agent-dsh-san
 docker tag "ariacompute/agent-egress-proxy:${TAG}" ariacompute/agent-egress-proxy:local
 ```
 
-The same release builds the six browser images
+The same release builds the four browser images
 (`ariacompute/agent-browser-<kind>:latest`, `kind` ∈ `chromium`, `camoufox`,
-`lightpanda`, `obscura`, `servo`, `gosub`), so a site that uses the browser
+`lightpanda`, `obscura`), so a site that uses the browser
 sandbox can pull them instead of building:
 
 ```bash
@@ -334,11 +334,11 @@ DSH_HOME=/tmp/dsh-home DSH_CA_CERT=/etc/aria/ca.pem "$DSH_BIN" --profile sdk
 * The `aria-agent-cloud` image is not rebuilt inside a pure air gap: the
   workspace has git dependencies and no vendored crate registry. Ship the
   pre-built image in the bundle.
-* The six browser images are not part of the default bundle, but every release
+* The four browser images are not part of the default bundle, but every release
   publishes them as `ariacompute/agent-browser-<kind>:latest`. Add them with
-  `--image` if you use the browser sandbox. The `servo` and `gosub` images carry
-  the runner only — the engine binary is not built, so `navigate` / `extract`
-  fail with `<engine> failed: …` until you layer one in.
+  `--image` if you use the browser sandbox. The former `servo` / `gosub` images
+  were removed because they never carried the engine binary, so their
+  `navigate` / `extract` could not work.
 * One bundle is shared by the filter and `dsh`; per-endpoint trust is not
   configurable.
 * On a `dsh` upgrade, re-check that the new Node SEA runtime still honours

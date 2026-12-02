@@ -8,35 +8,38 @@ Accepted.
 
 The agent needs to operate a real browser from within its execution sandbox so it
 can navigate, scrape, interact with, and solve anti‑bot challenges on web pages.
-Six engines were evaluated as references:
+Four engines are supported:
 
-- **servo** — Rust browser engine (WIP).
 - **obscura** — anti‑bot / stealth layer (Chromium‑based fingerprint evasion).
 - **Chromium / Playwright** (+ `playwright-captcha`) — most mature automation backend.
-- **gosub-engine** — Rust browser engine (WIP).
 - **camoufox** — Firefox‑based anti‑detect browser (Playwright compatible).
 - **lightpanda** — lightweight headless browser purpose‑built for AI agents.
 
-We must support **all six** as independently deployable container images and let the
+We must support **all four** as independently deployable container images and let the
 agent **dynamically select / switch** the active engine at runtime. The capability
 must not break the frozen `AgentEvent` streaming contract (rule 9) or the FFI
 boundary (rule 2), and it must reuse the existing Docker/Kata sandbox container path
 and its resource limits.
+
+**Update (v14 F5).** Servo and Gosub were evaluated and then removed: their images
+shipped the runner and address table but never built the engine binary, so
+`navigate` / `extract` could never succeed. Keeping the names only advertised two
+constructively unusable engines, so the catalog, the release matrices and the
+runner's native path were deleted.
 
 ## Decision
 
 1. **A new crate `aria-agent-browser`** holds the browser capability so the heavy
    engine code is isolated from `agent-core` (which exposes only the abstract
    `ToolHandler`). This matches the existing "one capability per crate" layout.
-2. **`BrowserCatalog`** maps each `BrowserKind` (servo, obscura, chromium, gosub,
-   camoufox, lightpanda) to a container image, with `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`
+2. **`BrowserCatalog`** maps each `BrowserKind` (obscura, chromium, camoufox,
+   lightpanda) to a container image, with `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`
    overrides and a `ARIACOMPUTE_BROWSER_ENGINE` default (Chromium). Unrecognized
    values fall back without panicking.
 3. **A single `runner.mjs`** is baked into every image. It reads a JSON op on its
    command line (`{"engine","op":{...}}`) and writes a JSON result
    (`{"ok","data","error"}`). This keeps the Rust side engine‑agnostic: it only
-   spawns a container and forwards ops. Native engines (Servo/Gosub) return
-   `unsupported` for interactive ops instead of panicking.
+   spawns a container and forwards ops.
 4. **`BrowserSandbox`** implements both `agent_sandbox::Sandbox` (delegating
    container lifecycle to the inner Docker/Kata sandbox) and `BrowserEngine`
    (navigate / extract / click / fill / screenshot / evaluate / solve_captcha /
@@ -89,9 +92,9 @@ whole re-check above is only as good as the runner that reports the URL:
   one is **refused and the container destroyed** — it never gets to navigate,
   and it is never reused.
 - Every response is checked again, so a swapped or half-upgraded container cannot
-  slip a result through. A Playwright-backed success **must** carry `data.url`;
+  slip a result through. A success **must** carry `data.url`;
   a missing field is a protocol violation, not "an older image staying
-  compatible". (Native engines keep no page across calls and are exempt.)
+  compatible".
 - The error names `crates/aria-agent-browser/docker/` so the operator knows the
   fix is to rebuild the image.
 
@@ -142,8 +145,8 @@ they, not this list, are the security property.
 
 ## Consequences
 
-- Six browser engines are selectable, each as its own sandbox container image, with
-  runtime switching and graceful degradation for native engines.
+- Four browser engines are selectable, each as its own sandbox container image,
+  with runtime switching and safe rollback on a failed switch.
 - `agent-core` depends only on the abstract `ToolHandler`; browser code is fully
   quarantined in `aria-agent-browser`.
 - The frozen streaming/SSE contract and the FFI boundary are preserved.

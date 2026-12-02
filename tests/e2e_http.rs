@@ -1273,6 +1273,24 @@ async fn governance_policy_revisions_and_scopes_over_a_real_socket() {
     assert_eq!(patched["revision"], 3);
     assert_eq!(patched["allowed"], json!(["*.pypi.org"]));
 
+    // A `PUT` without `expected_revision` is create-only. The tenant already
+    // has a row, so it must lose with 409 and leave the policy untouched —
+    // both stores agree on this (v14 F4).
+    let (status, conflict) = h
+        .api
+        .send(
+            Method::PUT,
+            path,
+            Some(&rw),
+            Some(json!({"mode": "deny_all"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    let (_, still) = h.api.send(Method::GET, path, Some(&rw), None).await;
+    assert_eq!(still["revision"], 3);
+    assert_eq!(still["mode"], "allowlist");
+    assert_eq!(still["allowed"], json!(["*.pypi.org"]));
+
     // Malformed policies are client errors, never 500s.
     for body in [
         json!({"mode": "open", "expected_revision": 3}),
