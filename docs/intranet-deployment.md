@@ -69,7 +69,27 @@ just sandbox-base-image          # aria-dsh-sandbox-base:latest
 just sandbox-image               # aria-dsh-sandbox:latest
 just egress-proxy-image          # aria-egress-proxy:local
 docker build -f Dockerfile -t aria-agent-cloud .
+```
 
+Every release also publishes these four images for amd64 and arm64 (DockerHub,
+Quay.io and GHCR, all named `ariacompute/<image>`, tagged with the release tag
+and `latest`). On the connected host they can be pulled instead of built, then
+re-tagged to the local names `collect` expects:
+
+```bash
+TAG=<release tag>                # e.g. v1.14.3
+for image in aria-agent-cloud aria-dsh-sandbox aria-dsh-sandbox-base; do
+  docker pull "ariacompute/${image}:${TAG}"
+  docker tag "ariacompute/${image}:${TAG}" "${image}:latest"
+done
+docker pull "ariacompute/aria-egress-proxy:${TAG}"
+docker tag "ariacompute/aria-egress-proxy:${TAG}" aria-egress-proxy:local
+```
+
+The wheel closure downloaded by `collect` below still needs PyPI access; pulling
+images only replaces the four builds.
+
+```bash
 # The sandbox image runs Debian's Python 3.11, so name the ABI explicitly even
 # on amd64. Both manylinux tags are needed (pip does not expand 2_28 into 2014).
 # On arm64 use manylinux_2_28_aarch64 and manylinux2014_aarch64.

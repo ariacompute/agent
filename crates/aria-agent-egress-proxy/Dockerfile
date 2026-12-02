@@ -37,6 +37,11 @@ COPY crates/aria-agent-browser crates/aria-agent-browser
 COPY crates/ariacompute-agent crates/ariacompute-agent
 COPY crates/aria-agent-cloud crates/aria-agent-cloud
 COPY crates/aria-agent-ffigen crates/aria-agent-ffigen
+# Workspace loading requires *every* member directory to exist, even the ones
+# this crate never compiles; without these two `cargo build` fails before it
+# reads the proxy's manifest.
+COPY crates/aria-agent-a2a crates/aria-agent-a2a
+COPY crates/aria-agent-rsi crates/aria-agent-rsi
 COPY tests tests
 RUN cargo build --release --locked -p aria-agent-egress-proxy
 

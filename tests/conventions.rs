@@ -284,6 +284,37 @@ fn the_cloud_binary_ships_the_web_tool_family() {
     );
 }
 
+/// The egress-proxy image copies a hand-picked crate list so an unrelated
+/// change does not bust its cache layer. Cargo still has to load **every**
+/// workspace member manifest, and nothing outside a release builds this
+/// Dockerfile, so a crate missing from that list breaks the published image
+/// only at release time. Derive both sides instead of trusting the list.
+#[test]
+fn the_egress_image_copies_every_workspace_member() {
+    let manifest = read("Cargo.toml");
+    let members = manifest
+        .split_once("members = [")
+        .expect("Cargo.toml has no `members = [` list")
+        .1
+        .split_once(']')
+        .expect("the `members` list is not closed")
+        .0;
+    let dockerfile = read("crates/aria-agent-egress-proxy/Dockerfile");
+
+    let mut seen = 0;
+    for member in members.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+        let member = member.trim_matches('"');
+        assert!(
+            dockerfile.contains(&format!("COPY {member} {member}")),
+            "`{member}` is a workspace member but the egress image does not copy it: \
+             `cargo build` fails before it reads the proxy's manifest. Add \
+             `COPY {member} {member}` to crates/aria-agent-egress-proxy/Dockerfile."
+        );
+        seen += 1;
+    }
+    assert!(seen > 0, "the workspace member reader is broken");
+}
+
 /// Prefixes that mark a string literal as a server-deployment knob. Test seams
 /// (`ARIA_TEST_*`, `ARIA_MEMO_BIN`, `ARIA_E2E_DOCKER`, …), child-process
 /// variables (`DSH_HOME`, `PATH`) and OS variables (`HOME`, `XDG_RUNTIME_DIR`)

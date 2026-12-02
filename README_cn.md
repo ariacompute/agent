@@ -307,6 +307,22 @@ cp .env.example .env
 `cloud` 服务使用 `aria-agent-cloud` 镜像。你可以手动构建，也可以让 compose 帮你
 构建——两种方式生成的是同一个镜像。
 
+**已发布镜像。** 每次发布都会把四个镜像（`aria-agent-cloud`、
+`aria-dsh-sandbox`、`aria-dsh-sandbox-base`、`aria-egress-proxy`）按
+`linux/amd64` 与 `linux/arm64` 推到三个仓库，标签为发布 tag 与 `latest`：
+
+```bash
+docker pull ariacompute/aria-agent-cloud:<tag>            # DockerHub
+docker pull quay.io/ariacompute/aria-dsh-sandbox:<tag>    # Quay.io
+docker pull ghcr.io/ariacompute/aria-egress-proxy:<tag>   # GHCR
+```
+
+compose 引用的是本地镜像名，拉取后需重新打标签：
+`aria-agent-cloud:latest`、`aria-dsh-sandbox:latest`、
+`aria-dsh-sandbox-base:latest` 与 `aria-egress-proxy:local`（最后一个是
+`EGRESS_PROXY_IMAGE`）。需要固定单个架构时，也可用发布的
+`:<tag>-amd64` / `:<tag>-arm64` 标签。
+
 **方式 A — 手动构建，再 `up`（复用已构建镜像）：**
 
 ```bash
@@ -441,7 +457,9 @@ echo "DOCKER_GID set to $DOCKER_GID"
 内网部署不需要改代码，但有三处默认值假设你能访问公网：沙箱镜像从 apt + PyPI
 构建、思考过滤器只信任 `webpki-roots`、出网默认 `deny_all`。
 
-* **沙箱镜像**——用镜像源在线构建（`--build-arg APT_MIRROR=…`、
+* **沙箱镜像**——可在联网主机上直接拉发布镜像（`docker pull
+  ariacompute/aria-dsh-sandbox:<tag>`，再重打标签
+  `aria-dsh-sandbox:latest`），也可用镜像源在线构建（`--build-arg APT_MIRROR=…`、
   `PIP_INDEX_URL=…`、`PIP_TRUSTED_HOST=…`），或先构建一次
   `Dockerfile.sandbox-base`，再用本地 wheel：
   `--build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`。

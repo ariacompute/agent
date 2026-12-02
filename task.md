@@ -1358,6 +1358,48 @@ the two dsh images → `verify` → `load` restored a deliberately deleted
 default 7-image `collect` still needs the remaining images pulled on a connected
 host; the unit tests only fake that command.
 
+## Release publishes container images
+
+`release.yml` previously attached binaries only, so a release shipped no
+deployable image. Added `images` (matrix: four images × `amd64` / `arm64` on
+native runners) and `images-merge`, both after `build`:
+
+| Image | Dockerfile | Target |
+|---|---|---|
+| `aria-agent-cloud` | `Dockerfile` | default final stage |
+| `aria-dsh-sandbox` | `Dockerfile` | `sandbox` |
+| `aria-dsh-sandbox-base` | `Dockerfile.sandbox-base` | default |
+| `aria-egress-proxy` | `crates/aria-agent-egress-proxy/Dockerfile` | default |
+
+Each row builds with `APT_MIRROR=` / `PIP_INDEX_URL=` (runners reach
+deb.debian.org and pypi.org), a `type=gha` cache scoped per image+arch, and OCI
+labels from the tag checkout, then pushes `<tag>-<arch>` to DockerHub, Quay.io
+and GHCR. `images-merge` runs `buildx imagetools create` per registry to publish
+`<tag>` and `latest` as one multi-arch manifest. No step is
+`continue-on-error`, and `images` needs `build`, so a failing test never
+publishes. Docs updated: `README.md` / `README_cn.md` (published images and the
+local re-tag names compose expects), `docs/intranet-deployment.md` path B
+(pull instead of build), `requirements.md` §6 and `AGENTS.md`.
+
+Verified locally: the workflow parses (`python3 -c "import yaml; ..."`), the
+four `file`/`target` pairs match the Dockerfiles, and the merge loop plus the
+tag guard were run against a fake `docker` (three registries, correct refs,
+empty tag exits 1). This host has no `docker buildx` (legacy builder only), so
+the manifest merge and the `type=gha` cache can only be exercised in CI;
+`ubuntu-24.04-arm`, the three registry credentials and pre-created Quay repos
+are workflow prerequisites.
+
+The egress image would have failed on the first release:
+`crates/aria-agent-egress-proxy/Dockerfile` copied a hand-picked crate list
+that predates `aria-agent-a2a` / `aria-agent-rsi`, and cargo refuses to load
+the workspace without every member manifest (`cargo metadata` exit 101 on the
+old list, 0 after adding the two `COPY` lines). Added both, plus a
+`tests/conventions.rs` guard (`the_egress_image_copies_every_workspace_member`)
+that derives the members from `Cargo.toml` and requires a matching
+`COPY <member> <member>`, so the next new crate cannot silently break the image.
+`cargo test -p agent-tests --test conventions` **12 passed**; `cargo fmt --all
+-- --check` clean.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

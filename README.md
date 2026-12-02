@@ -316,6 +316,23 @@ cp .env.example .env
 The `cloud` service uses the `aria-agent-cloud` image. You can build it either
 manually or let compose build it for you — both paths produce the same image.
 
+**Published images.** Every release publishes the four images
+(`aria-agent-cloud`, `aria-dsh-sandbox`, `aria-dsh-sandbox-base`,
+`aria-egress-proxy`) for `linux/amd64` and `linux/arm64` to three registries,
+tagged with the release tag and `latest`:
+
+```bash
+docker pull ariacompute/aria-agent-cloud:<tag>            # DockerHub
+docker pull quay.io/ariacompute/aria-dsh-sandbox:<tag>    # Quay.io
+docker pull ghcr.io/ariacompute/aria-egress-proxy:<tag>   # GHCR
+```
+
+Compose refers to the local names, so re-tag what you pulled:
+`aria-agent-cloud:latest`, `aria-dsh-sandbox:latest`,
+`aria-dsh-sandbox-base:latest` and `aria-egress-proxy:local` (the last one is
+`EGRESS_PROXY_IMAGE`). Per-arch tags (`:<tag>-amd64` / `:<tag>-arm64`) are
+published too if you need to pin a platform.
+
 **Method A — manual build, then `up` (reuses the pre-built image):**
 
 ```bash
@@ -476,8 +493,10 @@ An intranet deployment needs no code changes, but three defaults assume public
 connectivity: the sandbox image is built from apt + PyPI, the thinking filter
 trusts only `webpki-roots`, and egress starts at `deny_all`.
 
-* **Sandbox image** — build it with mirrors (`--build-arg APT_MIRROR=…`,
-  `PIP_INDEX_URL=…`, `PIP_TRUSTED_HOST=…`), or pre-build
+* **Sandbox image** — pull the released image on a connected host (`docker pull
+  ariacompute/aria-dsh-sandbox:<tag>`, then re-tag it
+  `aria-dsh-sandbox:latest`), build it with mirrors (`--build-arg
+  APT_MIRROR=…`, `PIP_INDEX_URL=…`, `PIP_TRUSTED_HOST=…`), or pre-build
   `Dockerfile.sandbox-base` once and install from local wheels:
   `--build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`.
 * **Private CA** — mount a PEM bundle into the `cloud` container and set

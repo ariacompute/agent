@@ -183,6 +183,16 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   the `aria-agent-cloud` binary and the `ariacompute-agent` FFI cdylib across
   linux-x86_64 / windows-x86_64 / linux-arm64 / macos and uploads them to the
   GitHub Release (`secrets.ARIACOMPUTE_TOKEN`).
+* The same workflow publishes the four deployable images (`aria-agent-cloud`,
+  `aria-dsh-sandbox`, `aria-dsh-sandbox-base`, `aria-egress-proxy`) for
+  `linux/amd64` and `linux/arm64` on native runners (no QEMU) to DockerHub,
+  Quay.io and GHCR as `ariacompute/<image>:<tag>` and `:latest`, plus the
+  per-arch `:<tag>-amd64` / `:<tag>-arm64`; `images-merge` combines the two
+  architectures into one manifest. The `images` job needs `build` and nothing is
+  `continue-on-error`, so a failing test or a broken image fails the release
+  instead of publishing silently. Secrets: `DOCKERHUB_USERNAME` /
+  `DOCKERHUB_TOKEN`, `QUAY_USERNAME` / `QUAY_TOKEN`, and `ARIACOMPUTE_TOKEN`
+  with `packages:write` for GHCR.
 * `publish-cargo.yml` publishes to crates.io in topological order
   `aria-agent-sandbox` → `aria-agent-plugin` → `aria-agent-core` →
   `aria-agent-tools` → `aria-agent-memo` → `aria-agent-browser` →

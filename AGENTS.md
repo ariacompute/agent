@@ -506,6 +506,22 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   `publish-npm.yml` asserts the tarball contents before it publishes. A CDN
   timeout after Portal says `PUBLISHED` is sync lag, not a validation failure —
   do not re-upload an immutable version.
+* Container images: the same `release.yml` also builds `aria-agent-cloud`,
+  `aria-dsh-sandbox`, `aria-dsh-sandbox-base` and `aria-egress-proxy` for
+  `linux/amd64` + `linux/arm64` on native runners and pushes them to DockerHub,
+  Quay.io and GHCR as `ariacompute/<image>:<tag>` / `:latest` (the per-arch
+  `:<tag>-amd64` / `:<tag>-arm64` stay published; `images-merge` creates the
+  multi-arch manifest with `buildx imagetools`). `images` needs `build` and no
+  step is `continue-on-error`, so a broken image fails the release. Secrets:
+  `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`, `QUAY_USERNAME` / `QUAY_TOKEN`,
+  `ARIACOMPUTE_TOKEN` (needs `packages:write`). Quay org repos must pre-exist
+  and GHCR packages default to private. The two Rust images compile inside
+  Docker, so each arch costs about one extra matrix build; the dsh images need
+  the aarch64 wheel from `deepseek-harness-runtime-bin`. The egress Dockerfile
+  copies a hand-picked member list: `tests/conventions.rs`
+  (`the_egress_image_copies_every_workspace_member`) derives the members from
+  `Cargo.toml` and fails unless each has a `COPY <member> <member>` — cargo
+  loads every member manifest even when the crate compiles none of them.
 
 Windows build (release matrix `windows-x86_64`, plus the CI `test` matrix): a
 previous release failure was caused by unused-variable warnings in
