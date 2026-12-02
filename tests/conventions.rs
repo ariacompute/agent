@@ -14,7 +14,7 @@
 //! `.env.example`), not the assertion; changing the shape of those sections
 //! means updating the readers below.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 fn repo() -> PathBuf {
@@ -370,6 +370,7 @@ fn the_image_names_are_the_published_agent_names() {
     // The release workflow is the other side of the contract: one `images`
     // matrix row per image and the same four in the merge matrix.
     let release = read(".github/workflows/release.yml");
+    let merge = workflow_rows(&workflow_job(&release, "images-merge"));
     for name in [
         "agent-cloud",
         "agent-dsh-sandbox",
@@ -377,11 +378,13 @@ fn the_image_names_are_the_published_agent_names() {
         "agent-egress-proxy",
     ] {
         assert!(
-            release.contains(&format!("- repository: {name}")),
+            release.contains(&format!("- repository: {name}\n")),
             "`{name}` has no `images` matrix row in release.yml"
         );
         assert!(
-            release.contains(&format!("          - {name}")),
+            merge
+                .iter()
+                .any(|row| row.get("repository").map(String::as_str) == Some(name)),
             "`{name}` has no `images-merge` row in release.yml"
         );
     }
@@ -406,6 +409,281 @@ fn the_image_names_are_the_published_agent_names() {
             );
         }
     }
+}
+
+/// The body of one workflow job (its header line excluded).
+///
+/// The body ends at the first non-empty line that is not indented by exactly the
+/// job's own two spaces — i.e. at the next job.
+fn workflow_job(workflow: &str, job: &str) -> String {
+    let header = format!("  {job}:");
+    let mut lines = workflow.lines();
+    assert!(
+        lines.find(|line| line.trim_end() == header).is_some(),
+        "release.yml has no `{job}` job"
+    );
+    let mut body: Vec<&str> = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            body.push(line);
+            continue;
+        }
+        // Two spaces is a job key (the next job); every body line is deeper.
+        if line.len() - line.trim_start().len() <= 2 {
+            break;
+        }
+        body.push(line);
+    }
+    body.join("\n")
+}
+
+/// The `- repository: …` rows of a job body, keyed by field.
+///
+/// Job matrices are the one place where "which image" and "which tag" have to be
+/// read together: a text search cannot tell a row's `tag:` from its neighbour's.
+fn workflow_rows(job: &str) -> Vec<BTreeMap<String, String>> {
+    fn indent_of(line: &str) -> usize {
+        line.len() - line.trim_start().len()
+    }
+
+    let mut rows: Vec<(usize, BTreeMap<String, String>)> = Vec::new();
+    let mut lines = job.lines().peekable();
+    while let Some(line) = lines.next() {
+        let indent = indent_of(line);
+        let trimmed = line.trim();
+        if let Some(value) = trimmed.strip_prefix("- repository:") {
+            let row = BTreeMap::from([("repository".to_string(), value.trim().to_string())]);
+            rows.push((indent, row));
+            continue;
+        }
+        let Some((row_indent, row)) = rows.last_mut() else {
+            continue;
+        };
+        if indent <= *row_indent || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_string();
+        let value = value.trim();
+        if value == "|" || value == "|-" {
+            let mut block: Vec<String> = Vec::new();
+            while let Some(next) = lines.peek() {
+                if next.trim().is_empty() || indent_of(next) <= indent {
+                    break;
+                }
+                block.push(lines.next().expect("peeked line").trim().to_string());
+            }
+            row.insert(key, block.join("\n"));
+        } else {
+            row.insert(key, value.trim_matches('"').to_string());
+        }
+    }
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+#[test]
+fn the_workflow_row_reader_keeps_block_scalars_and_stops_at_the_matrix() {
+    let job = "\n  images:\n    strategy:\n      matrix:\n        image:\n          # a comment above a row\n          - repository: a\n            file: Dockerfile\n            not a pair\n            # an inner comment\n            build_args: |\n              ENGINE=x\n\n          - repository: b\n            build_args: \"\"\n        arch: [amd64, arm64]\n";
+    let rows = workflow_rows(job);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].get("repository").map(String::as_str), Some("a"));
+    assert_eq!(rows[0].get("file").map(String::as_str), Some("Dockerfile"));
+    assert_eq!(
+        rows[0].get("build_args").map(String::as_str),
+        Some("ENGINE=x")
+    );
+    assert_eq!(rows[1].get("build_args").map(String::as_str), Some(""));
+    assert!(
+        !rows[1].contains_key("arch"),
+        "the matrix key after the rows must not land in the last row: {rows:?}"
+    );
+}
+
+/// v13 F1: the six browser images were local-only (`ghcr.io/ariacompute/
+/// browser-*`) tags that no workflow built, so a default deployment offered the
+/// `browser_*` family and then failed to pull an image for it. Every default in
+/// `BrowserCatalog::builtin()` must be a name `release.yml` actually publishes,
+/// and each Playwright variant has to carry its `ENGINE=` build arg.
+#[test]
+fn the_browser_images_are_published_agent_names() {
+    use agent_browser::{BrowserCatalog, BrowserKind};
+
+    let catalog = BrowserCatalog::builtin();
+    let release = read(".github/workflows/release.yml");
+    let build = workflow_rows(&workflow_job(&release, "images"));
+    let merge = workflow_rows(&workflow_job(&release, "images-merge"));
+
+    let cases = [
+        ("chromium", "Dockerfile.playwright", Some("chromium")),
+        ("camoufox", "Dockerfile.playwright", Some("camoufox")),
+        ("lightpanda", "Dockerfile.playwright", Some("lightpanda")),
+        ("obscura", "Dockerfile.obscura", None),
+        ("servo", "Dockerfile.servo", None),
+        ("gosub", "Dockerfile.gosub", None),
+    ];
+    for (kind, dockerfile, engine) in cases {
+        let parsed =
+            BrowserKind::parse(kind).unwrap_or_else(|| panic!("unknown browser kind {kind}"));
+        let repository = format!("agent-browser-{kind}");
+        let expected = format!("ariacompute/{repository}:latest");
+        assert_eq!(
+            catalog.spec(parsed).image,
+            expected,
+            "`{kind}` must default to the published `ariacompute/agent-browser-*` name"
+        );
+
+        let row = build
+            .iter()
+            .find(|row| row.get("repository").map(String::as_str) == Some(repository.as_str()))
+            .unwrap_or_else(|| panic!("release.yml has no `images` row for `{repository}`"));
+        let file = format!("crates/aria-agent-browser/docker/{dockerfile}");
+        assert_eq!(
+            row.get("file").map(String::as_str),
+            Some(file.as_str()),
+            "{kind}"
+        );
+        assert!(
+            repo().join(&file).is_file(),
+            "`{file}` does not exist; the release row points at a missing Dockerfile"
+        );
+        assert_eq!(
+            row.get("context").map(String::as_str),
+            Some("crates/aria-agent-browser/docker"),
+            "{kind}: the browser Dockerfiles COPY runner.mjs from their own directory"
+        );
+        let expected_args = engine
+            .map(|engine| format!("ENGINE={engine}"))
+            .unwrap_or_default();
+        assert_eq!(
+            row.get("build_args").cloned().unwrap_or_default(),
+            expected_args,
+            "{kind}: the three Playwright variants differ only by ENGINE"
+        );
+
+        assert!(
+            merge.iter().any(|row| {
+                row.get("repository").map(String::as_str) == Some(repository.as_str())
+                    && row.get("tag").map(String::as_str) == Some("latest")
+            }),
+            "`{repository}` has no `images-merge` row publishing `latest`"
+        );
+    }
+
+    let source = read("crates/aria-agent-browser/src/engine.rs");
+    assert!(
+        !source.contains("ghcr.io/ariacompute/browser-"),
+        "engine.rs still points at the unpublished `ghcr.io/ariacompute/browser-*` names"
+    );
+}
+
+/// The text of one Dockerfile stage: from `marker` up to the next `FROM`.
+fn dockerfile_stage<'a>(dockerfile: &'a str, marker: &str) -> &'a str {
+    let start = dockerfile
+        .find(marker)
+        .expect("the Dockerfile has no such stage")
+        + marker.len();
+    let rest = &dockerfile[start..];
+    let end = rest
+        .find("\nFROM ")
+        .map(|offset| start + offset)
+        .unwrap_or(dockerfile.len());
+    &dockerfile[start..end]
+}
+
+/// A dpkg package name — which is also how the `&& rm -rf …` tail is rejected.
+fn is_package_name(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '+'))
+}
+
+/// The packages of the first `apt-get install -y --no-install-recommends` block
+/// in `block`, in order.
+fn apt_packages(block: &str) -> Vec<String> {
+    const NEEDLE: &str = "apt-get install -y --no-install-recommends";
+    let Some(start) = block.find(NEEDLE) else {
+        return Vec::new();
+    };
+    let mut packages = Vec::new();
+    let mut rest = &block[start + NEEDLE.len()..];
+    while let Some(offset) = rest.find('\n') {
+        let line = rest[..offset].trim();
+        let continued = line.ends_with('\\');
+        let token = line.trim_end_matches('\\').trim();
+        if !token.is_empty() {
+            // `&& rm -rf …` / `fi` end the list; only names are collected.
+            if !is_package_name(token) {
+                break;
+            }
+            packages.push(token.to_string());
+        }
+        if !continued {
+            break;
+        }
+        rest = &rest[offset + 1..];
+    }
+    packages
+}
+
+#[test]
+fn the_apt_reader_keeps_only_real_package_names() {
+    let block = "\nRUN if [ \"${DSH_OFFLINE}\" != \"1\" ]; then \\\n        apt-get update \\\n        && apt-get install -y --no-install-recommends \\\n            ca-certificates \\\n            python3-venv \\\n        && rm -rf /var/lib/apt/lists/*; \\\n    fi\n";
+    assert_eq!(
+        apt_packages(block)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["ca-certificates", "python3-venv"]
+    );
+    assert!(apt_packages("FROM debian:bookworm-slim\n").is_empty());
+}
+
+/// v13 F4: `Dockerfile.sandbox-base` is built once on a connected host and then
+/// reused with `--build-arg DSH_OFFLINE=1`, which skips apt entirely. A package
+/// added to only one of the two lists therefore breaks an air-gapped build at
+/// the target site (`pip`/`dsh` missing a dependency) while every CI job stays
+/// green. Both sides are derived, and the base image the offline path reuses has
+/// to be the stage's default.
+#[test]
+fn the_offline_base_and_the_sandbox_stage_install_the_same_packages() {
+    let dockerfile = read("Dockerfile");
+    let base = read("Dockerfile.sandbox-base");
+    let stage = dockerfile_stage(&dockerfile, " AS sandbox\n");
+
+    let from_stage = apt_packages(stage);
+    let from_base = apt_packages(&base);
+    assert!(
+        !from_stage.is_empty(),
+        "the apt reader found no packages in the sandbox stage; the reader is broken"
+    );
+    assert_eq!(
+        from_stage, from_base,
+        "Dockerfile.sandbox-base and Dockerfile's `sandbox` stage must install the same \
+         packages — an air-gapped build sets DSH_OFFLINE=1 and never contacts apt, so a \
+         package added to one side only fails at the target site"
+    );
+
+    let arg = dockerfile
+        .lines()
+        .find(|line| line.trim_start().starts_with("ARG DSH_BASE_IMAGE="))
+        .expect("Dockerfile has no `ARG DSH_BASE_IMAGE=`");
+    let image = arg
+        .split_once('=')
+        .map(|(_, value)| value.trim())
+        .unwrap_or_default();
+    let base_from = base
+        .lines()
+        .find(|line| line.trim_start().starts_with("FROM "))
+        .expect("Dockerfile.sandbox-base has no FROM line")
+        .trim();
+    assert_eq!(
+        base_from,
+        format!("FROM {image}"),
+        "the offline base image must be the one `DSH_BASE_IMAGE` defaults to"
+    );
 }
 
 /// Prefixes that mark a string literal as a server-deployment knob. Test seams

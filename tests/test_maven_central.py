@@ -178,6 +178,86 @@ class MavenCentralGateTest(unittest.TestCase):
                 )
         self.assertEqual(len(opener.calls), gate_settings.discovery_attempts)
 
+    def test_a_missing_deployment_quotes_what_the_listing_returned(self) -> None:
+        """The list endpoint is undocumented; a miss must show what came back."""
+        gate_settings = settings()
+        opener = FakeOpener(
+            lambda request, *, timeout: json_response(deployment_list(version="1.13.9"))
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(central_gate.GateError) as caught:
+                central_gate.run(
+                    gate_settings,
+                    portal=central_gate.Portal(gate_settings, opener),
+                    sleep=no_sleep,
+                    registry_opener=FakeOpener(
+                        lambda request, *, timeout: self.fail("registry must not be queried")
+                    ),
+                )
+        message = str(caught.exception)
+        self.assertIn("No Central Portal deployment", message)
+        self.assertIn("saw purls:", message)
+        self.assertIn("agent@1.13.9", message)
+        self.assertIn("paths:", message)
+        self.assertIn("1.13.9/", message)
+
+    def test_listing_failure_is_not_reported_as_a_missing_deployment(self) -> None:
+        """An unavailable listing is a broken gate, not "this version is absent"."""
+        gate_settings = settings()
+
+        def listing_fails(request: urllib.request.Request, *, timeout: float):
+            raise http_error(request, 500, b'{"message":"internal error"}')
+
+        opener = FakeOpener(listing_fails)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(central_gate.GateError) as caught:
+                central_gate.run(
+                    gate_settings,
+                    portal=central_gate.Portal(gate_settings, opener),
+                    sleep=no_sleep,
+                    registry_opener=FakeOpener(
+                        lambda request, *, timeout: self.fail("registry must not be queried")
+                    ),
+                )
+        message = str(caught.exception)
+        self.assertIn("listing is unavailable", message)
+        self.assertIn("HTTP 500", message)
+        self.assertIn("not the same as", message)
+        self.assertNotIn("No Central Portal deployment", message)
+        self.assertEqual(len(opener.calls), gate_settings.discovery_attempts)
+        self.assertIn("attempt 1/2", output.getvalue())
+
+    def test_a_path_match_is_reported_when_the_purl_differs(self) -> None:
+        gate_settings = settings()
+        listing = {
+            "deployments": [
+                {
+                    "deploymentId": "dep-path",
+                    "deploymentComponents": [
+                        {
+                            "purl": "pkg:maven/com.ariacompute/agent@1.14.1",
+                            "path": "com/ariacompute/agent/1.14.0/",
+                        }
+                    ],
+                }
+            ]
+        }
+
+        def portal_handler(request: urllib.request.Request, *, timeout: float):
+            if request.method == "GET":
+                return json_response(listing)
+            return json_response({"deploymentState": "PUBLISHED", "errors": {}})
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            central_gate.run(
+                gate_settings,
+                portal=central_gate.Portal(gate_settings, FakeOpener(portal_handler)),
+                sleep=no_sleep,
+                registry_opener=FakeOpener(lambda request, *, timeout: FakeResponse()),
+            )
+        self.assertIn("dep-path", output.getvalue())
+        self.assertIn("matched path", output.getvalue())
+
     def test_registry_timeout_reports_missing_files(self) -> None:
         gate_settings = settings()
 

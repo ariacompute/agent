@@ -25,7 +25,19 @@ from typing import Any, Callable
 
 PORTAL_ROOT = "https://central.sonatype.com/api/v1/publisher"
 CENTRAL_ROOT = "https://repo1.maven.org/maven2"
+# How many distinct purls/paths a failed discovery quotes back. The listing
+# endpoint is not part of Sonatype's public Publisher API, so when a match is not
+# found the operator needs to see *what* came back to tell "not published yet"
+# from "the response shape changed".
+MAX_REPORTED_COMPONENTS = 5
 Opener = Callable[..., Any]
+
+
+def summarise(values: list[str]) -> str:
+    """A bounded, comma-separated list for an error message."""
+    if not values:
+        return "<none>"
+    return ", ".join(values[:MAX_REPORTED_COMPONENTS])
 
 
 class GateError(RuntimeError):
@@ -125,28 +137,80 @@ class Portal:
         return deployments
 
     def find_deployment(self, sleep: Callable[[float], None]) -> str:
+        """The deployment id whose components carry this purl (or path).
+
+        ``GET /deployments`` is **not** in Sonatype's published Publisher API, so
+        a failure to list and a listing without our purl have to be reported
+        differently: the first means the gate could not look (contract drift,
+        outage, bad credentials for that route), the second means the version is
+        not there yet.
+        """
         expected_path = f"{self.settings.central_dir}/"
-        for attempt in range(1, self.settings.discovery_attempts + 1):
-            for deployment in self.list_deployments():
-                components = deployment.get("deploymentComponents") or []
-                if not isinstance(components, list):
-                    continue
-                matches = any(
-                    isinstance(component, dict)
-                    and (
-                        component.get("purl") == self.settings.target_purl
-                        or component.get("path") == expected_path
-                    )
-                    for component in components
+        attempts = self.settings.discovery_attempts
+        listing_errors: list[str] = []
+        seen_purls: list[str] = []
+        seen_paths: list[str] = []
+        scans = 0
+        for attempt in range(1, attempts + 1):
+            try:
+                deployments = self.list_deployments()
+            except GateError as exc:
+                listing_errors.append(str(exc))
+                print(
+                    f"Central Portal deployment listing attempt {attempt}/{attempts} "
+                    f"failed: {exc}",
+                    flush=True,
                 )
-                deployment_id = deployment.get("deploymentId")
-                if matches and deployment_id:
-                    return str(deployment_id)
-            if attempt < self.settings.discovery_attempts:
+            else:
+                scans += 1
+                for deployment in deployments:
+                    deployment_id = deployment.get("deploymentId")
+                    components = deployment.get("deploymentComponents") or []
+                    if not isinstance(components, list):
+                        continue
+                    for component in components:
+                        if not isinstance(component, dict):
+                            continue
+                        purl = component.get("purl")
+                        path = component.get("path")
+                        if isinstance(purl, str) and purl not in seen_purls:
+                            seen_purls.append(purl)
+                        if isinstance(path, str) and path not in seen_paths:
+                            seen_paths.append(path)
+                        if not deployment_id:
+                            continue
+                        # Report which half matched: a `path` hit on a purl we did
+                        # not expect (or the reverse) is exactly what a Portal
+                        # contract change would look like.
+                        if purl == self.settings.target_purl:
+                            where = "purl"
+                        elif path == expected_path:
+                            where = "path"
+                        else:
+                            continue
+                        print(
+                            f"Central Portal deployment for "
+                            f"{self.settings.target_purl}: {deployment_id} "
+                            f"(matched {where})",
+                            flush=True,
+                        )
+                        return str(deployment_id)
+            if attempt < attempts:
                 sleep(self.settings.discovery_interval)
+        if scans == 0:
+            reason = listing_errors[-1] if listing_errors else "no response"
+            raise GateError(
+                "Central Portal deployment listing is unavailable after "
+                f"{attempts} attempts ({reason}); this is not the same as "
+                "'no deployment for this version' — GET /deployments or its "
+                "response shape may have changed. Check the deployment at "
+                "https://central.sonatype.com/publishing/deployments"
+            )
         raise GateError(
             f"No Central Portal deployment for {self.settings.target_purl} after "
-            f"{self.settings.discovery_attempts} attempts; check "
+            f"{attempts} attempts; the listing did not contain it "
+            f"(saw purls: {summarise(seen_purls)}; "
+            f"paths: {summarise(seen_paths)}); see "
             "https://central.sonatype.com/publishing/deployments"
         )
 
@@ -236,10 +300,6 @@ def run(
 ) -> None:
     gate = portal or Portal(settings)
     deployment_id = gate.find_deployment(sleep)
-    print(
-        f"Central Portal deployment for {settings.target_purl}: {deployment_id}",
-        flush=True,
-    )
     gate.wait_until_published(deployment_id, sleep)
     check_registry(settings, opener=registry_opener, sleep=sleep)
 

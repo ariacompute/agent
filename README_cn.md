@@ -259,7 +259,7 @@ cp .env.example .env
 | `DSH_SANDBOX_CPUS` / `DSH_SANDBOX_MEMORY` / `DSH_SANDBOX_PIDS` | `1.0` / `1g` / `512` | harness 容器的资源预算，与 `SANDBOX_*` 相互独立——dsh 比一条 shell 命令重得多。 |
 | `DSH_SANDBOX_USER` / `DSH_SANDBOX_HARDEN` | `10001:10001` / `1` | 镜像内的非 root 用户，以及丢弃全部 capability + `no-new-privileges`。user 留空表示沿用镜像自带用户。 |
 | `DSH_THINKING_FILTER_BIND` / `DSH_THINKING_FILTER_URL` | `127.0.0.1:0` / _（空）_ | 过滤器的监听地址，以及**容器**实际拨号的地址。容器里的 `127.0.0.1` 就是它自己，所以「沙箱 + 过滤器开启」必须两者都设（例如 `0.0.0.0:8787` 与 `http://172.17.0.1:8787`），否则启动失败。 |
-| `DSH_CA_CERT` | _（空）_ | 额外根证书 PEM **bundle** 的路径。它叠加到思考过滤器的 TLS 根（`webpki-roots` 之上），并以 `NODE_EXTRA_CA_CERTS` 传给 `dsh`；沙箱模式下每个会话会把该文件上传到 `<DSH_SANDBOX_ROOT>/ca.pem`。网关由私有 CA 签发时必须设置；文件缺失或为空启动即失败。见 `docs/intranet-deployment.md`。 |
+| `DSH_CA_CERT` | _（空）_ | 额外根证书 PEM **bundle** 的路径。它叠加到思考过滤器的 TLS 根（`webpki-roots` 之上），并以 `NODE_EXTRA_CA_CERTS` 传给 `dsh`；沙箱模式下每个会话会把该文件上传到 `<DSH_SANDBOX_ROOT>/ca.pem`。网关由私有 CA 签发时必须设置；文件缺失、为空或没有 PEM 证书时启动即失败（PEM 在启动期解析，两种 `DSH_THINKING_FILTER` 模式一致）。见 `docs/intranet-deployment.md`。 |
 | `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` / `GATEWAY_MODEL` | `https://gateway.ariacompute.com` / `your-api-key`（占位） / `ariacompute/ariamodel` | **两种运行时（`dsh` 与 `native`）共用**的模型网关配置。该值是网关根地址；`native` 追加 `/v1/chat/completions`，`dsh` 追加 `/anthropic/v1/messages`。不再回退 `OPENAI_*`。`dsh` 通过子进程白名单接收这些值。仅 stub/离线可留空。 |
 | `AGENT_CLOUD_API_KEY` | `your-api-key`（占位） | 引导/管理员密钥。设置后作为 Admin principal（以 `Authorization: Bearer <key>` 或 `ApiKey <key>` 携带）；管理员可经 `POST /v1/api-keys` 发放租户密钥。无有效密钥的请求返回 `401`。模板里是占位值，务必替换；留空则为开放模式（`default` 租户）。 |
 | `API_KEY_CACHE_TTL_SEC` | `60` | API key 解析结果的缓存时间（秒）。 |
@@ -308,7 +308,7 @@ cp .env.example .env
 `cloud` 服务使用 `ariacompute/agent-cloud` 镜像。你可以手动构建，也可以让 compose 帮你
 构建——两种方式生成的是同一个镜像。
 
-**已发布镜像。** 每次发布都会把四个镜像按 `linux/amd64` 与 `linux/arm64`
+**已发布镜像。** 每次发布都会把四个服务镜像按 `linux/amd64` 与 `linux/arm64`
 推到三个仓库，发布名统一为 `ariacompute/agent-` 前缀（`agent-cloud`、
 `agent-dsh-sandbox`、`agent-dsh-sandbox-base`、`agent-egress-proxy`），
 标签为发布 tag 与 `latest`：
@@ -318,6 +318,23 @@ docker pull ariacompute/agent-cloud:<tag>                 # DockerHub
 docker pull quay.io/ariacompute/agent-dsh-sandbox:<tag>   # Quay.io
 docker pull ghcr.io/ariacompute/agent-egress-proxy:<tag>  # GHCR
 ```
+
+同一次发布还会构建**六个浏览器镜像**——它们就是 `BrowserCatalog` 默认拉取的引用，
+因此从未本地构建过镜像的部署也能直接用 `browser_*`：
+
+```bash
+docker pull ariacompute/agent-browser-chromium:latest
+docker pull ariacompute/agent-browser-camoufox:latest
+docker pull ariacompute/agent-browser-lightpanda:latest
+docker pull ariacompute/agent-browser-obscura:latest
+docker pull ariacompute/agent-browser-servo:latest
+docker pull ariacompute/agent-browser-gosub:latest
+```
+
+这六个用会移动的 `latest` 标签（catalog 就是这么写的），per-arch 标签仍带发布 tag，
+可追溯回具体发布。`servo` / `gosub` 只装 runner、不构建引擎本体：协议握手能通过，
+`navigate` / `extract` 会报 `servo failed: …`，直到部署方自行叠加引擎二进制。
+要固定别的引用用 `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`。
 
 compose 与 `just` 用的是同一套本地镜像名，拉下来的镜像无需改名：直接拉 `:latest`
 即可运行，或把 `:<tag>` 重打为 `:latest`。egress sidecar 以
@@ -595,6 +612,10 @@ bind 源路径会在守护进程那台机器上解析；正因如此，会话既
 | `obscura` | Chromium 隐身层 | 在 Chromium 之上叠加指纹对抗 / 反机器人层（`obscura`）。 |
 | `servo` | Servo（Rust） | 原生引擎；仅 navigate + extract，其余操作降级为 `Unsupported`。 |
 | `gosub` | Gosub engine（Rust） | 原生引擎；仅 navigate + extract，其余操作降级为 `Unsupported`。 |
+
+每种引擎都由 `release.yml` 发布为 `ariacompute/agent-browser-<kind>:latest`，
+因此没有本地构建的部署可以直接拉到 catalog 写的镜像。`servo` / `gosub` 只带
+runner、不带引擎本体（见上文构建小节）。
 
 该族在每次 run 都可用——`sandbox_provider` 不决定它是否挂载（见下），默认从
 `chromium` 引擎起步。可在启动时选择引擎，**也可在运行时切换**——`browser_use` 工具会

@@ -363,19 +363,16 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         let bin = std::env::var("DSH_BIN").ok();
         // Intranet / private-CA gateways: one PEM bundle covers both the
         // thinking-filter proxy (control plane) and the harness (host or the
-        // uploaded copy inside the sandbox). Fail at boot, not on turn one.
+        // uploaded copy inside the sandbox). Fail at boot, not on turn one — and
+        // fail on the *content*, not just the path: with
+        // `DSH_THINKING_FILTER=disable` the filter's client is never built, so an
+        // `is_file()` check let an empty/DER bundle through (v13 F2).
         let ca_cert = std::env::var("DSH_CA_CERT")
             .ok()
             .map(|raw| std::path::PathBuf::from(raw.trim()))
             .filter(|path| !path.as_os_str().is_empty());
         if let Some(path) = &ca_cert {
-            if !path.is_file() {
-                return Err(format!(
-                    "DSH_CA_CERT `{}` is not a file (expected a PEM bundle)",
-                    path.display()
-                )
-                .into());
-            }
+            aria_agent_dsh::validate_ca_bundle(path).map_err(|e| e.to_string())?;
         }
         // Both harnesses are configured from the same GATEWAY_* values.
         let model_override = gateway_model();

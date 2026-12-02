@@ -1451,11 +1451,105 @@ new names and `just -n` prints them for the three image recipes.
       --workspace --all-targets -- -D warnings`; `./scripts/coverage.sh`
       **100.00%** included lines (38763/38763).
 
+## v13 assessment fixes (F1 / F2 / F3 / F4 / F6 / F7)
+
+F5 (a prerelease overwriting `:latest` and an RC reaching Maven Central) is out of
+scope for this round.
+
+**F1 — the six browser images had no publisher.** `BrowserCatalog::builtin()`
+named `ghcr.io/ariacompute/browser-*`, which existed only as a `docker build`
+comment in `Dockerfile.playwright`: a default deployment offered the `browser_*`
+family and then failed to pull. All six defaults are now
+`ariacompute/agent-browser-<kind>:latest`; `release.yml`'s `images` matrix grew
+from four rows to ten (each row now carries `context` / `file` / `target` /
+`build_args`, the Playwright variants differ only by `ENGINE=`), and
+`images-merge` became an `include:` matrix with a `tag` field — empty for the four
+service images (release tag + `latest`), `latest` for the six browser images. The
+browser rows build from `crates/aria-agent-browser/docker`, the only context their
+Dockerfiles need (`runner.mjs` + `address-rules.json`). Per-arch tags keep the
+release tag either way, so an image stays traceable. `Dockerfile.servo` /
+`Dockerfile.gosub` now install `nodejs` (the container is always driven as
+`node /runner/runner.mjs`) and say in the header that they **do not build the
+engine**: the handshake succeeds and `navigate` / `extract` report the missing
+binary until a deployment layers one in. Guard:
+`tests/conventions.rs::the_browser_images_are_published_agent_names` derives the
+six defaults from the catalog and asserts each `images` row's `file` / `context` /
+`ENGINE`, the existence of the Dockerfile, the merge row's `tag: latest`, and that
+`engine.rs` no longer contains `ghcr.io/ariacompute/browser-`.
+`the_image_names_are_the_published_agent_names` keeps pinning the four service
+names, now through the row reader instead of string search.
+Verified: the workflow parses (`yaml.safe_load`, 10 build rows / 10 merge rows),
+the Playwright base manifest lists `amd64` + `arm64`, and `docker -f` resolves a
+Dockerfile path relative to the working directory (checked with a scratch build
+whose file lies inside its context). This host has no `buildx`, so no browser
+image was actually built here; the per-arch manifests and the `type=gha` cache
+remain CI-only, and every repository must pre-exist (Quay does not auto-create —
+ten per registry, documented in the workflow header).
+
+**F2 — `DSH_CA_CERT` was only parsed inside the filter's TLS client.** With
+`DSH_THINKING_FILTER=disable` (what the intranet guide recommends so dsh dials the
+gateway itself) an empty, DER or prose bundle passed the `is_file()` boot check
+and failed on turn one. `thinking_proxy::parse_ca_bundle` is now shared and
+`validate_ca_bundle` is called from `cloud/src/main.rs` at boot and from
+`DshConfig::validate`; the read error names the path and the OS error. Tests:
+empty / DER / prose are rejected with `DSH_CA_CERT` in the message
+(`a_bundle_with_no_pem_certificate_is_rejected_before_the_handshake`),
+`a_ca_bundle_is_validated_without_building_a_client` covers the shared entry
+point, and the host-mode test now uses the real `tests/fixtures/test-ca.pem`.
+
+**F3 — the coverage figure quoted in `docs/coverage.md` had drifted.** Refreshed
+from a real `./scripts/coverage.sh`: **38812/38825 measured (99.97%)**, the same
+**13** closing-delimiter artifacts in the same files, **38812/38812 included
+(100.00%)** in both passes.
+
+**F4 — the offline base and the sandbox stage could drift.** `Dockerfile.sandbox-base`
+is built once on a connected host and then reused with `DSH_OFFLINE=1`, which
+skips apt entirely; a package added to one list only fails at the air-gapped site.
+`the_offline_base_and_the_sandbox_stage_install_the_same_packages` derives both
+apt lists and asserts they are equal, plus that the base's `FROM` is exactly the
+`DSH_BASE_IMAGE` default; `the_apt_reader_keeps_only_real_package_names` pins the
+reader (it has to stop at `&& rm -rf …` and `fi`). Negative control: adding `jq`
+to the base alone made the guard fail with its own message.
+
+**F6 — the Maven gate could not tell "not published" from "could not look".**
+`GET /deployments` is not part of Sonatype's published Publisher API, and every
+failure was reported as a missing deployment. `find_deployment` now counts
+successful scans: no scan at all raises "deployment listing is unavailable … this
+is not the same as 'no deployment for this version'" quoting the last error, a
+successful listing without our purl quotes up to five observed purls/paths, and a
+match prints which half matched (`purl` or `path`). The duplicate success print in
+`run` is gone. `test_maven_central.py` **9/9** including the three new cases.
+
+**F7 — the Postgres store's first policy row was r1.** `GET` reports the virtual
+`deny_all` at r1, so `PATCH expected_revision=1` hit zero rows and answered 409
+while the in-memory store accepted it as the first write (r2). `create_policy`
+inserts at revision 2 with `ON CONFLICT DO NOTHING`; a guarded write for `Some(1)`
+that updates nothing falls back to it; the conflict text now says `expected none
+(create-only)` or `r<n>`. Both backends share the arithmetic described in
+`GovernanceStore::replace_policy`. Verified: the new in-memory test
+`patch_is_the_first_write_for_a_tenant_without_a_row`, and against
+`pgvector/pgvector:pg16` (serial) `store::governance` **7/7** (including the new
+first-row test) and `agent-tests --test e2e_http` **24/24**.
+
+Verified in total: `cargo fmt --all -- --check` clean; `cargo clippy --workspace
+--all-targets -- -D warnings` and the same with `--all-features`;
+`cargo test --workspace` **1500 passed / 0 failed / 0 ignored**;
+`cargo test --workspace --all-features` **1501 / 0 / 0**; `cargo test -p
+agent-tests --test conventions` **17 passed**; `./scripts/coverage.sh`
+**100.00%** included lines (38812/38812); `python3 -m unittest discover -s tests
+-p 'test_maven_central.py'` **9/9** and `-p 'test_offline_bundle.py'` **18/18**;
+`node --test crates/aria-agent-browser/docker/runner.test.mjs` **11 pass**. Docs
+updated in the same round: `README.md` / `README_cn.md` (published browser images,
+`DSH_CA_CERT` content check), `requirements.md` §6 / §13, `AGENTS.md`,
+`docs/intranet-deployment.md` (pull list, known limits, boot-time PEM) and
+`.env.example`.
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.
-* Publish the six browser images and wire `runner.mjs` into the release pipeline
-  (currently image-build artifacts only; runtime orchestration is tested without
-  a daemon).
+* Exercise the published browser images from CI: `release.yml` builds and pushes
+  all six, but nothing spawns one — a live `browser_*` run is only covered
+  locally and `servo` / `gosub` still ship the runner without the engine binary.
+  Runtime orchestration itself is tested without a daemon.
 * Downstream migrations (not in this repo): `docs/followups/playground-migration.md`,
   `docs/followups/serve-copy-migration.md`, `docs/followups/cockpit-client-migration.md`.

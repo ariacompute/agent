@@ -265,7 +265,7 @@ cp .env.example .env
 | `DSH_SANDBOX_CPUS` / `DSH_SANDBOX_MEMORY` / `DSH_SANDBOX_PIDS` | `1.0` / `1g` / `512` | Container budget for the harness, separate from `SANDBOX_*` — dsh is heavier than a shell command. |
 | `DSH_SANDBOX_USER` / `DSH_SANDBOX_HARDEN` | `10001:10001` / `1` | Non-root user inside the image, and drop-all-capabilities + `no-new-privileges`. An empty user keeps the image's own. |
 | `DSH_THINKING_FILTER_BIND` / `DSH_THINKING_FILTER_URL` | `127.0.0.1:0` / _(empty)_ | Where the filter listens, and the address the **container** dials. A container's `127.0.0.1` is itself, so a sandboxed deployment with the filter enabled must set both (e.g. `0.0.0.0:8787` and `http://172.17.0.1:8787`) or boot fails. |
-| `DSH_CA_CERT` | _(empty)_ | Path to an extra PEM **bundle** of roots. It is added to the thinking filter's TLS roots (on top of `webpki-roots`) and exported to `dsh` as `NODE_EXTRA_CA_CERTS`; in sandbox mode the file is uploaded to `<DSH_SANDBOX_ROOT>/ca.pem` once per session. Required for an HTTPS gateway signed by a private CA — a missing or empty file fails boot. See `docs/intranet-deployment.md`. |
+| `DSH_CA_CERT` | _(empty)_ | Path to an extra PEM **bundle** of roots. It is added to the thinking filter's TLS roots (on top of `webpki-roots`) and exported to `dsh` as `NODE_EXTRA_CA_CERTS`; in sandbox mode the file is uploaded to `<DSH_SANDBOX_ROOT>/ca.pem` once per session. Required for an HTTPS gateway signed by a private CA — a missing, empty or non-PEM file fails boot (the PEM is parsed at startup, in both `DSH_THINKING_FILTER` modes). See `docs/intranet-deployment.md`. |
 | `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` / `GATEWAY_MODEL` | `https://gateway.ariacompute.com` / `your-api-key` (placeholder) / `ariacompute/ariamodel` | Model gateway config shared by **both** `dsh` and `native`. The value is the gateway root; `native` appends `/v1/chat/completions` and `dsh` appends `/anthropic/v1/messages`. No `OPENAI_*` fallback. `dsh` receives the values through its child-process allow-list. Leave empty only for stub/offline runs. |
 | `AGENT_CLOUD_API_KEY` | `your-api-key` (placeholder) | Bootstrap **admin** key. When set, it is the Admin principal (present as `Authorization: Bearer <key>` / `ApiKey <key>`); admins mint per-tenant keys via `POST /v1/api-keys`. Requests without a valid key get `401`. The template ships a placeholder — replace it. Empty = open (`default` tenant). |
 | `API_KEY_CACHE_TTL_SEC` | `60` | How long a resolved API key stays cached before it is re-checked in Postgres. |
@@ -318,9 +318,9 @@ The `cloud` service uses the `ariacompute/agent-cloud` image. You can build it
 either manually or let compose build it for you — both paths produce the same
 image.
 
-**Published images.** Every release publishes the four images for `linux/amd64`
-and `linux/arm64` to three registries under the `ariacompute/agent-` prefix
-(`agent-cloud`, `agent-dsh-sandbox`, `agent-dsh-sandbox-base`,
+**Published images.** Every release publishes the four service images for
+`linux/amd64` and `linux/arm64` to three registries under the `ariacompute/agent-`
+prefix (`agent-cloud`, `agent-dsh-sandbox`, `agent-dsh-sandbox-base`,
 `agent-egress-proxy`), tagged with the release tag and `latest`:
 
 ```bash
@@ -328,6 +328,26 @@ docker pull ariacompute/agent-cloud:<tag>                 # DockerHub
 docker pull quay.io/ariacompute/agent-dsh-sandbox:<tag>   # Quay.io
 docker pull ghcr.io/ariacompute/agent-egress-proxy:<tag>  # GHCR
 ```
+
+The same release also builds the **six browser images** — they are what
+`BrowserCatalog` pulls by default, so `browser_*` works on a deployment that
+never builds anything locally:
+
+```bash
+docker pull ariacompute/agent-browser-chromium:latest
+docker pull ariacompute/agent-browser-camoufox:latest
+docker pull ariacompute/agent-browser-lightpanda:latest
+docker pull ariacompute/agent-browser-obscura:latest
+docker pull ariacompute/agent-browser-servo:latest
+docker pull ariacompute/agent-browser-gosub:latest
+```
+
+Those six are moving `latest` tags (the catalog names them that way); the
+per-arch tags carry the release tag so an image can still be traced back.
+`servo` / `gosub` ship the runner but not the engine binary: the protocol
+handshake succeeds and `navigate` / `extract` report `servo failed: …` until a
+deployment layers the engine in. Use `ARIACOMPUTE_BROWSER_IMAGE_<KIND>` to pin a
+different reference.
 
 Compose and `just` use the same names locally, so a pulled image needs no
 rename: pull `:latest` to run it directly, or tag a `:<tag>` to `:latest`. The
@@ -649,6 +669,11 @@ sandbox container:
 | `obscura` | Chromium stealth layer | Fingerprint / bot-mitigation layer over Chromium (`obscura`). |
 | `servo` | Servo (Rust) | Native engine; navigate + extract only, other ops degrade to `Unsupported`. |
 | `gosub` | Gosub engine (Rust) | Native engine; navigate + extract only, other ops degrade to `Unsupported`. |
+
+Each kind is published as `ariacompute/agent-browser-<kind>:latest` by
+`release.yml`, so a deployment without a local build can pull the image the
+catalog names. `servo` / `gosub` ship the runner without the engine binary (see
+the build section above).
 
 The family is on for every run — `sandbox_provider` does not gate it (see below) —
 and starts on the `chromium` engine. Choose a different engine either at startup

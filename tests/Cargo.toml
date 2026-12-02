@@ -27,6 +27,7 @@ aria-agent-memo.workspace = true
 aria-agent-sandbox.workspace = true
 aria-agent-core.workspace = true
 aria-agent-orchestrator.workspace = true
+aria-agent-browser.workspace = true
 aria-agent-cloud = { path = "../crates/aria-agent-cloud" }
 uuid.workspace = true
 tokio.workspace = true

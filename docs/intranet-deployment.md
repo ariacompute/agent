@@ -91,8 +91,17 @@ docker tag "ariacompute/agent-dsh-sandbox-base:${TAG}" ariacompute/agent-dsh-san
 docker tag "ariacompute/agent-egress-proxy:${TAG}" ariacompute/agent-egress-proxy:local
 ```
 
+The same release builds the six browser images
+(`ariacompute/agent-browser-<kind>:latest`, `kind` ∈ `chromium`, `camoufox`,
+`lightpanda`, `obscura`, `servo`, `gosub`), so a site that uses the browser
+sandbox can pull them instead of building:
+
+```bash
+docker pull ariacompute/agent-browser-chromium:latest   # repeat per engine
+```
+
 The wheel closure downloaded by `collect` below still needs PyPI access; pulling
-images only replaces the four builds.
+images only replaces the local image builds.
 
 ```bash
 # The sandbox image runs Debian's Python 3.11, so name the ABI explicitly even
@@ -204,7 +213,10 @@ and feeds both hops:
     that path.
 
 A missing file, an empty file, or a file with no PEM blocks fails boot with a
-message naming `DSH_CA_CERT`. DER files must be converted (`openssl x509 -in
+message naming `DSH_CA_CERT`. The PEM is parsed **at startup**, before the first
+session and independently of `DSH_THINKING_FILTER`: with `disable` the filter's
+TLS client is never built, so a content check that lived only there would leave
+the error to the first turn. DER files must be converted (`openssl x509 -in
 ca.der -inform DER -out ca.pem`). There is no
 `NODE_TLS_REJECT_UNAUTHORIZED=0` escape hatch, on purpose.
 
@@ -322,8 +334,11 @@ DSH_HOME=/tmp/dsh-home DSH_CA_CERT=/etc/aria/ca.pem "$DSH_BIN" --profile sdk
 * The `aria-agent-cloud` image is not rebuilt inside a pure air gap: the
   workspace has git dependencies and no vendored crate registry. Ship the
   pre-built image in the bundle.
-* The six browser images are not part of the default bundle. Add them with
-  `--image` if you use the browser sandbox.
+* The six browser images are not part of the default bundle, but every release
+  publishes them as `ariacompute/agent-browser-<kind>:latest`. Add them with
+  `--image` if you use the browser sandbox. The `servo` and `gosub` images carry
+  the runner only — the engine binary is not built, so `navigate` / `extract`
+  fail with `<engine> failed: …` until you layer one in.
 * One bundle is shared by the filter and `dsh`; per-endpoint trust is not
   configurable.
 * On a `dsh` upgrade, re-check that the new Node SEA runtime still honours

@@ -1,9 +1,12 @@
 //! Postgres implementation of [`crate::governance::GovernanceStore`].
 //!
 //! Every statement filters on `principal_id`; there is no unscoped read path.
-//! Policy writes use an `ON CONFLICT ... WHERE revision = $n` guard, so a stale
-//! writer updates zero rows and the caller gets a conflict instead of a silent
-//! overwrite.
+//! Policy writes are revision-guarded: a stale writer updates zero rows and gets
+//! a conflict instead of a silent overwrite. The **first** row of a tenant is
+//! written at revision 2 (revision 1 is the virtual `deny_all` a tenant reads
+//! before it has a row), and it can be created either by a create-only write
+//! (`expected_revision: None`, i.e. `PUT`) or by a guarded write that echoed that
+//! virtual r1 (`GET` -> `PATCH`) — both leave the same row behind.
 //!
 //! DB-backed behaviour is exercised by tests gated on `DATABASE_URL` (they skip
 //! when it is unset — never faked).
@@ -25,6 +28,36 @@ pub struct PgGovernanceStore {
 impl PgGovernanceStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Insert the **first** row for a tenant, at revision 2, or do nothing.
+    ///
+    /// Revision 1 is the *virtual* `deny_all` a tenant reads before it has a
+    /// stored policy ([`EgressPolicy::deny_all`]), so a stored row must start at
+    /// 2 — otherwise "a stored `deny_all` at r1" and "no row" are the same
+    /// revision number and the optimistic guard stops meaning anything. This is
+    /// the arithmetic the in-memory store already applies
+    /// (`current.revision.saturating_add(1)`).
+    async fn create_policy(
+        &self,
+        principal_id: &str,
+        mode: &str,
+        allowed: &str,
+        denied: &str,
+    ) -> AppResult<u64> {
+        let affected = sqlx::query(
+            "INSERT INTO egress_policies (principal_id, revision, mode, allowed, denied) \
+             VALUES ($1, 2, $2, $3, $4) \
+             ON CONFLICT (principal_id) DO NOTHING",
+        )
+        .bind(principal_id)
+        .bind(mode)
+        .bind(allowed)
+        .bind(denied)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected)
     }
 }
 
@@ -80,38 +113,46 @@ impl GovernanceStore for PgGovernanceStore {
         let denied = hosts_to_json(&next.denied);
         let mode = next.mode.as_str();
         let affected = match expected_revision {
-            None => sqlx::query(
-                "INSERT INTO egress_policies (principal_id, revision, mode, allowed, denied) \
-                 VALUES ($1, 1, $2, $3, $4) \
-                 ON CONFLICT (principal_id) DO NOTHING",
-            )
-            .bind(principal_id)
-            .bind(mode)
-            .bind(&allowed)
-            .bind(&denied)
-            .execute(&self.pool)
-            .await?
-            .rows_affected(),
-            Some(expected) => sqlx::query(
-                "UPDATE egress_policies \
-                    SET revision = revision + 1, mode = $2, allowed = $3, denied = $4, \
-                        updated_at = now() \
-                  WHERE principal_id = $1 AND revision = $5",
-            )
-            .bind(principal_id)
-            .bind(mode)
-            .bind(&allowed)
-            .bind(&denied)
-            .bind(expected as i64)
-            .execute(&self.pool)
-            .await?
-            .rows_affected(),
+            None => {
+                self.create_policy(principal_id, mode, &allowed, &denied)
+                    .await?
+            }
+            Some(expected) => {
+                let updated = sqlx::query(
+                    "UPDATE egress_policies \
+                        SET revision = revision + 1, mode = $2, allowed = $3, denied = $4, \
+                            updated_at = now() \
+                      WHERE principal_id = $1 AND revision = $5",
+                )
+                .bind(principal_id)
+                .bind(mode)
+                .bind(&allowed)
+                .bind(&denied)
+                .bind(expected as i64)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+                if updated == 0 && expected == 1 {
+                    // A guarded write based on the virtual revision 1 is the
+                    // `GET` -> `PATCH` path on a tenant with no row: the handler
+                    // read `deny_all` at r1 and echoed it. Create the row instead
+                    // of reporting a conflict against the row that does not exist
+                    // (v13 F7).
+                    self.create_policy(principal_id, mode, &allowed, &denied)
+                        .await?
+                } else {
+                    updated
+                }
+            }
         };
         if affected == 0 {
             let current = self.policy(principal_id).await?;
+            let expected = match expected_revision {
+                Some(revision) => format!("r{revision}"),
+                None => "none (create-only)".to_string(),
+            };
             return Err(AppError::Conflict(format!(
-                "policy revision conflict: expected r{}, current r{}",
-                expected_revision.unwrap_or(0),
+                "policy revision conflict: expected {expected}, current r{}",
                 current.revision
             )));
         }
@@ -342,7 +383,7 @@ mod tests {
         let store = crate::pg_testkit::db_or_skip!(store().await);
         let tenant = tenant();
 
-        // No row yet: deny-by-default, revision 1.
+        // No row yet: deny-by-default, revision 1 (the virtual baseline).
         let initial = store.policy(&tenant).await.expect("policy");
         assert_eq!(initial, EgressPolicy::deny_all());
 
@@ -354,22 +395,28 @@ mod tests {
             )
             .await
             .expect("create");
-        assert_eq!(created.revision, 1);
+        // The first stored row starts at r2, like the in-memory store: r1 is the
+        // virtual `deny_all`, so a stored row must never sit on it.
+        assert_eq!(created.revision, 2);
         assert_eq!(created.allowed.len(), 2);
 
         // Creating again without a revision is a no-op, not a silent overwrite.
-        assert!(matches!(
-            store
-                .replace_policy(&tenant, None, policy(EgressMode::DenyAll, &[]))
-                .await,
-            Err(AppError::Conflict(_))
-        ));
+        match store
+            .replace_policy(&tenant, None, policy(EgressMode::DenyAll, &[]))
+            .await
+        {
+            Err(AppError::Conflict(message)) => assert!(
+                message.contains("create-only") && message.contains("current r2"),
+                "{message}"
+            ),
+            other => panic!("expected a create-only conflict, got {other:?}"),
+        }
 
         let bumped = store
-            .replace_policy(&tenant, Some(1), policy(EgressMode::Denylist, &[]))
+            .replace_policy(&tenant, Some(2), policy(EgressMode::Denylist, &[]))
             .await
             .expect("bump");
-        assert_eq!(bumped.revision, 2);
+        assert_eq!(bumped.revision, 3);
         assert_eq!(bumped.mode, EgressMode::Denylist);
 
         // A stale writer is refused and told what the current revision is.
@@ -377,17 +424,69 @@ mod tests {
             .replace_policy(&tenant, Some(1), policy(EgressMode::DenyAll, &[]))
             .await
         {
-            Err(AppError::Conflict(message)) => assert!(message.contains("current r2")),
+            Err(AppError::Conflict(message)) => assert!(message.contains("current r3")),
             other => panic!("expected a conflict, got {other:?}"),
         }
 
         // Validation runs before any SQL.
         assert!(matches!(
             store
-                .replace_policy(&tenant, Some(2), policy(EgressMode::Allowlist, &[]))
+                .replace_policy(&tenant, Some(3), policy(EgressMode::Allowlist, &[]))
                 .await,
             Err(AppError::BadRequest(_))
         ));
+    }
+
+    /// v13 F7: `PATCH` is the documented way to tighten a policy, and on a tenant
+    /// with no row it echoes the virtual `deny_all` revision 1. The PG backend
+    /// used to run an `UPDATE ... WHERE revision = 1`, hit zero rows and answer
+    /// `409` ("expected r1, current r1"); the in-memory backend created the row.
+    #[tokio::test]
+    async fn a_guarded_write_creates_the_first_policy_row() {
+        let store = crate::pg_testkit::db_or_skip!(store().await);
+        let tenant = tenant();
+
+        // What `GET /v1/governance/egress-policy` reports before any write.
+        let read = store.policy(&tenant).await.expect("policy");
+        assert_eq!((read.revision, read.mode), (1, EgressMode::DenyAll));
+        assert!(store
+            .stored_policy(&tenant)
+            .await
+            .expect("stored")
+            .is_none());
+
+        let created = store
+            .replace_policy(
+                &tenant,
+                Some(read.revision),
+                policy(EgressMode::Allowlist, &["api.example.com"]),
+            )
+            .await
+            .expect("GET -> PATCH must create the row");
+        assert_eq!(created.revision, 2);
+        assert_eq!(created.mode, EgressMode::Allowlist);
+        assert_eq!(created.allowed.len(), 1);
+        // The row is real now, not the fallback.
+        assert!(store
+            .stored_policy(&tenant)
+            .await
+            .expect("stored")
+            .is_some());
+
+        // The trap is only the missing row: any other stale revision still
+        // conflicts, and r1 is no longer accepted once the row exists at r2.
+        for stale in [1, 5] {
+            match store
+                .replace_policy(&tenant, Some(stale), policy(EgressMode::DenyAll, &[]))
+                .await
+            {
+                Err(AppError::Conflict(message)) => assert!(
+                    message.contains("current r2"),
+                    "expected r{stale} to be refused against r2: {message}"
+                ),
+                other => panic!("expected a conflict for r{stale}, got {other:?}"),
+            }
+        }
     }
 
     /// Rows written by other means (an operator's psql, an older revision) must

@@ -183,9 +183,9 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   the `aria-agent-cloud` binary and the `ariacompute-agent` FFI cdylib across
   linux-x86_64 / windows-x86_64 / linux-arm64 / macos and uploads them to the
   GitHub Release (`secrets.ARIACOMPUTE_TOKEN`).
-* The same workflow publishes the four deployable images for `linux/amd64` and
-  `linux/arm64` on native runners (no QEMU) to DockerHub, Quay.io and GHCR,
-  always under the `ariacompute/agent-` prefix (`agent-cloud`,
+* The same workflow publishes the four deployable service images for
+  `linux/amd64` and `linux/arm64` on native runners (no QEMU) to DockerHub,
+  Quay.io and GHCR, always under the `ariacompute/agent-` prefix (`agent-cloud`,
   `agent-dsh-sandbox`, `agent-dsh-sandbox-base`, `agent-egress-proxy`) as
   `<registry>/ariacompute/agent-<name>:<tag>` and `:latest`, plus the per-arch
   `:<tag>-amd64` / `:<tag>-arm64`; `images-merge` combines the two
@@ -194,6 +194,18 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   instead of publishing silently. Secrets: `DOCKERHUB_USERNAME` /
   `DOCKERHUB_TOKEN`, `QUAY_USERNAME` / `QUAY_TOKEN`, and `ARIACOMPUTE_TOKEN`
   with `packages:write` for GHCR.
+* **The six browser images are published by the same workflow**, because
+  `BrowserCatalog` names them as its defaults: `ariacompute/agent-browser-`
+  `{chromium,camoufox,lightpanda,obscura,servo,gosub}:latest`, built from
+  `crates/aria-agent-browser/docker/` (the three Playwright variants share
+  `Dockerfile.playwright` and differ only by `ENGINE=`), pushed to the same
+  three registries and merged per architecture. They are moving `latest` tags —
+  the catalog pulls exactly that — while their per-arch tags keep the release
+  tag for traceability. `servo` / `gosub` ship the runner but not the engine
+  binary, so `navigate` / `extract` report the missing binary instead of the
+  image being absent. `tests/conventions.rs`
+  (`the_browser_images_are_published_agent_names`) ties the catalog defaults to
+  the workflow's two matrices, and there is no other build of these images.
 * `publish-cargo.yml` publishes to crates.io in topological order
   `aria-agent-sandbox` → `aria-agent-plugin` → `aria-agent-core` →
   `aria-agent-tools` → `aria-agent-memo` → `aria-agent-browser` →
@@ -221,7 +233,13 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   namespace + purl through the Portal API and prints its `errors` on `FAILED`;
   only after Portal reports `PUBLISHED` does it poll
   `repo1.maven.org/maven2/com/ariacompute/agent/<version>/` for pom/aar/sources/
-  javadoc, for up to 30 minutes (CDN sync). `publish-pypi.yml` asserts the same
+  javadoc, for up to 30 minutes (CDN sync). The deployment listing
+  (`GET /deployments`) is **not** in Sonatype's published Publisher API, so the
+  gate separates the two failure modes: a listing that never succeeded is
+  reported as "listing unavailable" (contract drift / outage — the gate could not
+  look), while a successful listing without the purl is "no deployment" and
+  quotes the purls and paths it did see; a purl or path match is named in the
+  log. `publish-pypi.yml` asserts the same
   way (`pypi.org/pypi/ariacompute-agent/<version>/json` must list both a wheel
   and an sdist), and `publish-npm.yml` asserts the tarball contents before it
   publishes.
@@ -618,7 +636,9 @@ built from apt + PyPI, the thinking filter trusts only the compiled-in
   `.env.example` and `docker-compose.yml` explain the mount.
 * **Out of scope, stated in the doc.** The `native` harness keeps validating
   against `webpki-roots`; `aria-agent-cloud` is shipped pre-built (no cargo
-  vendoring); the six browser images are opt-in via `--image`.
+  vendoring); the six browser images are opt-in in the bundle (`--image`) even
+  though every release publishes them as `ariacompute/agent-browser-<kind>:latest`,
+  and `servo` / `gosub` images carry the runner without the engine binary.
 * **Verification.** dsh unit tests cover host/sandbox CA env, the uploaded tar,
   missing/empty/malformed bundles and a bad bundle failing before bind; cloud
   tests cover the warning's branches; `tests/test_offline_bundle.py` covers

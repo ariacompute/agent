@@ -194,7 +194,11 @@ kept as an explicit `native` fallback (ADR-0019).
     `chromium`, `gosub`, `camoufox`, `lightpanda` — each a separate sandbox
     container image (Playwright-family Chromium/Camoufox/Lightpanda share a base
     image + per-engine runner; Obscura is a Chromium stealth layer; Servo/Gosub
-    are minimal native-engine images). Images are overridable per kind via
+    are minimal native-engine images). Every release publishes them as
+    `ariacompute/agent-browser-<kind>:latest`; the Servo/Gosub images carry the
+    runner and its address table but **not** the engine binary, so their
+    `navigate` / `extract` report the missing binary instead of the image.
+    Images are overridable per kind via
     `ARIACOMPUTE_BROWSER_IMAGE_<KIND>`. The agent can **dynamically
     select/switch** the active browser image at runtime via the `browser_use`
     tool, which tears down the current container and re-pulls the chosen image,
@@ -352,7 +356,11 @@ kept as an explicit `native` fallback (ADR-0019).
      (PEM bundle) is the only trust knob: the thinking filter adds it above
      `webpki-roots`, and the dsh child gets `NODE_EXTRA_CA_CERTS` (host path) or
      `<DSH_SANDBOX_ROOT>/ca.pem` (uploaded per session with `copy_in`). Missing,
-     empty or non-PEM files fail boot; `NODE_TLS_REJECT_UNAUTHORIZED=0` is never
+     empty or non-PEM files fail boot — the PEM is parsed by
+     `aria_agent_dsh::validate_ca_bundle` from `cloud/src/main.rs` at startup and
+     from `DshConfig::validate`, **not** only inside the filter's TLS client, so
+     `DSH_THINKING_FILTER=disable` is covered too (v13 F2);
+     `NODE_TLS_REJECT_UNAUTHORIZED=0` is never
      offered. The sandbox image builds offline with
      `--build-arg DSH_OFFLINE=1 --build-arg DSH_BASE_IMAGE=…` from
      `vendor/dsh-wheels`; `scripts/offline_bundle.py` (`wheels` / `install-dsh` /
@@ -509,25 +517,39 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   `pypi.org/pypi/...` for a wheel and an sdist. That step is the gate, and
   `publish-npm.yml` asserts the tarball contents before it publishes. A CDN
   timeout after Portal says `PUBLISHED` is sync lag, not a validation failure —
-  do not re-upload an immutable version.
+  do not re-upload an immutable version. The discovery call
+  (`GET /deployments`) is outside Sonatype's public API: when it never succeeds
+  the gate says the **listing is unavailable** (contract drift), not "no
+  deployment", and when it succeeds without our purl the message quotes the
+  purls/paths it saw — keep those two apart, they have different fixes.
 * Container images: the same `release.yml` builds `ariacompute/agent-cloud`,
   `ariacompute/agent-dsh-sandbox`, `ariacompute/agent-dsh-sandbox-base` and
   `ariacompute/agent-egress-proxy` for `linux/amd64` + `linux/arm64` on native
   runners and publishes them to DockerHub, Quay.io and GHCR under those same
   names (tag + `latest`; the per-arch `:<tag>-amd64` / `:<tag>-arm64` stay
   published and `images-merge` creates the multi-arch manifest with `buildx
-  imagetools`). Local Docker/Compose/`just` use the same names, so a pulled image
+  imagetools`). It also builds the **six browser images** —
+  `ariacompute/agent-browser-{chromium,camoufox,lightpanda,obscura,servo,gosub}`,
+  from `crates/aria-agent-browser/docker/` with the context pointed at that
+  directory; the three Playwright variants share `Dockerfile.playwright` and
+  differ only by `ENGINE=`. Because `BrowserCatalog` names them, they publish
+  `latest` only (their per-arch tags keep the release tag); before this, nothing
+  built them, so every `browser_*` call failed on a default deployment. Local
+  Docker/Compose/`just` use the same names, so a pulled image
   needs no rename: `:latest` for the first three, `:local` for the egress
   sidecar (`EGRESS_PROXY_IMAGE`) and for `offline_bundle.py`'s default set.
   `tests/conventions.rs` (`the_image_names_are_the_published_agent_names`) pins
-  the four names across the workflow's two matrices, compose, `justfile`,
+  the four service names across the workflow's two matrices, compose, `justfile`,
   `.env.example` and `offline_bundle.py`, and rejects the old unprefixed
-  references; `tests/test_offline_bundle.py` pins `DEFAULT_IMAGES`.
+  references; `the_browser_images_are_published_agent_names` does the same for
+  the six catalog defaults (including each `ENGINE=` arg);
+  `tests/test_offline_bundle.py` pins `DEFAULT_IMAGES`.
   `images` needs `build` and no step is `continue-on-error`, so a broken image
   fails the release. Secrets:
   `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`, `QUAY_USERNAME` / `QUAY_TOKEN`,
   `ARIACOMPUTE_TOKEN` (needs `packages:write`). Quay org repos must pre-exist
-  and GHCR packages default to private. The two Rust images compile inside
+  and GHCR packages default to private — that is ten repositories per registry.
+  The two Rust images compile inside
   Docker, so each arch costs about one extra matrix build; the dsh images need
   the aarch64 wheel from `deepseek-harness-runtime-bin`. The egress Dockerfile
   copies a hand-picked member list: `tests/conventions.rs`

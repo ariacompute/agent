@@ -3,10 +3,16 @@
 # Like Servo, Gosub only supports navigate + extract via its headless CLI; the
 # runner returns `unsupported` for interactive ops. Pin a gosub revision or COPY
 # a prebuilt binary into PATH as `gosub`.
+#
+# This image intentionally **does not build Gosub**: it ships the runner and its
+# address table so the protocol handshake succeeds, and `navigate` / `extract`
+# fail with `gosub failed: …` until a deployment layers the binary in. `nodejs`
+# is here because the container is always driven as
+# `node /runner/runner.mjs` (`sandbox.rs`).
 FROM rust:1-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      git cmake ninja-build python3 pkg-config && \
+      git cmake ninja-build python3 pkg-config nodejs && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/gosub

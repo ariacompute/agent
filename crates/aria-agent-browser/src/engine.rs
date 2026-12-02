@@ -2,8 +2,11 @@
 //! image catalog.
 //!
 //! The agent supports **six** browser engines, each shipped as its own sandbox
-//! container image: `servo`, `obscura`, `chromium` (Playwright + playwright‑captcha),
-//! `gosub`, `camoufox`, `lightpanda`. A single `runner.mjs` (baked into every
+//! container image under the published `ariacompute/agent-browser-<kind>` name:
+//! `servo`, `obscura`, `chromium` (Playwright + playwright‑captcha), `gosub`,
+//! `camoufox`, `lightpanda`. `release.yml` builds and publishes all six, so the
+//! defaults below are pullable rather than local-only tags. A single
+//! `runner.mjs` (baked into every
 //! image) reads a JSON op on its command line and emits a JSON result, so the
 //! Rust side only has to spawn a container and forward ops — no engine‑specific
 //! code path is needed here. Native engines (Servo/Gosub) return
@@ -231,7 +234,7 @@ impl BrowserCatalog {
             Chromium,
             BrowserSpec {
                 kind: Chromium,
-                image: "ghcr.io/ariacompute/browser-playwright:chromium".into(),
+                image: "ariacompute/agent-browser-chromium:latest".into(),
                 playwright_based: true,
                 stealth: false,
                 captcha: true,
@@ -241,7 +244,7 @@ impl BrowserCatalog {
             Camoufox,
             BrowserSpec {
                 kind: Camoufox,
-                image: "ghcr.io/ariacompute/browser-playwright:camoufox".into(),
+                image: "ariacompute/agent-browser-camoufox:latest".into(),
                 playwright_based: true,
                 stealth: true,
                 captcha: true,
@@ -251,7 +254,7 @@ impl BrowserCatalog {
             Lightpanda,
             BrowserSpec {
                 kind: Lightpanda,
-                image: "ghcr.io/ariacompute/browser-playwright:lightpanda".into(),
+                image: "ariacompute/agent-browser-lightpanda:latest".into(),
                 playwright_based: true,
                 stealth: false,
                 captcha: false,
@@ -261,7 +264,7 @@ impl BrowserCatalog {
             Obscura,
             BrowserSpec {
                 kind: Obscura,
-                image: "ghcr.io/ariacompute/browser-obscura:latest".into(),
+                image: "ariacompute/agent-browser-obscura:latest".into(),
                 playwright_based: true,
                 stealth: true,
                 captcha: true,
@@ -271,7 +274,7 @@ impl BrowserCatalog {
             Servo,
             BrowserSpec {
                 kind: Servo,
-                image: "ghcr.io/ariacompute/browser-servo:latest".into(),
+                image: "ariacompute/agent-browser-servo:latest".into(),
                 playwright_based: false,
                 stealth: false,
                 captcha: false,
@@ -281,7 +284,7 @@ impl BrowserCatalog {
             Gosub,
             BrowserSpec {
                 kind: Gosub,
-                image: "ghcr.io/ariacompute/browser-gosub:latest".into(),
+                image: "ariacompute/agent-browser-gosub:latest".into(),
                 playwright_based: false,
                 stealth: false,
                 captcha: false,

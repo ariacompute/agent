@@ -241,12 +241,9 @@ impl DshConfig {
             return Err(CoreError::Config("dsh model is empty".into()));
         }
         if let Some(ca) = &self.ca_cert {
-            if !ca.is_file() {
-                return Err(CoreError::Config(format!(
-                    "DSH_CA_CERT `{}` is not a file (expected a PEM bundle)",
-                    ca.display()
-                )));
-            }
+            // `is_file()` accepted an empty, DER or otherwise unparsable bundle;
+            // the PEM check lives here so it runs in both filter modes.
+            crate::thinking_proxy::validate_ca_bundle(ca)?;
         }
         if let Some(sandbox) = &self.sandbox {
             if sandbox.image.trim().is_empty() {
@@ -794,13 +791,7 @@ mod tests {
 
     #[test]
     fn a_host_mode_ca_reaches_the_child_but_not_a_container() {
-        let dir = tempfile::tempdir().unwrap();
-        let ca = dir.path().join("ca.pem");
-        std::fs::write(
-            &ca,
-            b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
-        )
-        .unwrap();
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test-ca.pem");
         let cfg = DshConfig::for_session(Path::new("/srv"), "s1", "m").with_ca_cert(ca.clone());
         assert_eq!(cfg.ca_cert.as_deref(), Some(ca.as_path()));
         let env = cfg.child_env();
@@ -814,6 +805,33 @@ mod tests {
             .iter()
             .any(|(key, _)| key == "NODE_EXTRA_CA_CERTS"));
         cfg.validate().expect("the PEM exists");
+    }
+
+    /// v13 F2: `validate()` used to accept anything that was a file, so an empty
+    /// or DER bundle only failed on the first TLS call — and with
+    /// `DSH_THINKING_FILTER=disable` nothing failed at all because the filter's
+    /// client was never built.
+    #[test]
+    fn a_bundle_with_no_pem_certificate_is_rejected_before_the_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            ("empty.pem", b"".as_slice()),
+            // DER starts with a 0x30 sequence tag; there is no PEM armour.
+            (
+                "der.crt",
+                b"\x30\x82\x01\x0a\x02\x82\x01\x01\x00\xc7".as_slice(),
+            ),
+            ("prose.pem", b"not a certificate\n".as_slice()),
+        ] {
+            let ca = dir.path().join(name);
+            std::fs::write(&ca, bytes).unwrap();
+            let cfg = DshConfig::for_session(Path::new("/srv"), "s1", "m").with_ca_cert(ca);
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("DSH_CA_CERT"),
+                "{name} must be named in the boot error: {err}"
+            );
+        }
     }
 
     #[test]

@@ -4,20 +4,28 @@ name: Release
 #
 # 1. Rust binaries and FFI libraries (job `build`) attached to the GitHub
 #    release.
-# 2. Four container images for linux/amd64 + linux/arm64 (jobs `images` and
-#    `images-merge`), published to three registries under the release tag and
-#    `latest`:
+# 2. Ten container images for linux/amd64 + linux/arm64 (jobs `images` and
+#    `images-merge`), published to three registries, all under the
+#    `ariacompute/agent-*` prefix:
 #
 #      ariacompute/agent-cloud:<tag>               (DockerHub, default registry)
 #      ariacompute/agent-dsh-sandbox:<tag>
 #      ariacompute/agent-dsh-sandbox-base:<tag>
 #      ariacompute/agent-egress-proxy:<tag>
+#      ariacompute/agent-browser-{chromium,camoufox,lightpanda,obscura,servo,gosub}:latest
 #      quay.io/ariacompute/agent-<name>:<tag>
 #      ghcr.io/ariacompute/agent-<name>:<tag>
 #
 #    The local `just` recipes, compose and `offline_bundle.py` use the same
 #    `ariacompute/agent-*` names (`:latest`; the egress sidecar is `:local`), so
 #    a pulled image needs no rename.
+#
+#    The first four are the service images and publish `<tag>` plus `latest`.
+#    The six browser images are what `crates/aria-agent-browser/src/engine.rs`
+#    pulls by default (`.../agent-browser-<kind>:latest`), so they publish
+#    `latest` only; their per-arch tags keep the release tag so an image can
+#    still be traced back to a release. This is the only workflow that builds
+#    them — before it existed the catalog pointed at images nobody produced.
 #
 #    Each architecture builds natively (ubuntu-latest for amd64,
 #    ubuntu-24.04-arm for arm64) and pushes `<tag>-<arch>`; `images-merge`
@@ -34,6 +42,10 @@ name: Release
 #                         access to release assets
 #   - DOCKERHUB_USERNAME / DOCKERHUB_TOKEN
 #   - QUAY_USERNAME / QUAY_TOKEN
+#
+# Registry prerequisites: every repository must exist before it is pushed —
+# DockerHub auto-creates on push, but **Quay.io does not**, and GHCR packages
+# default to private. That is ten repositories per registry.
 on:
   release:
     types:
@@ -237,20 +249,74 @@ jobs:
           # `just` recipes, compose and `offline_bundle.py` use the same
           # `ariacompute/agent-*` reference, so a pulled image needs no rename.
           #
+          # `context` is the build context, `file` the Dockerfile (relative to
+          # the repository root, as the action invokes docker from there) and
+          # `build_args` the `--build-arg` lines for that image. The browser
+          # images build from `crates/aria-agent-browser/docker`, which is the
+          # whole context they need (`runner.mjs` + `address-rules.json`); the
+          # three Playwright variants share one Dockerfile and differ only by
+          # `ENGINE=`.
+          #
           # `Dockerfile` puts the `sandbox` stage first and Agent Cloud last, so
           # an empty target means "default final stage" (the cloud image).
           - repository: agent-cloud
+            context: .
             file: Dockerfile
             target: ""
+            build_args: |
+              APT_MIRROR=
+              PIP_INDEX_URL=
           - repository: agent-dsh-sandbox
+            context: .
             file: Dockerfile
             target: sandbox
+            build_args: |
+              APT_MIRROR=
+              PIP_INDEX_URL=
           - repository: agent-dsh-sandbox-base
+            context: .
             file: Dockerfile.sandbox-base
             target: ""
+            build_args: |
+              APT_MIRROR=
           - repository: agent-egress-proxy
+            context: .
             file: crates/aria-agent-egress-proxy/Dockerfile
             target: ""
+            build_args: ""
+          - repository: agent-browser-chromium
+            context: crates/aria-agent-browser/docker
+            file: crates/aria-agent-browser/docker/Dockerfile.playwright
+            target: ""
+            build_args: |
+              ENGINE=chromium
+          - repository: agent-browser-camoufox
+            context: crates/aria-agent-browser/docker
+            file: crates/aria-agent-browser/docker/Dockerfile.playwright
+            target: ""
+            build_args: |
+              ENGINE=camoufox
+          - repository: agent-browser-lightpanda
+            context: crates/aria-agent-browser/docker
+            file: crates/aria-agent-browser/docker/Dockerfile.playwright
+            target: ""
+            build_args: |
+              ENGINE=lightpanda
+          - repository: agent-browser-obscura
+            context: crates/aria-agent-browser/docker
+            file: crates/aria-agent-browser/docker/Dockerfile.obscura
+            target: ""
+            build_args: ""
+          - repository: agent-browser-servo
+            context: crates/aria-agent-browser/docker
+            file: crates/aria-agent-browser/docker/Dockerfile.servo
+            target: ""
+            build_args: ""
+          - repository: agent-browser-gosub
+            context: crates/aria-agent-browser/docker
+            file: crates/aria-agent-browser/docker/Dockerfile.gosub
+            target: ""
+            build_args: ""
         arch: [amd64, arm64]
     steps:
       - name: Checkout the release tag
@@ -308,21 +374,22 @@ jobs:
       - name: Build and push ${{ matrix.image.repository }} (${{ matrix.arch }})
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.image.context }}
           file: ${{ matrix.image.file }}
           # Empty for the default final stage; build-push-action only appends
           # `--target` when this input is truthy.
           target: ${{ matrix.image.target }}
           platforms: linux/${{ matrix.arch }}
-          # Explicit empty values: GitHub runners reach deb.debian.org and
-          # pypi.org directly, the Aliyun mirrors are only the local default.
-          build-args: |
-            APT_MIRROR=
-            PIP_INDEX_URL=
+          # Per-image list (see the matrix): the service images blank the Aliyun
+          # mirrors so GitHub runners use deb.debian.org / pypi.org, the three
+          # Playwright variants pick their engine here.
+          build-args: ${{ matrix.image.build_args }}
           push: true
           cache-from: type=gha,scope=${{ matrix.image.repository }}-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image.repository }}-${{ matrix.arch }}
-          # Per-arch tags only; `images-merge` publishes <tag> and :latest.
+          # Per-arch tags only, always under the release tag so an image stays
+          # traceable; `images-merge` publishes the final tag (`<tag>`+`latest`
+          # for the service images, `latest` for the browser images).
           tags: |
             ariacompute/${{ matrix.image.repository }}:${{ steps.meta.outputs.tag }}-${{ matrix.arch }}
             quay.io/ariacompute/${{ matrix.image.repository }}:${{ steps.meta.outputs.tag }}-${{ matrix.arch }}
@@ -347,11 +414,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        repository:
-          - agent-cloud
-          - agent-dsh-sandbox
-          - agent-dsh-sandbox-base
-          - agent-egress-proxy
+        include:
+          # `tag: ""` publishes the release tag and `latest`. `tag: latest` is
+          # for the six browser images: the catalog pulls
+          # `ariacompute/agent-browser-<kind>:latest` and there is no versioned
+          # name to publish, so only `latest` is rewritten on each release.
+          - repository: agent-cloud
+            tag: ""
+          - repository: agent-dsh-sandbox
+            tag: ""
+          - repository: agent-dsh-sandbox-base
+            tag: ""
+          - repository: agent-egress-proxy
+            tag: ""
+          - repository: agent-browser-chromium
+            tag: latest
+          - repository: agent-browser-camoufox
+            tag: latest
+          - repository: agent-browser-lightpanda
+            tag: latest
+          - repository: agent-browser-obscura
+            tag: latest
+          - repository: agent-browser-servo
+            tag: latest
+          - repository: agent-browser-gosub
+            tag: latest
     steps:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -380,6 +467,7 @@ jobs:
         env:
           TAG_NAME: ${{ github.event.release.tag_name }}
           REPOSITORY: ${{ matrix.repository }}
+          IMAGE_TAG: ${{ matrix.tag }}
         run: |
           set -euo pipefail
           if [ -z "$TAG_NAME" ]; then
@@ -387,16 +475,23 @@ jobs:
             exit 1
           fi
 
+          # An empty `IMAGE_TAG` means the service images: the merged manifest
+          # is `<tag>` and `latest`. The browser images pin `IMAGE_TAG=latest`,
+          # so only that tag is created (no duplicate, no versioned name).
+          tag="${IMAGE_TAG:-$TAG_NAME}"
+
           # Empty registry = DockerHub (the default), so the same loop covers
           # all three destinations.
           for registry in "" "quay.io/" "ghcr.io/"; do
             ref="${registry}ariacompute/${REPOSITORY}"
-            docker buildx imagetools create \
-              -t "${ref}:${TAG_NAME}" \
-              -t "${ref}:latest" \
+            targets=(-t "${ref}:${tag}")
+            if [ -z "$IMAGE_TAG" ]; then
+              targets+=(-t "${ref}:latest")
+            fi
+            docker buildx imagetools create "${targets[@]}" \
               "${ref}:${TAG_NAME}-amd64" \
               "${ref}:${TAG_NAME}-arm64"
-            echo "Merged ${ref}:${TAG_NAME} and ${ref}:latest"
+            echo "Merged ${ref}:${tag} from ${TAG_NAME}-amd64 / ${TAG_NAME}-arm64"
           done
 
   # Language package publishes are fail-pass: must not block CLI/assets.

@@ -57,7 +57,7 @@ pub use sandbox::{
 };
 pub use thinking_proxy::{
     parse_filter_mode, strip_redacted_from_messages_json, strip_redacted_from_response_json,
-    SseRedactedFilter, ThinkingFilterProxy, FILTER_DISABLE, FILTER_ENABLE,
+    validate_ca_bundle, SseRedactedFilter, ThinkingFilterProxy, FILTER_DISABLE, FILTER_ENABLE,
 };
 pub use transport::{RpcTransport, StdioTransport, DEFAULT_MAX_FRAME_BYTES};
 

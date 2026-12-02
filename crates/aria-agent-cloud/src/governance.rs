@@ -50,6 +50,12 @@ pub trait GovernanceStore: Send + Sync {
     }
 
     /// Replace the policy, guarded by `expected_revision` (`None` = create only).
+    ///
+    /// The tenant's **first** stored row lands at revision 2: revision 1 is the
+    /// virtual `deny_all` [`Self::policy`] reports while no row exists, so a
+    /// caller that read r1 and echoed it (`GET` -> `PATCH`) must be able to
+    /// create the row rather than conflict with itself. Both backends implement
+    /// that arithmetic identically.
     async fn replace_policy(
         &self,
         principal_id: &str,
@@ -884,6 +890,37 @@ mod tests {
         .0;
         assert_eq!(patched.revision, 3);
         assert_eq!(patched.allowed, vec!["*.pypi.org".to_string()]);
+    }
+
+    /// v13 F7: the in-memory backend already treated `GET` -> `PATCH` on a
+    /// tenant with no row as the first write (create at revision 2). The Postgres
+    /// backend answered `409`, so this pins the contract both backends share.
+    #[tokio::test]
+    async fn patch_is_the_first_write_for_a_tenant_without_a_row() {
+        let state = state();
+        let who = principal(ApiKeyScopes::read_write());
+        let read = get_policy(State(state.clone()), Extension(who.clone()))
+            .await
+            .expect("read")
+            .0;
+        assert_eq!((read.revision, read.mode.as_str()), (1, "deny_all"));
+
+        let patched = patch_policy(
+            State(state),
+            Extension(who),
+            Json(PatchBody {
+                expected_revision: read.revision,
+                allow_add: vec!["api.example.com".into()],
+                allow_remove: vec![],
+                deny_add: vec![],
+                deny_remove: vec![],
+            }),
+        )
+        .await
+        .expect("the first write must not conflict with the virtual revision")
+        .0;
+        assert_eq!(patched.revision, 2);
+        assert_eq!(patched.allowed, vec!["api.example.com".to_string()]);
     }
 
     #[tokio::test]

@@ -257,16 +257,21 @@ fn build_client_with_ca(ca: Option<&Path>) -> Result<Client, CoreError> {
     })
 }
 
-/// Read a PEM bundle, if one was configured. Missing files and unparsable
-/// bundles are configuration errors: a silently ignored CA would surface as an
-/// opaque TLS failure on the first turn.
-fn load_ca(ca: Option<&Path>) -> Result<Vec<reqwest::Certificate>, CoreError> {
-    let Some(path) = ca else {
-        return Ok(Vec::new());
-    };
-    let pem = std::fs::read(path).map_err(config_err(
-        "cannot read DSH_CA_CERT (expected a PEM bundle)",
-    ))?;
+/// Read one configured PEM bundle. Missing files, unparsable bundles and
+/// bundles with no certificate are configuration errors: a silently ignored CA
+/// would surface as an opaque TLS failure on the first turn.
+///
+/// Shared by the thinking filter's client and the boot-time checks
+/// ([`validate_ca_bundle`], called from `cloud/src/main.rs` and
+/// [`crate::DshConfig::validate`]), so `DSH_THINKING_FILTER=disable` cannot
+/// accept a bundle the enabled mode would refuse (v13 F2).
+fn parse_ca_bundle(path: &Path) -> Result<Vec<reqwest::Certificate>, CoreError> {
+    let pem = std::fs::read(path).map_err(|e| {
+        CoreError::Config(format!(
+            "cannot read DSH_CA_CERT `{}`: {e} (expected a PEM bundle)",
+            path.display()
+        ))
+    })?;
     let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(config_err(
         "cannot parse DSH_CA_CERT (expected a PEM bundle)",
     ))?;
@@ -279,6 +284,25 @@ fn load_ca(ca: Option<&Path>) -> Result<Vec<reqwest::Certificate>, CoreError> {
         )));
     }
     Ok(certs)
+}
+
+/// Boot-time validation of `DSH_CA_CERT`: the file must exist, be readable and
+/// hold at least one PEM certificate.
+///
+/// Reading the PEM only inside the filter's client was a real hole: the client
+/// is built only when `DSH_THINKING_FILTER=enable`, and the intranet guide
+/// recommends `disable` so dsh dials the gateway itself. In that mode an empty
+/// or DER bundle passed the boot check and failed on the first turn (v13 F2).
+pub fn validate_ca_bundle(path: &Path) -> Result<(), CoreError> {
+    parse_ca_bundle(path).map(|_| ())
+}
+
+/// Read a PEM bundle, if one was configured.
+fn load_ca(ca: Option<&Path>) -> Result<Vec<reqwest::Certificate>, CoreError> {
+    match ca {
+        Some(path) => parse_ca_bundle(path),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Seam for [`build_client_with_ca`]: the TLS backend cannot be made to fail on demand.
@@ -1722,6 +1746,24 @@ mod tests {
         std::fs::write(&bad, b"not a certificate").unwrap();
         let err = load_ca(Some(&bad)).expect_err("malformed");
         assert!(err.to_string().contains("DSH_CA_CERT"), "{err}");
+    }
+
+    /// The boot check the cloud and `DshConfig::validate` share: it must accept a
+    /// real bundle and refuse one with no certificate, without building a client
+    /// (v13 F2).
+    #[test]
+    fn a_ca_bundle_is_validated_without_building_a_client() {
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test-ca.pem");
+        validate_ca_bundle(&ca).expect("valid PEM");
+
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        let err = validate_ca_bundle(&empty).expect_err("empty bundle");
+        assert!(
+            err.to_string().contains("contains no certificates"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

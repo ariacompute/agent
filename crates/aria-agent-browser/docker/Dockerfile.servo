@@ -3,11 +3,18 @@
 # Servo's automation protocol is incomplete, so the runner only supports
 # navigate + extract (via the `servo` headless CLI) and returns `unsupported`
 # for interactive ops. Build the engine from source or pin a published binary.
+#
+# This image intentionally **does not build Servo** (that is a multi-hour
+# `./mach build`): it ships the runner and its address table so the control
+# plane's protocol handshake succeeds, and `navigate` / `extract` fail with
+# `servo failed: …` until a deployment layers the binary in. `nodejs` is here
+# because `BrowserSandbox` always drives the container as
+# `node /runner/runner.mjs` (`sandbox.rs`).
 FROM rust:1-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git cmake ninja-build python3 pkg-config libfreetype6-dev \
-      libssl-dev libbz2-dev libx11-dev libxcb1-dev && \
+      libssl-dev libbz2-dev libx11-dev libxcb1-dev nodejs && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/servo
