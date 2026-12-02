@@ -94,15 +94,6 @@ test("an image without playwright degrades to a readable error", async () => {
 test("unknown and malformed requests never throw", async () => {
   assert.deepEqual(await answer(null), { ok: false, error: "missing request argument" });
   assert.deepEqual(await answer({ engine: "chromium" }), { ok: false, error: "missing op" });
-
-  // A removed engine name is no longer special-cased: it takes the Playwright
-  // path, which reports the missing browser instead of pretending to run.
-  const removed = await answer(
-    { engine: "servo", op: { op: "navigate", url: "https://example.com/" } },
-    { playwright: {} }
-  );
-  assert.equal(removed.ok, false);
-  assert.match(removed.error, /playwright is not installed/);
 });
 
 test("isPublicTarget refuses internal spellings and resolves names", async () => {

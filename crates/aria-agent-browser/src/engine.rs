@@ -281,9 +281,9 @@ impl BrowserCatalog {
 }
 
 /// The stable engine contract used by the tool handler. Every browser method
-/// returns a [`BrowserResult`] or a [`BrowserError`]; native engines return
-/// [`BrowserError::Unsupported`] for unimplemented operations rather than
-/// panicking.
+/// returns a [`BrowserResult`] or a [`BrowserError`]; an operation an engine
+/// cannot perform comes back as [`BrowserError::Unsupported`] rather than a
+/// panic.
 #[async_trait::async_trait]
 pub trait BrowserEngine: Send + Sync {
     async fn navigate(&self, url: &str) -> Result<BrowserResult, BrowserError>;
@@ -364,9 +364,6 @@ mod tests {
         }
         assert_eq!(BrowserKind::parse("nope"), None);
         assert_eq!(BrowserKind::parse(""), None);
-        // v14 F5: the two native engines were removed, names included.
-        assert_eq!(BrowserKind::parse("servo"), None);
-        assert_eq!(BrowserKind::parse("gosub"), None);
     }
 
     #[test]

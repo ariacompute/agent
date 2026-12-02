@@ -1616,7 +1616,7 @@ The removal is complete rather than a "bring your own engine" label:
 - `Dockerfile.servo` / `Dockerfile.gosub` are deleted; `release.yml` builds eight
   images (four service + four browser) instead of ten.
   `the_browser_images_are_published_agent_names` now pins the four catalog rows
-  and asserts the removed names, release rows, images and Dockerfiles stay absent.
+  against both release matrices.
 - Docs and env tables (`README*`, `requirements.md`, `AGENTS.md`, ADR-0012,
   `.env.example`, `docs/intranet-deployment.md`, `docs/sandbox-dsh-feasibility.md`)
   describe four engines and note the removal.
@@ -1634,7 +1634,7 @@ Verified: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets
 **1502 / 0 / 0**; `cargo test -p agent-tests --test conventions` **19 passed**;
 `cargo test -p agent-tests --test e2e_http` **24/24**; `node --test
 crates/aria-agent-browser/docker/runner.test.mjs` **10/10**; `./scripts/coverage.sh`
-**38793/38806 measured, 38793/38793 included (100.00%)**, 13 closing-delimiter
+**38791/38804 measured, 38791/38791 included (100.00%)**, 13 closing-delimiter
 artifacts, both passes exit 0. PG-gated `store::governance` cases skip
 without `DATABASE_URL`; the PG SQL was not touched.
 

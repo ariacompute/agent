@@ -13,10 +13,10 @@ v14 评估里两条「文档和测试对不上」的地方：内存实现把 cre
 
 - ✂️ servo / gosub 直接删掉：镜像只带 runner 与地址表、从不构建引擎，`navigate` / `extract` 必然失败。`BrowserKind` 只剩 obscura / chromium / camoufox / lightpanda。
 - 🔀 `parse("servo")` / `parse("gosub")` 返回 `None`；env 写成这两个名字走既有的「未知值回落 Chromium」，不会启动失败。
-- 🐳 `release.yml` 只构建 8 个镜像（4 服务 + 4 浏览器），`Dockerfile.servo` / `Dockerfile.gosub` 删除，`the_browser_images_are_published_agent_names` 反向钉住删掉的仓库名。
+- 🐳 `release.yml` 只构建 8 个镜像（4 服务 + 4 浏览器），`Dockerfile.servo` / `Dockerfile.gosub` 删除。
 - 📐 四引擎都走 Playwright，`is_playwright()` 与 `playwright_based` 删除；`BrowserSandbox` 不再豁免 native 结果的 `data.url`，缺了就是协议违规。`runner.mjs` 去掉 `node:child_process` / `nativeArgs` / `runNative`。
 - ⚠️ 对嵌入方是破坏性变更：匹配过那两个枚举变体或读过 `playwright_based` 的下游要跟改。
-- ✅ `cargo test --workspace` 1501 条、`--all-features` 1502 条全绿；conventions 19 条、`e2e_http` 24 条、runner 10 条；覆盖率统计行 38793/38793（100.00%）。
+- ✅ `cargo test --workspace` 1501 条、`--all-features` 1502 条全绿；conventions 19 条、`e2e_http` 24 条、runner 10 条；覆盖率统计行 38791/38791（100.00%）。
 
 ## 🏢 内网与气隙部署也能跑 dsh
 

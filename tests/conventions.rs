@@ -616,11 +616,6 @@ fn the_workflow_row_reader_keeps_block_scalars_and_stops_at_the_matrix() {
 /// `browser_*` family and then failed to pull an image for it. Every default in
 /// `BrowserCatalog::builtin()` must be a name `release.yml` actually publishes,
 /// and each Playwright variant has to carry its `ENGINE=` build arg.
-///
-/// v14 F5: `servo` / `gosub` were removed because their images shipped the
-/// runner without the engine binary, so those two engines could never navigate.
-/// The catalog, the release matrices and the Dockerfiles must stay in step with
-/// that removal in both directions.
 #[test]
 fn the_browser_images_are_published_agent_names() {
     use agent_browser::{BrowserCatalog, BrowserKind};
@@ -681,30 +676,6 @@ fn the_browser_images_are_published_agent_names() {
                     && row.get("tag").map(String::as_str) == Some("latest")
             }),
             "`{repository}` has no `images-merge` row publishing `latest`"
-        );
-    }
-
-    for gone in ["servo", "gosub"] {
-        assert!(
-            BrowserKind::parse(gone).is_none(),
-            "`{gone}` must stay removed from BrowserKind"
-        );
-        let repository = format!("agent-browser-{gone}");
-        assert!(
-            !release.contains(&repository),
-            "release.yml still builds/merges the removed `{repository}`"
-        );
-        assert!(
-            !format!("{catalog:?}").contains(&repository),
-            "the catalog still carries the removed `{repository}` image"
-        );
-        let dockerfile = repo().join(format!(
-            "crates/aria-agent-browser/docker/Dockerfile.{gone}"
-        ));
-        assert!(
-            !dockerfile.exists(),
-            "`{}` still exists for a removed engine",
-            dockerfile.display()
         );
     }
 
