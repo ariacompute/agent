@@ -4,6 +4,10 @@
 //! driven with a real HTTP client, so routing, auth middleware, request
 //! decoding, SSE encoding and the agent loop are all exercised together.
 //!
+//! The A2A push scenario binds its own loopback receiver and allow-lists exactly
+//! that `host:port`, so real outbound delivery is exercised without any
+//! external service.
+//!
 //! Optional dependencies never fake a pass:
 //! * `DATABASE_URL` (Postgres + pgvector) — the DB scenario skips with a reason
 //!   when unset or unreachable, matching the workspace's DB-gated test rule.
@@ -18,6 +22,9 @@ use agent_core::seams::{now_ms, AuditEvent, AuditKind, MeterState, ResourceReque
 use agent_core::{ModelClient, ModelRequest, ModelResponse, ModelTurn, ToolCall};
 use agent_sandbox::{
     CheckpointRef, DockerSandbox, ExecOutput, ExecSpec, Sandbox, SandboxError, SandboxHandle,
+};
+use aria_agent_cloud::a2a::push::{
+    HttpPushNotifier, NoopPush, PushNotifier, PushTargets, MAX_ATTEMPTS,
 };
 use aria_agent_cloud::context::{ensure_pgvector, PgContextStore};
 use aria_agent_cloud::governance::{global_store, usage_record};
@@ -325,8 +332,31 @@ async fn memory_harness_with(
     sandbox: MakeSandbox,
     default_agent: Option<&str>,
 ) -> MemoryHarness {
+    memory_harness_a2a(
+        model,
+        sandbox,
+        default_agent,
+        Arc::new(NoopPush),
+        PushTargets::default(),
+    )
+    .await
+}
+
+/// The same harness with the deployment's push notifier and allow-list.
+///
+/// The default pair accepts everything and sends nothing; the outbound
+/// delivery scenario substitutes a real HTTP client whose only permitted
+/// internal target is the loopback receiver it just bound.
+async fn memory_harness_a2a(
+    model: MakeModel,
+    sandbox: MakeSandbox,
+    default_agent: Option<&str>,
+    push: Arc<dyn PushNotifier>,
+    push_targets: PushTargets,
+) -> MemoryHarness {
     let store = Arc::new(MemoryStore::new());
     let mut a2a = aria_agent_cloud::A2aState::disabled();
+    a2a.push = push;
     if let Some(agent_id) = default_agent {
         let agent = agent_from_request(
             agent_id.to_string(),
@@ -341,15 +371,13 @@ async fn memory_harness_with(
             .insert_agent(&a2a_owner(), &agent)
             .await
             .expect("seed the A2A agent");
-        a2a = aria_agent_cloud::A2aState {
-            enabled: true,
-            config: Arc::new(aria_agent_cloud::A2aConfig {
-                default_agent: Some(agent_id.to_string()),
-                public_url: "https://cloud.example.test/".into(),
-                ..Default::default()
-            }),
-            ..aria_agent_cloud::A2aState::disabled()
-        };
+        a2a.enabled = true;
+        a2a.config = Arc::new(aria_agent_cloud::A2aConfig {
+            default_agent: Some(agent_id.to_string()),
+            public_url: "https://cloud.example.test/".into(),
+            push_targets,
+            ..Default::default()
+        });
     }
     let contexts = Contexts::default();
     let ctx = contexts.clone();
@@ -2704,6 +2732,203 @@ async fn a2a_task_lifecycle_and_console_mirror_over_a_real_socket() {
     let (status, invalid) = h.api.post_raw("/a2a", auth, r#"{"jsonrpc":"2.0"}"#).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(rpc_error(&invalid), -32600, "{invalid}");
+}
+
+// ------------------------------------------ outbound push delivery
+
+/// One delivery as the receiver saw it on the wire.
+#[derive(Debug)]
+struct PushHit {
+    authorization: Option<String>,
+    body: Value,
+}
+
+#[derive(Clone, Default)]
+struct PushLog(Arc<Mutex<Vec<PushHit>>>);
+
+impl PushLog {
+    fn hits(&self) -> Vec<PushHit> {
+        let hits = self.0.lock().expect("push log mutex");
+        hits.iter()
+            .map(|hit| PushHit {
+                authorization: hit.authorization.clone(),
+                body: hit.body.clone(),
+            })
+            .collect()
+    }
+
+    /// A delivery is posted by the executor task just after the terminal frame,
+    /// so `message/send` may answer before the request lands. Wait for the
+    /// effect instead of assuming one already happened.
+    async fn wait_for(&self, count: usize) -> Vec<PushHit> {
+        for _ in 0..250 {
+            let hits = self.hits();
+            if hits.len() >= count {
+                return hits;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("expected {count} push deliveries, got {:?}", self.hits());
+    }
+}
+
+/// A real loopback endpoint for `HttpPushNotifier` to POST to. It records the
+/// `Authorization` header and the JSON body, and answers `status` so both the
+/// delivered and the retried-then-failed paths are observable.
+async fn push_receiver(status: StatusCode) -> (String, PushLog, Server) {
+    let log = PushLog::default();
+    let sink = log.clone();
+    let app = Router::new().route(
+        "/hook",
+        axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+            let sink = sink.clone();
+            async move {
+                let body: Value = serde_json::from_str(&body).expect("the notifier posts JSON");
+                let authorization = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                sink.0.lock().expect("push log mutex").push(PushHit {
+                    authorization,
+                    body,
+                });
+                status
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind push receiver");
+    let addr = listener.local_addr().expect("push receiver addr");
+    let task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            eprintln!("push receiver stopped: {e}");
+        }
+    });
+    (format!("http://{addr}"), log, Server { task })
+}
+
+/// The notifier and the registration policy for one receiver: only the host
+/// just bound is allow-listed, everything else stays public-only.
+async fn push_harness(status: StatusCode) -> (MemoryHarness, PushLog, Server, String) {
+    let (base, log, receiver) = push_receiver(status).await;
+    let targets = PushTargets::from_csv(base.trim_start_matches("http://"));
+    let push =
+        Arc::new(HttpPushNotifier::with_targets(targets.clone()).expect("the push client builds"));
+    let h = memory_harness_a2a(
+        stub_model(),
+        stub_sandbox(),
+        Some(A2A_AGENT_ID),
+        push,
+        targets,
+    )
+    .await;
+    (h, log, receiver, format!("{base}/hook"))
+}
+
+#[tokio::test]
+async fn a_push_notification_reaches_a_real_endpoint_over_a_real_socket() {
+    let (h, log, _receiver, url) = push_harness(StatusCode::OK).await;
+    let token = bootstrap_token();
+    let auth = token.as_deref();
+
+    let (status, body) = h
+        .api
+        .send(
+            Method::POST,
+            "/a2a",
+            auth,
+            Some(rpc_call(
+                1,
+                "message/send",
+                json!({
+                    "message": a2a_msg("push please"),
+                    "configuration": {"pushNotification": {"url": url, "token": "poke"}},
+                }),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = &body["result"];
+    assert_eq!(task["status"]["state"], "completed", "{task}");
+    let task_id = task["id"].as_str().expect("task id").to_string();
+    let context_id = task["contextId"].as_str().expect("context id").to_string();
+
+    // The delivery is the real client's: the receiver saw it, carrying the
+    // bearer token and the settled task the executor recorded.
+    let hits = log.wait_for(1).await;
+    let hit = &hits[0];
+    assert_eq!(hit.authorization.as_deref(), Some("Bearer poke"), "{hit:?}");
+    assert_eq!(hit.body["taskId"], task_id);
+    assert_eq!(hit.body["contextId"], context_id);
+    assert_eq!(hit.body["state"], "completed", "{hit:?}");
+    assert_eq!(hit.body["status"]["state"], "completed", "{hit:?}");
+    assert_eq!(hit.body["config"]["url"], url);
+    assert_eq!(
+        hits.len(),
+        1,
+        "one settled state means one delivery: {hits:?}"
+    );
+
+    // A delivery does not disturb the task: it is still readable and complete.
+    let (_, got) = h
+        .api
+        .send(
+            Method::POST,
+            "/a2a",
+            auth,
+            Some(rpc_call(2, "tasks/get", json!({"id": task_id}))),
+        )
+        .await;
+    assert_eq!(got["result"]["status"]["state"], "completed", "{got}");
+}
+
+#[tokio::test]
+async fn a_failing_push_endpoint_is_retried_and_never_changes_the_task() {
+    let (h, log, _receiver, url) = push_harness(StatusCode::SERVICE_UNAVAILABLE).await;
+    let token = bootstrap_token();
+    let auth = token.as_deref();
+
+    let (status, body) = h
+        .api
+        .send(
+            Method::POST,
+            "/a2a",
+            auth,
+            Some(rpc_call(
+                1,
+                "message/send",
+                json!({
+                    "message": a2a_msg("push fails"),
+                    "configuration": {"pushNotification": {"url": url}},
+                }),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = &body["result"];
+    assert_eq!(task["status"]["state"], "completed", "{task}");
+    let task_id = task["id"].as_str().expect("task id").to_string();
+
+    // One retry, then the failure is recorded and the task keeps its state.
+    let hits = log.wait_for(MAX_ATTEMPTS as usize).await;
+    assert_eq!(hits.len(), MAX_ATTEMPTS as usize, "{hits:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        log.hits().len(),
+        MAX_ATTEMPTS as usize,
+        "the attempt budget is exactly one retry"
+    );
+    let (_, got) = h
+        .api
+        .send(
+            Method::POST,
+            "/a2a",
+            auth,
+            Some(rpc_call(2, "tasks/get", json!({"id": task_id}))),
+        )
+        .await;
+    assert_eq!(got["result"]["status"]["state"], "completed", "{got}");
 }
 
 #[tokio::test]

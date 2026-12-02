@@ -1425,6 +1425,32 @@ Verified: `cargo test --workspace` **1490 passed**; `cargo clippy --workspace
 -p 'test_offline_bundle.py'` **18/18**; `docker compose config` expands to the
 new names and `just -n` prints them for the three image recipes.
 
+## E2E hardening (outbound A2A push)
+
+- [x] Push delivery was only proven in-process: `a2a_tests.rs` drives the router
+      through `tower::oneshot`, so a `200` was recorded by a wiremock expectation
+      but no delivery had ever crossed the real socket the notifier's client
+      uses. `tests/e2e_http.rs` now starts a real loopback HTTP receiver, builds
+      `HttpPushNotifier::with_targets(PushTargets::from_csv("<receiver host:port>"))`
+      and injects it (plus the same allow-list as `A2aConfig::push_targets`) into
+      the harness. Only that authority is allow-listed; every other internal
+      target is still refused at registration, which the existing `-32602`
+      assertions continue to pin.
+- [x] New scenarios (22 → 24): a settled `message/send` task is posted to the
+      receiver with the bearer token from `pushNotification.token`, and the body
+      carries the same `taskId` / `contextId` / `state: completed` / `config.url`
+      the caller registered; a receiver that answers `503` is hit exactly
+      `MAX_ATTEMPTS` (= 2) times and `tasks/get` still reports `completed`, so a
+      failed delivery is recorded and never rolled back into the task.
+- [x] The delivery happens in the executor task just after the terminal frame,
+      so `message/send` may answer first: the log is polled with a bounded wait
+      for the effect instead of assuming one `sleep` was enough.
+- [x] Verified: `cargo test -p agent-tests --test e2e_http` **24/24** in both
+      modes (with and without `AGENT_CLOUD_API_KEY`); `cargo test --workspace`
+      **1492 passed / 0 failed**; `cargo fmt --all -- --check`; `cargo clippy
+      --workspace --all-targets -- -D warnings`; `./scripts/coverage.sh`
+      **100.00%** included lines (38763/38763).
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

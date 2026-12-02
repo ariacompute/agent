@@ -438,6 +438,10 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   resolved address. A literal-IP URL never reaches a resolver — that is why a
   loopback test stub still works — so tests can exercise the request path with a
   literal and an injected gate, while production refuses the same URL lexically.
+  The real-socket A2A push scenario relies on that: it binds a loopback receiver,
+  allow-lists exactly its `host:port` in `PushTargets`, and drives
+  `HttpPushNotifier` through `message/send` (a delivered body with the bearer
+  token, and a `503` that is retried once and never changes the task).
   Both `web` and A2A push clients call `no_proxy()`: an `HTTP(S)_PROXY` would
   resolve the name itself and put the target past the check. `browser_navigate`
   runs **both** halves in `BrowserSandbox::navigate` before the container is

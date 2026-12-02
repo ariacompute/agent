@@ -272,6 +272,11 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
 * No test may reach the public internet, a real Postgres/pgvector instance, or a
   real Docker daemon: HTTP goes to `wiremock`/loopback stubs, the Docker Engine API
   to the in-crate TCP stub, and the metadata store to `store/memory.rs`.
+* The A2A push scenario is the one place a real notifier posts over TCP: it binds
+  a loopback receiver, allow-lists exactly that `host:port` in `PushTargets`, and
+  asserts both the delivered body and the single retry after a `503`. The default
+  policy still refuses every other internal target, and the failure never rolls
+  back the task state.
 * Tests that genuinely need an external system (the `DATABASE_URL`-gated Postgres
   tests, the `cli-interop` memo tests) stay behind an explicit gate and are
   excluded from the gate above. They must never report a fabricated pass.
