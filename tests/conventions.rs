@@ -21,9 +21,27 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
+/// CRLF → LF. `windows-latest` checks the tree out with `core.autocrlf=true`,
+/// while every reader below matches on `"\n"` (`section()`, `dockerfile_stage()`,
+/// the `- repository: …\n` workflow rows). `.lines()` strips the `\r` on its own;
+/// the `find`/`contains` readers do not, so normalise once at the boundary
+/// instead of making each reader CRLF-tolerant.
+fn normalize_newlines(text: &str) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    }
+}
+
+fn read_in(root: &Path, relative: &str) -> String {
+    let body = std::fs::read_to_string(root.join(relative))
+        .unwrap_or_else(|e| panic!("{relative} is unreadable: {e}"));
+    normalize_newlines(&body)
+}
+
 fn read(relative: &str) -> String {
-    std::fs::read_to_string(repo().join(relative))
-        .unwrap_or_else(|e| panic!("{relative} is unreadable: {e}"))
+    read_in(&repo(), relative)
 }
 
 /// The body of `## <heading>` up to the next `## ` heading.
@@ -639,6 +657,60 @@ fn the_apt_reader_keeps_only_real_package_names() {
         ["ca-certificates", "python3-venv"]
     );
     assert!(apt_packages("FROM debian:bookworm-slim\n").is_empty());
+}
+
+/// `windows-latest` checks the tree out with CRLF, so every `find("\n…")` /
+/// `contains("…\n")` reader above panicked there (`the Dockerfile has no such
+/// stage`, `` `agent-cloud` has no `images` matrix row ``) while Linux stayed
+/// green. `read()` normalises at the boundary; this pins it with a real CRLF
+/// file, so dropping `normalize_newlines` fails on every platform, not only on
+/// the Windows job that found it.
+#[test]
+fn the_file_readers_survive_a_crlf_checkout() {
+    let root = std::env::temp_dir().join(format!("conventions-crlf-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("temp dir is creatable");
+    std::fs::write(
+        root.join("Dockerfile"),
+        "FROM base AS sandbox\r\n\
+         RUN if [ \"${DSH_OFFLINE}\" != \"1\" ]; then \\\r\n\
+                 apt-get install -y --no-install-recommends \\\r\n\
+                 ca-certificates \\\r\n\
+                 python3-venv \\\r\n\
+             && rm -rf /var/lib/apt/lists/*; \\\r\n\
+         fi\r\n",
+    )
+    .expect("CRLF Dockerfile fixture is writable");
+    std::fs::write(
+        root.join("release.yml"),
+        "jobs:\r\n  images:\r\n    strategy:\r\n      matrix:\r\n        image:\r\n          - repository: agent-cloud\r\n            file: Dockerfile\r\n",
+    )
+    .expect("CRLF workflow fixture is writable");
+
+    // Read both before cleaning up, so a failing assertion leaves no directory.
+    let dockerfile = read_in(&root, "Dockerfile");
+    let release = read_in(&root, "release.yml");
+    std::fs::remove_dir_all(&root).expect("temp dir is removable");
+
+    assert!(
+        !dockerfile.contains('\r') && !release.contains('\r'),
+        "read_in must hand the readers LF text; a CRLF checkout otherwise panics \
+         on `find(\"\\n\")`"
+    );
+    assert_eq!(
+        apt_packages(dockerfile_stage(&dockerfile, " AS sandbox\n"))
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["ca-certificates", "python3-venv"]
+    );
+    assert!(release.contains("- repository: agent-cloud\n"));
+    assert_eq!(
+        workflow_rows(&workflow_job(&release, "images"))
+            .first()
+            .and_then(|row| row.get("repository"))
+            .map(String::as_str),
+        Some("agent-cloud")
+    );
 }
 
 /// v13 F4: `Dockerfile.sandbox-base` is built once on a connected host and then
