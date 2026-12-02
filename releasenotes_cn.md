@@ -238,7 +238,7 @@ push `set`；`read` 覆盖 `get`、push `get` 与重放流）。
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
 | `DSH_SANDBOX` | `1` | 容器化 harness；镜像或 workspace 不可用则启动失败 |
-| `DSH_SANDBOX_IMAGE` | `aria-dsh-sandbox:latest` | 由 `just sandbox-image` 构建；从不拉取 |
+| `DSH_SANDBOX_IMAGE` | `ariacompute/agent-dsh-sandbox:latest` | 由 `just sandbox-image` 构建或从发布拉取；cloud 本身从不拉取 |
 | `DSH_SANDBOX_MOUNT` | `volume` | `volume`（`aria-dsh-<tenant>-<session>`）或 `bind`（目录必须对 `DSH_SANDBOX_USER` 可写） |
 | `DSH_SANDBOX_ROOT` / `DSH_SANDBOX_BIN` | `/aria/session` / `/usr/local/bin/dsh` | 容器内挂载点与可执行文件 |
 | `DSH_SANDBOX_VOLUME_PREFIX` | `aria-dsh` | 卷名前缀 |

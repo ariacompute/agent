@@ -5,7 +5,7 @@
 # call back to the control plane (ADR-0024).
 #
 # Build (context = repo root, the crate is a workspace member):
-#   docker build -f crates/aria-agent-egress-proxy/Dockerfile -t aria-egress-proxy .
+#   docker build -f crates/aria-agent-egress-proxy/Dockerfile -t ariacompute/agent-egress-proxy:local .
 #
 # Runtime env (all required unless noted):
 #   CONTROL_PLANE_URL      e.g. http://aria-agent-cloud:8080

@@ -34,14 +34,16 @@ WHEELS_DIR = "wheels"
 RUNTIME_PACKAGE = "deepseek_harness_runtime"
 RUNTIME_PREFIX = "deepseek-harness-sdk-runtime-"
 
-# The images a default deployment needs. `aria-agent-cloud` is built from the
-# workspace, the two `aria-dsh-*` images are built locally, and the egress proxy
-# is started by the control plane from `EGRESS_PROXY_IMAGE`.
+# The images a default deployment needs. `ariacompute/agent-cloud` is built from
+# the workspace, the two dsh images are built locally, and the egress proxy is
+# started by the control plane from `EGRESS_PROXY_IMAGE`. The names match the
+# published `ariacompute/agent-*` images, so a connected host can pull instead of
+# build (except the `:local` egress tag).
 DEFAULT_IMAGES = (
-    "aria-agent-cloud",
-    "aria-dsh-sandbox:latest",
-    "aria-dsh-sandbox-base:latest",
-    "aria-egress-proxy:local",
+    "ariacompute/agent-cloud",
+    "ariacompute/agent-dsh-sandbox:latest",
+    "ariacompute/agent-dsh-sandbox-base:latest",
+    "ariacompute/agent-egress-proxy:local",
     "pgvector/pgvector:pg16",
     "nginx:stable-alpine",
     "alpine:latest",

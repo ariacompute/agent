@@ -8,11 +8,11 @@
 # connected machine, ship it with the offline bundle, then build the harness
 # image with:
 #
-#   docker build -f Dockerfile.sandbox-base -t aria-dsh-sandbox-base:latest .
+#   docker build -f Dockerfile.sandbox-base -t ariacompute/agent-dsh-sandbox-base:latest .
 #   docker build --target sandbox \
-#     --build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest \
+#     --build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest \
 #     --build-arg DSH_OFFLINE=1 \
-#     -t aria-dsh-sandbox:latest .
+#     -t ariacompute/agent-dsh-sandbox:latest .
 #
 # Keep the package list in sync with the `sandbox` stage in `Dockerfile`.
 FROM debian:bookworm-slim

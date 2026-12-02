@@ -1,7 +1,7 @@
 # Agent platform task runner.
 # Usage: just <recipe>
 
-egress-proxy-image-name := "aria-egress-proxy:local"
+egress-proxy-image-name := "ariacompute/agent-egress-proxy:local"
 # Target architecture for the offline wheel closure; override with
 # `just dsh-wheel-arch=aarch64 ...`.
 dsh-wheel-arch := "x86_64"
@@ -38,18 +38,18 @@ e2e:
 # Sandbox image for the dsh runtime (ADR-0027). Built once; the cloud never
 # pulls it, so a missing image fails boot with this command in the message.
 sandbox-image:
-    docker build --target sandbox -t aria-dsh-sandbox:latest .
+    docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest .
 
 # Base image for air-gapped sandbox builds (apt runs once on a connected host).
 sandbox-base-image:
-    docker build -f Dockerfile.sandbox-base -t aria-dsh-sandbox-base:latest .
+    docker build -f Dockerfile.sandbox-base -t ariacompute/agent-dsh-sandbox-base:latest .
 
 # Air-gapped sandbox image from `vendor/dsh-wheels` (run `offline-wheels` first).
 sandbox-image-offline:
     docker build --target sandbox \
-        --build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest \
+        --build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest \
         --build-arg DSH_OFFLINE=1 \
-        -t aria-dsh-sandbox:latest .
+        -t ariacompute/agent-dsh-sandbox:latest .
 
 # Download the sandbox-image wheel closure (Debian py3.11).
 offline-wheels:
@@ -83,7 +83,7 @@ dsh-install-offline:
     python3 scripts/offline_bundle.py install-dsh --wheels dist/dsh-wheels-host --venv dist/dsh-venv
 
 # DeepSeek Harness in a real container: needs DSH_SANDBOX_IMAGE (or the default
-# `aria-dsh-sandbox:latest`), a reachable GATEWAY_BASE_URL/GATEWAY_API_KEY and a
+# `ariacompute/agent-dsh-sandbox:latest`), a reachable GATEWAY_BASE_URL/GATEWAY_API_KEY and a
 # thinking-filter URL the container can reach. Skips loudly when unset.
 dsh-sandbox-e2e:
     ARIA_DSH_SANDBOX_E2E=1 cargo test -p aria-agent-dsh --test sandbox_live -- --nocapture

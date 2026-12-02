@@ -177,7 +177,8 @@ cargo run -p aria-agent-cloud
 > tables on boot. If 55432 is taken, change both `-p` and `DATABASE_URL`.
 >
 > `.env.example` ships `DSH_SANDBOX=1`, so the first `cargo run` also expects
-> `aria-dsh-sandbox:latest`: run `just sandbox-image` once (nothing pulls it), or
+> `ariacompute/agent-dsh-sandbox:latest`: run `just sandbox-image` or
+> `docker pull ariacompute/agent-dsh-sandbox:latest` once, or
 > set `DSH_SANDBOX=0` for a purely local run — the harness then stays a host
 > process with dsh's permission preset as the only boundary.
 
@@ -257,7 +258,7 @@ cp .env.example .env
 | `DSH_THINKING_FILTER` | `enable` | `enable` routes dsh through a proxy that strips Anthropic `redacted_thinking` blocks in both directions (the bundled adapter cannot replay them and fails turn two with `UNSUPPORTED_CONTENT`); `thinking` blocks are preserved. `disable` connects dsh straight to the gateway. Any other value fails at boot. |
 | `DSH_PERMISSION_MODE` | `workspace-write` | Tool-permission ceiling dsh applies inside the sandbox (`read-only` \| `workspace-write` \| `danger-full-access`). Never set it wider than the sandbox allows. |
 | `DSH_SANDBOX` | `1` | Run the harness in a container instead of a host child process (**on by default**, fail-closed). A missing image, an unpreparable workspace or an unattachable harness aborts boot; there is no host fallback. `0` is the explicit, logged escape hatch. |
-| `DSH_SANDBOX_IMAGE` | `aria-dsh-sandbox:latest` | Image built by `just sandbox-image` (`docker build --target sandbox`). **Nothing pulls it**: it must exist locally before the cloud starts, or preflight fails. |
+| `DSH_SANDBOX_IMAGE` | `ariacompute/agent-dsh-sandbox:latest` | Image built by `just sandbox-image` (`docker build --target sandbox`) or pulled from the release. **The cloud never pulls it**: it must exist locally before the cloud starts, or preflight fails. |
 | `DSH_SANDBOX_MOUNT` | `volume` | Session workspace backing: `volume` (named `aria-dsh-<tenant>-<session>`, DooD-safe) or `bind` (host path; only when the control plane shares a filesystem with the daemon — the directory must be writable by `DSH_SANDBOX_USER`, e.g. `DSH_SANDBOX_USER="$(id -u):$(id -g)"` locally). |
 | `DSH_SANDBOX_ROOT` / `DSH_SANDBOX_BIN` | `/aria/session` / `/usr/local/bin/dsh` | Mount point **inside** the container and the harness binary *inside* it. The host's `DSH_BIN` and `PATH` are never forwarded. |
 | `DSH_SANDBOX_VOLUME_PREFIX` | `aria-dsh` | Prefix for the per-session volume name. Volumes deliberately outlive a container (session resume) and are pruned by name. |
@@ -313,25 +314,27 @@ cp .env.example .env
 
 ### 2. Build
 
-The `cloud` service uses the `aria-agent-cloud` image. You can build it either
-manually or let compose build it for you — both paths produce the same image.
+The `cloud` service uses the `ariacompute/agent-cloud` image. You can build it
+either manually or let compose build it for you — both paths produce the same
+image.
 
-**Published images.** Every release publishes the four images
-(`aria-agent-cloud`, `aria-dsh-sandbox`, `aria-dsh-sandbox-base`,
-`aria-egress-proxy`) for `linux/amd64` and `linux/arm64` to three registries,
-tagged with the release tag and `latest`:
+**Published images.** Every release publishes the four images for `linux/amd64`
+and `linux/arm64` to three registries under the `ariacompute/agent-` prefix
+(`agent-cloud`, `agent-dsh-sandbox`, `agent-dsh-sandbox-base`,
+`agent-egress-proxy`), tagged with the release tag and `latest`:
 
 ```bash
-docker pull ariacompute/aria-agent-cloud:<tag>            # DockerHub
-docker pull quay.io/ariacompute/aria-dsh-sandbox:<tag>    # Quay.io
-docker pull ghcr.io/ariacompute/aria-egress-proxy:<tag>   # GHCR
+docker pull ariacompute/agent-cloud:<tag>                 # DockerHub
+docker pull quay.io/ariacompute/agent-dsh-sandbox:<tag>   # Quay.io
+docker pull ghcr.io/ariacompute/agent-egress-proxy:<tag>  # GHCR
 ```
 
-Compose refers to the local names, so re-tag what you pulled:
-`aria-agent-cloud:latest`, `aria-dsh-sandbox:latest`,
-`aria-dsh-sandbox-base:latest` and `aria-egress-proxy:local` (the last one is
-`EGRESS_PROXY_IMAGE`). Per-arch tags (`:<tag>-amd64` / `:<tag>-arm64`) are
-published too if you need to pin a platform.
+Compose and `just` use the same names locally, so a pulled image needs no
+rename: pull `:latest` to run it directly, or tag a `:<tag>` to `:latest`. The
+egress sidecar is built and referenced as
+`ariacompute/agent-egress-proxy:local`, so a pulled `:latest` is re-tagged to
+`:local`. Per-arch tags (`:<tag>-amd64` / `:<tag>-arm64`) are published too if
+you need to pin a platform.
 
 **Method A — manual build, then `up` (reuses the pre-built image):**
 
@@ -340,7 +343,7 @@ docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
-  -f Dockerfile -t aria-agent-cloud .
+  -f Dockerfile -t ariacompute/agent-cloud .
 docker compose up
 ```
 
@@ -494,11 +497,10 @@ connectivity: the sandbox image is built from apt + PyPI, the thinking filter
 trusts only `webpki-roots`, and egress starts at `deny_all`.
 
 * **Sandbox image** — pull the released image on a connected host (`docker pull
-  ariacompute/aria-dsh-sandbox:<tag>`, then re-tag it
-  `aria-dsh-sandbox:latest`), build it with mirrors (`--build-arg
+  ariacompute/agent-dsh-sandbox:latest`), build it with mirrors (`--build-arg
   APT_MIRROR=…`, `PIP_INDEX_URL=…`, `PIP_TRUSTED_HOST=…`), or pre-build
   `Dockerfile.sandbox-base` once and install from local wheels:
-  `--build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`.
+  `--build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`.
 * **Private CA** — mount a PEM bundle into the `cloud` container and set
   `DSH_CA_CERT`. It feeds both the filter and the `dsh` child; there is no
   `NODE_TLS_REJECT_UNAUTHORIZED=0` option.
@@ -543,7 +545,7 @@ All E2E-oriented `just` recipes:
 | `just e2e` | Run the real-socket HTTP E2E suite (`cargo test -p agent-tests --test e2e_http`); optional DB/Docker cases skip when unavailable. |
 | `just dsh-smoke` | Spawn a scripted fake `dsh` and verify the JSON-RPC handshake + turn framing (`cargo test -p aria-agent-dsh --test stdio -- --nocapture`); offline, no credentials. |
 | `just dsh-e2e` | Run one live turn against a real `dsh` (`ARIA_DSH_E2E=1 cargo test -p aria-agent-dsh --test e2e_live -- --nocapture`); needs a local `dsh` plus `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` (and optionally `GATEWAY_MODEL`). The recipe only sets `ARIA_DSH_E2E=1`; `just` does not load `.env` by default, so use one of the two loading forms below. |
-| `just sandbox-image` | Build the harness image (`docker build --target sandbox -t aria-dsh-sandbox:latest .`). Required before a sandboxed boot; nothing pulls it. |
+| `just sandbox-image` | Build the harness image (`docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest .`). Required before a sandboxed boot; nothing pulls it. |
 | `just dsh-sandbox-e2e` | Complete the `initialize` handshake in a real container (`ARIA_DSH_SANDBOX_E2E=1 cargo test -p aria-agent-dsh --test sandbox_live -- --nocapture`); needs the image above and `GATEWAY_BASE_URL` (`GATEWAY_API_KEY` is optional — `initialize` makes no model call). Skips loudly when either is absent. |
 
 **Local `dsh` install.** The image installs `dsh` from `deepseek-harness-sdk`
@@ -1471,7 +1473,7 @@ default route. `network` removes the route instead:
 ```bash
 just egress-proxy-image                     # build the sidecar image
 export AGENT_EGRESS_ENFORCEMENT=network
-export EGRESS_PROXY_IMAGE=aria-egress-proxy:local
+export EGRESS_PROXY_IMAGE=ariacompute/agent-egress-proxy:local
 export CONTROL_PLANE_URL=http://cloud:3000  # how the proxy reaches this service
 docker compose up
 ```

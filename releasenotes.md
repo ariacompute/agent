@@ -294,7 +294,7 @@ ADR-0027 moves that session into a container, and it is on by default.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `DSH_SANDBOX` | `1` | Containerise the harness; boot fails if the image or workspace is unusable |
-| `DSH_SANDBOX_IMAGE` | `aria-dsh-sandbox:latest` | Built by `just sandbox-image`; never pulled |
+| `DSH_SANDBOX_IMAGE` | `ariacompute/agent-dsh-sandbox:latest` | Built by `just sandbox-image` or pulled from the release; the cloud itself never pulls |
 | `DSH_SANDBOX_MOUNT` | `volume` | `volume` (`aria-dsh-<tenant>-<session>`) or `bind` (the directory must be writable by `DSH_SANDBOX_USER`) |
 | `DSH_SANDBOX_ROOT` / `DSH_SANDBOX_BIN` | `/aria/session` / `/usr/local/bin/dsh` | Container-side mount point and executable |
 | `DSH_SANDBOX_VOLUME_PREFIX` | `aria-dsh` | Volume name prefix |

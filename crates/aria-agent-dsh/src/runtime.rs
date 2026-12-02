@@ -749,7 +749,7 @@ mod tests {
     fn sandboxed_cfg() -> DshConfig {
         let sandbox = crate::sandbox::DshSandbox {
             sandbox: std::sync::Arc::new(agent_sandbox::DockerSandbox::new()),
-            image: "aria-dsh-sandbox:latest".into(),
+            image: "ariacompute/agent-dsh-sandbox:latest".into(),
             mount: crate::sandbox::SandboxMount::Volume,
             root: "/aria/session".into(),
             bin: "/usr/local/bin/dsh".into(),

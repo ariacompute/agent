@@ -174,7 +174,8 @@ cargo run -p aria-agent-cloud
 > 若 55432 被占用，请同时修改 `-p` 与 `DATABASE_URL`。
 >
 > `.env.example` 里 `DSH_SANDBOX=1`，所以第一次 `cargo run` 还要求本地已有
-> `aria-dsh-sandbox:latest`：先跑一次 `just sandbox-image`（不会自动拉取），或设
+> `ariacompute/agent-dsh-sandbox:latest`：先跑一次 `just sandbox-image` 或
+> `docker pull ariacompute/agent-dsh-sandbox:latest`，或设
 > `DSH_SANDBOX=0` 做纯本地运行——此时 harness 仍是宿主子进程，唯一的边界是 dsh 的权限档。
 
 <div align="right">
@@ -251,7 +252,7 @@ cp .env.example .env
 | `DSH_THINKING_FILTER` | `enable` | `enable` 让 dsh 经本地代理访问网关，双向剥离 Anthropic `redacted_thinking` 块（内置 adapter 无法回放该块，第二轮会报 `UNSUPPORTED_CONTENT`），`thinking` 块保留；`disable` 直连网关。其它取值启动即失败。 |
 | `DSH_PERMISSION_MODE` | `workspace-write` | dsh 在沙箱内应用的权限上限（`read-only` \| `workspace-write` \| `danger-full-access`）。不要设得比沙箱本身更宽。 |
 | `DSH_SANDBOX` | `1` | 在容器里跑 harness，而不是宿主子进程（**默认开启**，失败即失败）。镜像缺失、工作区无法准备、harness 无法 attach 都会在启动时中止；没有宿主回退。`0` 是显式且会打日志的逃生门。 |
-| `DSH_SANDBOX_IMAGE` | `aria-dsh-sandbox:latest` | 由 `just sandbox-image`（`docker build --target sandbox`）构建的镜像。**任何地方都不拉取**：本地必须已有，否则 preflight 失败。 |
+| `DSH_SANDBOX_IMAGE` | `ariacompute/agent-dsh-sandbox:latest` | 由 `just sandbox-image`（`docker build --target sandbox`）构建、或从发布拉取的镜像。**cloud 本身从不拉取**：本地必须已有，否则 preflight 失败。 |
 | `DSH_SANDBOX_MOUNT` | `volume` | 会话工作区的承载方式：`volume`（命名卷 `aria-dsh-<tenant>-<session>`，DooD 下安全）或 `bind`（宿主路径；仅当控制面与守护进程同一文件系统，且该目录必须对 `DSH_SANDBOX_USER` 可写，本地可用 `DSH_SANDBOX_USER="$(id -u):$(id -g)"`）。 |
 | `DSH_SANDBOX_ROOT` / `DSH_SANDBOX_BIN` | `/aria/session` / `/usr/local/bin/dsh` | 容器**内**的挂载点，以及容器**内**的 harness 可执行文件。宿主 `DSH_BIN` 与 `PATH` 从不透传。 |
 | `DSH_SANDBOX_VOLUME_PREFIX` | `aria-dsh` | 每会话卷名前缀。卷故意比容器活得久（会话续用），按名字清理。 |
@@ -304,24 +305,24 @@ cp .env.example .env
 
 ### 2. 构建
 
-`cloud` 服务使用 `aria-agent-cloud` 镜像。你可以手动构建，也可以让 compose 帮你
+`cloud` 服务使用 `ariacompute/agent-cloud` 镜像。你可以手动构建，也可以让 compose 帮你
 构建——两种方式生成的是同一个镜像。
 
-**已发布镜像。** 每次发布都会把四个镜像（`aria-agent-cloud`、
-`aria-dsh-sandbox`、`aria-dsh-sandbox-base`、`aria-egress-proxy`）按
-`linux/amd64` 与 `linux/arm64` 推到三个仓库，标签为发布 tag 与 `latest`：
+**已发布镜像。** 每次发布都会把四个镜像按 `linux/amd64` 与 `linux/arm64`
+推到三个仓库，发布名统一为 `ariacompute/agent-` 前缀（`agent-cloud`、
+`agent-dsh-sandbox`、`agent-dsh-sandbox-base`、`agent-egress-proxy`），
+标签为发布 tag 与 `latest`：
 
 ```bash
-docker pull ariacompute/aria-agent-cloud:<tag>            # DockerHub
-docker pull quay.io/ariacompute/aria-dsh-sandbox:<tag>    # Quay.io
-docker pull ghcr.io/ariacompute/aria-egress-proxy:<tag>   # GHCR
+docker pull ariacompute/agent-cloud:<tag>                 # DockerHub
+docker pull quay.io/ariacompute/agent-dsh-sandbox:<tag>   # Quay.io
+docker pull ghcr.io/ariacompute/agent-egress-proxy:<tag>  # GHCR
 ```
 
-compose 引用的是本地镜像名，拉取后需重新打标签：
-`aria-agent-cloud:latest`、`aria-dsh-sandbox:latest`、
-`aria-dsh-sandbox-base:latest` 与 `aria-egress-proxy:local`（最后一个是
-`EGRESS_PROXY_IMAGE`）。需要固定单个架构时，也可用发布的
-`:<tag>-amd64` / `:<tag>-arm64` 标签。
+compose 与 `just` 用的是同一套本地镜像名，拉下来的镜像无需改名：直接拉 `:latest`
+即可运行，或把 `:<tag>` 重打为 `:latest`。egress sidecar 以
+`ariacompute/agent-egress-proxy:local` 构建与引用，因此拉取的 `:latest` 需重打为
+`:local`。需要固定单个架构时，也可用发布的 `:<tag>-amd64` / `:<tag>-arm64` 标签。
 
 **方式 A — 手动构建，再 `up`（复用已构建镜像）：**
 
@@ -330,7 +331,7 @@ docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
-  -f Dockerfile -t aria-agent-cloud .
+  -f Dockerfile -t ariacompute/agent-cloud .
 docker compose up
 ```
 
@@ -457,12 +458,11 @@ echo "DOCKER_GID set to $DOCKER_GID"
 内网部署不需要改代码，但有三处默认值假设你能访问公网：沙箱镜像从 apt + PyPI
 构建、思考过滤器只信任 `webpki-roots`、出网默认 `deny_all`。
 
-* **沙箱镜像**——可在联网主机上直接拉发布镜像（`docker pull
-  ariacompute/aria-dsh-sandbox:<tag>`，再重打标签
-  `aria-dsh-sandbox:latest`），也可用镜像源在线构建（`--build-arg APT_MIRROR=…`、
-  `PIP_INDEX_URL=…`、`PIP_TRUSTED_HOST=…`），或先构建一次
+* **沙箱镜像**——可在联网主机上直接拉发布镜像
+  （`docker pull ariacompute/agent-dsh-sandbox:latest`），也可用镜像源在线构建
+  （`--build-arg APT_MIRROR=…`、`PIP_INDEX_URL=…`、`PIP_TRUSTED_HOST=…`），或先构建一次
   `Dockerfile.sandbox-base`，再用本地 wheel：
-  `--build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`。
+  `--build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`。
 * **私有 CA**——把 PEM bundle 挂进 `cloud` 容器并设置 `DSH_CA_CERT`。它同时作用于
   过滤器和 `dsh` 子进程；不提供 `NODE_TLS_REJECT_UNAUTHORIZED=0` 这种开关。
 * **交付包**——`just offline-bundle` 收集全部默认镜像与沙箱镜像所需的 wheel 闭包；
@@ -504,7 +504,7 @@ echo "DOCKER_GID set to $DOCKER_GID"
 | `just e2e` | 运行真实 socket 的 HTTP E2E 套件（`cargo test -p agent-tests --test e2e_http`）；可选 DB/Docker 场景缺依赖时跳过。 |
 | `just dsh-smoke` | 拉起脚本化假 `dsh`，校验 JSON-RPC 握手与回合帧序（`cargo test -p aria-agent-dsh --test stdio -- --nocapture`）；离线、无需凭据。 |
 | `just dsh-e2e` | 用真实 `dsh` 跑一轮（`ARIA_DSH_E2E=1 cargo test -p aria-agent-dsh --test e2e_live -- --nocapture`）；需本地 `dsh` 以及 `GATEWAY_BASE_URL` / `GATEWAY_API_KEY`（可选 `GATEWAY_MODEL`）。该 `just` 任务只设置 `ARIA_DSH_E2E=1`；`just` 默认不加载 `.env`，请用下面两种方式之一加载。 |
-| `just sandbox-image` | 构建 harness 镜像（`docker build --target sandbox -t aria-dsh-sandbox:latest .`）。沙箱启动前必须有；不会自动拉取。 |
+| `just sandbox-image` | 构建 harness 镜像（`docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest .`）。沙箱启动前必须有；不会自动拉取。 |
 | `just dsh-sandbox-e2e` | 在真实容器里完成 `initialize` 握手（`ARIA_DSH_SANDBOX_E2E=1 cargo test -p aria-agent-dsh --test sandbox_live -- --nocapture`）；需上面的镜像与 `GATEWAY_BASE_URL`（`initialize` 不调用模型，故 `GATEWAY_API_KEY` 可选），缺前两项之一会响亮地跳过。 |
 
 **本地安装 `dsh`。** 镜像通过 `deepseek-harness-sdk`（它会拉
@@ -1349,7 +1349,7 @@ scripts/check-emudhra.sh /etc/ssl/certs/ca-certificates.crt
 ```bash
 just egress-proxy-image                     # 构建 sidecar 镜像
 export AGENT_EGRESS_ENFORCEMENT=network
-export EGRESS_PROXY_IMAGE=aria-egress-proxy:local
+export EGRESS_PROXY_IMAGE=ariacompute/agent-egress-proxy:local
 export CONTROL_PLANE_URL=http://cloud:3000  # 代理如何访问本服务
 docker compose up
 ```

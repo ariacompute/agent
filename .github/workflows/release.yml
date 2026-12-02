@@ -8,12 +8,16 @@ name: Release
 #    `images-merge`), published to three registries under the release tag and
 #    `latest`:
 #
-#      ariacompute/aria-agent-cloud:<tag>          (DockerHub, default registry)
-#      ariacompute/aria-dsh-sandbox:<tag>
-#      ariacompute/aria-dsh-sandbox-base:<tag>
-#      ariacompute/aria-egress-proxy:<tag>
-#      quay.io/ariacompute/<image>:<tag>
-#      ghcr.io/ariacompute/<image>:<tag>
+#      ariacompute/agent-cloud:<tag>               (DockerHub, default registry)
+#      ariacompute/agent-dsh-sandbox:<tag>
+#      ariacompute/agent-dsh-sandbox-base:<tag>
+#      ariacompute/agent-egress-proxy:<tag>
+#      quay.io/ariacompute/agent-<name>:<tag>
+#      ghcr.io/ariacompute/agent-<name>:<tag>
+#
+#    The local `just` recipes, compose and `offline_bundle.py` use the same
+#    `ariacompute/agent-*` names (`:latest`; the egress sidecar is `:local`), so
+#    a pulled image needs no rename.
 #
 #    Each architecture builds natively (ubuntu-latest for amd64,
 #    ubuntu-24.04-arm for arm64) and pushes `<tag>-<arch>`; `images-merge`
@@ -229,18 +233,22 @@ jobs:
       fail-fast: false
       matrix:
         image:
+          # `repository` is the image name in every registry *and* locally: the
+          # `just` recipes, compose and `offline_bundle.py` use the same
+          # `ariacompute/agent-*` reference, so a pulled image needs no rename.
+          #
           # `Dockerfile` puts the `sandbox` stage first and Agent Cloud last, so
           # an empty target means "default final stage" (the cloud image).
-          - repository: aria-agent-cloud
+          - repository: agent-cloud
             file: Dockerfile
             target: ""
-          - repository: aria-dsh-sandbox
+          - repository: agent-dsh-sandbox
             file: Dockerfile
             target: sandbox
-          - repository: aria-dsh-sandbox-base
+          - repository: agent-dsh-sandbox-base
             file: Dockerfile.sandbox-base
             target: ""
-          - repository: aria-egress-proxy
+          - repository: agent-egress-proxy
             file: crates/aria-agent-egress-proxy/Dockerfile
             target: ""
         arch: [amd64, arm64]
@@ -340,10 +348,10 @@ jobs:
       fail-fast: false
       matrix:
         repository:
-          - aria-agent-cloud
-          - aria-dsh-sandbox
-          - aria-dsh-sandbox-base
-          - aria-egress-proxy
+          - agent-cloud
+          - agent-dsh-sandbox
+          - agent-dsh-sandbox-base
+          - agent-egress-proxy
     steps:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3

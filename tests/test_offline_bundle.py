@@ -214,15 +214,15 @@ class OfflineBundleTest(unittest.TestCase):
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
-            runner = FakeRunner(ids={"aria-agent-cloud": "sha256:abc"})
+            runner = FakeRunner(ids={"ariacompute/agent-cloud": "sha256:abc"})
             manifest = bundle.collect(
                 Path(tmp),
-                images=["aria-agent-cloud"],
+                images=["ariacompute/agent-cloud"],
                 version="1.2.3",
                 runner=runner,
             )
             self.assertEqual(manifest["version"], "1.2.3")
-            self.assertEqual(manifest["images"], [{"ref": "aria-agent-cloud", "id": "sha256:abc"}])
+            self.assertEqual(manifest["images"], [{"ref": "ariacompute/agent-cloud", "id": "sha256:abc"}])
             self.assertTrue((Path(tmp) / "manifest.json").is_file())
             self.assertTrue((Path(tmp) / "images.tar").is_file())
             self.assertTrue(manifest["wheels"])
@@ -234,15 +234,15 @@ class OfflineBundleTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             runner = FakeRunner(ids={})
-            with self.assertRaisesRegex(bundle.BundleError, "aria-agent-cloud"):
+            with self.assertRaisesRegex(bundle.BundleError, "ariacompute/agent-cloud"):
                 bundle.collect(
-                    Path(tmp), images=["aria-agent-cloud"], version="1.2.3", runner=runner
+                    Path(tmp), images=["ariacompute/agent-cloud"], version="1.2.3", runner=runner
                 )
 
     def _collected(self, tmp: Path) -> tuple[Path, FakeRunner]:
         root = tmp / "bundle"
-        runner = FakeRunner(ids=default_ids(["aria-agent-cloud"]))
-        bundle.collect(root, images=["aria-agent-cloud"], version="1.2.3", runner=runner)
+        runner = FakeRunner(ids=default_ids(["ariacompute/agent-cloud"]))
+        bundle.collect(root, images=["ariacompute/agent-cloud"], version="1.2.3", runner=runner)
         return root, runner
 
     def test_verify_rejects_a_corrupted_archive(self) -> None:
@@ -262,7 +262,7 @@ class OfflineBundleTest(unittest.TestCase):
             root, _ = self._collected(Path(tmp))
             with (root / "images.tar").open("ab") as handle:
                 handle.write(b"tampered")
-            runner = FakeRunner(ids=default_ids(["aria-agent-cloud"]))
+            runner = FakeRunner(ids=default_ids(["ariacompute/agent-cloud"]))
             with self.assertRaisesRegex(bundle.BundleError, "checksum mismatch"):
                 bundle.load(root, runner=runner)
             self.assertFalse(any(argv[:2] == ["docker", "load"] for argv in runner.commands()))
@@ -272,9 +272,9 @@ class OfflineBundleTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root, _ = self._collected(Path(tmp))
-            runner = FakeRunner(ids=default_ids(["aria-agent-cloud"]))
+            runner = FakeRunner(ids=default_ids(["ariacompute/agent-cloud"]))
             manifest = bundle.load(root, runner=runner)
-            self.assertEqual(manifest["images"][0]["ref"], "aria-agent-cloud")
+            self.assertEqual(manifest["images"][0]["ref"], "ariacompute/agent-cloud")
             commands = runner.commands()
             self.assertTrue(any(argv[:2] == ["docker", "load"] for argv in commands))
             self.assertTrue(

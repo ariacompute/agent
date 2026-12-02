@@ -18,10 +18,10 @@ path:
 * Python 3 with `pip` on the machine that prepares the bundle. The script itself
   is stdlib-only, but `wheels` / `collect` drive `pip download`.
 * These images, already present locally — the control plane never pulls:
-  `aria-agent-cloud`, `aria-dsh-sandbox:latest`,
-  `aria-dsh-sandbox-base:latest` (only when building the sandbox image on the
-  target), `aria-egress-proxy:local`, `pgvector/pgvector:pg16`,
-  `nginx:stable-alpine`, `alpine:latest`.
+  `ariacompute/agent-cloud`, `ariacompute/agent-dsh-sandbox:latest`,
+  `ariacompute/agent-dsh-sandbox-base:latest` (only when building the sandbox
+  image on the target), `ariacompute/agent-egress-proxy:local`,
+  `pgvector/pgvector:pg16`, `nginx:stable-alpine`, `alpine:latest`.
 * For `DSH_SANDBOX=0`: a `dsh` executable plus its Python environment.
 
 ## 2. Delivery paths
@@ -33,7 +33,7 @@ still needs crates.io or a pre-populated Cargo cache; most sites ship the
 pre-built cloud image (path B) and only rebuild the sandbox image here.
 
 ```bash
-docker build --target sandbox -t aria-dsh-sandbox:latest \
+docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest \
   --build-arg APT_MIRROR=mirror.intra.example \
   --build-arg PIP_INDEX_URL=https://pypi.intra.example/simple \
   --build-arg PIP_TRUSTED_HOST=pypi.intra.example \
@@ -49,15 +49,15 @@ To bake a private CA into the base image (also useful for path C):
 
 ```dockerfile
 # Dockerfile.sandbox-base-intra
-FROM aria-dsh-sandbox-base:latest
+FROM ariacompute/agent-dsh-sandbox-base:latest
 COPY intra-ca.pem /usr/local/share/ca-certificates/intra-ca.crt
 RUN update-ca-certificates
 ```
 
 ```bash
-docker build -f Dockerfile.sandbox-base-intra -t aria-dsh-sandbox-base:latest .
-docker build --target sandbox -t aria-dsh-sandbox:latest \
-  --build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest .
+docker build -f Dockerfile.sandbox-base-intra -t ariacompute/agent-dsh-sandbox-base:latest .
+docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest \
+  --build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest .
 ```
 
 ### B. Build on a connected host, move a bundle
@@ -65,25 +65,30 @@ docker build --target sandbox -t aria-dsh-sandbox:latest \
 On a host with internet access:
 
 ```bash
-just sandbox-base-image          # aria-dsh-sandbox-base:latest
-just sandbox-image               # aria-dsh-sandbox:latest
-just egress-proxy-image          # aria-egress-proxy:local
-docker build -f Dockerfile -t aria-agent-cloud .
+just sandbox-base-image          # ariacompute/agent-dsh-sandbox-base:latest
+just sandbox-image               # ariacompute/agent-dsh-sandbox:latest
+just egress-proxy-image          # ariacompute/agent-egress-proxy:local
+docker build -f Dockerfile -t ariacompute/agent-cloud .
 ```
 
 Every release also publishes these four images for amd64 and arm64 (DockerHub,
-Quay.io and GHCR, all named `ariacompute/<image>`, tagged with the release tag
-and `latest`). On the connected host they can be pulled instead of built, then
-re-tagged to the local names `collect` expects:
+Quay.io and GHCR under the `ariacompute/agent-` prefix: `agent-cloud`,
+`agent-dsh-sandbox`, `agent-dsh-sandbox-base`, `agent-egress-proxy`, tagged with
+the release tag and `latest`). They are the same names `collect` expects, so a
+pull only needs a tag when pinning the release or for the egress `:local` tag:
 
 ```bash
 TAG=<release tag>                # e.g. v1.14.3
-for image in aria-agent-cloud aria-dsh-sandbox aria-dsh-sandbox-base; do
-  docker pull "ariacompute/${image}:${TAG}"
-  docker tag "ariacompute/${image}:${TAG}" "${image}:latest"
-done
-docker pull "ariacompute/aria-egress-proxy:${TAG}"
-docker tag "ariacompute/aria-egress-proxy:${TAG}" aria-egress-proxy:local
+docker pull "ariacompute/agent-cloud:${TAG}"
+docker pull "ariacompute/agent-dsh-sandbox:${TAG}"
+docker pull "ariacompute/agent-dsh-sandbox-base:${TAG}"
+docker pull "ariacompute/agent-egress-proxy:${TAG}"
+
+# `collect` expects `:latest`, and `:local` for the egress sidecar.
+docker tag "ariacompute/agent-cloud:${TAG}" ariacompute/agent-cloud:latest
+docker tag "ariacompute/agent-dsh-sandbox:${TAG}" ariacompute/agent-dsh-sandbox:latest
+docker tag "ariacompute/agent-dsh-sandbox-base:${TAG}" ariacompute/agent-dsh-sandbox-base:latest
+docker tag "ariacompute/agent-egress-proxy:${TAG}" ariacompute/agent-egress-proxy:local
 ```
 
 The wheel closure downloaded by `collect` below still needs PyPI access; pulling
@@ -132,14 +137,14 @@ python3 scripts/offline_bundle.py wheels --out vendor/dsh-wheels \
   --python-version 3.11
 
 # Rebuild the base once, then carry it in:
-docker build -f Dockerfile.sandbox-base -t aria-dsh-sandbox-base:latest .
+docker build -f Dockerfile.sandbox-base -t ariacompute/agent-dsh-sandbox-base:latest .
 
 # On the isolated host, from the same build context:
 docker build --target sandbox \
   --network=none \
-  --build-arg DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest \
+  --build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest \
   --build-arg DSH_OFFLINE=1 \
-  -t aria-dsh-sandbox:latest .
+  -t ariacompute/agent-dsh-sandbox:latest .
 ```
 
 `DSH_OFFLINE=1` skips `apt-get` and `pip install --upgrade`, and installs with
@@ -262,18 +267,18 @@ Run these on the target before handing the deployment over.
 
 ```bash
 # 1. Images are present (no pulls happened).
-docker image inspect aria-agent-cloud aria-dsh-sandbox:latest \
-  aria-egress-proxy:local pgvector/pgvector:pg16 nginx:stable-alpine alpine:latest
+docker image inspect ariacompute/agent-cloud ariacompute/agent-dsh-sandbox:latest \
+  ariacompute/agent-egress-proxy:local pgvector/pgvector:pg16 nginx:stable-alpine alpine:latest
 
 # 2. Bundle integrity.
 python3 scripts/offline_bundle.py verify --bundle dist/offline
 
 # 3. The harness binary starts inside the image.
-docker run --rm --entrypoint /usr/local/bin/dsh aria-dsh-sandbox:latest --version
+docker run --rm --entrypoint /usr/local/bin/dsh ariacompute/agent-dsh-sandbox:latest --version
 
 # 4. The gateway certificate validates against the bundle.
 docker run --rm -v "$PWD/certs/intranet-ca.pem:/ca.pem:ro" \
-  --entrypoint curl aria-dsh-sandbox:latest \
+  --entrypoint curl ariacompute/agent-dsh-sandbox:latest \
   -fsS --cacert /ca.pem https://gateway.intra.example/healthz
 
 # 5. The service is up.

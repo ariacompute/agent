@@ -1748,7 +1748,10 @@ mod tests {
         let stub = EngineStub::start();
         let kata = KataSandbox::with_client(stub.client());
         assert_eq!(kata.runtime(), Some("kata"));
-        assert!(kata.has_image("aria-dsh-sandbox:latest").await.unwrap());
+        assert!(kata
+            .has_image("ariacompute/agent-dsh-sandbox:latest")
+            .await
+            .unwrap());
         let handle = SandboxHandle { id: "c".into() };
         kata.copy_in(&handle, "/aria/session", Vec::new())
             .await
@@ -2460,7 +2463,9 @@ mod tests {
             Err(SandboxError::Unsupported(_))
         ));
         assert!(matches!(
-            minimal.has_image("aria-dsh-sandbox:latest").await,
+            minimal
+                .has_image("ariacompute/agent-dsh-sandbox:latest")
+                .await,
             Err(SandboxError::Unsupported(_))
         ));
     }
@@ -2594,11 +2599,15 @@ mod tests {
         let stub = EngineStub::start_failing(Route::InspectImage);
         let err = stub
             .sandbox()
-            .has_image("aria-dsh-sandbox:latest")
+            .has_image("ariacompute/agent-dsh-sandbox:latest")
             .await
             .expect_err("expected an error");
         assert!(matches!(err, SandboxError::Exec(_)), "{err:?}");
-        assert!(err.to_string().contains("aria-dsh-sandbox:latest"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("ariacompute/agent-dsh-sandbox:latest"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -2622,7 +2631,10 @@ mod tests {
     async fn docker_has_image_asks_the_engine() {
         let stub = EngineStub::start();
         let sandbox = stub.sandbox();
-        assert!(sandbox.has_image("aria-dsh-sandbox:latest").await.unwrap());
+        assert!(sandbox
+            .has_image("ariacompute/agent-dsh-sandbox:latest")
+            .await
+            .unwrap());
         assert!(stub
             .requests()
             .iter()

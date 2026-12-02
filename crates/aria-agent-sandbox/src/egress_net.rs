@@ -795,7 +795,10 @@ mod tests {
             Vec::new(),
         );
         let handle = crate::SandboxHandle { id: "sbx".into() };
-        assert!(sandbox.has_image("aria-dsh-sandbox:latest").await.unwrap());
+        assert!(sandbox
+            .has_image("ariacompute/agent-dsh-sandbox:latest")
+            .await
+            .unwrap());
         sandbox
             .copy_in(&handle, "/aria/session/.aria", Vec::new())
             .await

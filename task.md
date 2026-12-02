@@ -1366,10 +1366,17 @@ native runners) and `images-merge`, both after `build`:
 
 | Image | Dockerfile | Target |
 |---|---|---|
-| `aria-agent-cloud` | `Dockerfile` | default final stage |
-| `aria-dsh-sandbox` | `Dockerfile` | `sandbox` |
-| `aria-dsh-sandbox-base` | `Dockerfile.sandbox-base` | default |
-| `aria-egress-proxy` | `crates/aria-agent-egress-proxy/Dockerfile` | default |
+| `ariacompute/agent-cloud` | `Dockerfile` | default final stage |
+| `ariacompute/agent-dsh-sandbox` | `Dockerfile` | `sandbox` |
+| `ariacompute/agent-dsh-sandbox-base` | `Dockerfile.sandbox-base` | default |
+| `ariacompute/agent-egress-proxy` | `crates/aria-agent-egress-proxy/Dockerfile` | default |
+
+The same `ariacompute/agent-*` names are used by DockerHub/Quay/GHCR, the local
+build recipes (`just sandbox-image`, `sandbox-base-image`,
+`egress-proxy-image`), `docker-compose.yml`, the Rust defaults
+(`DSH_SANDBOX_IMAGE` in `aria-agent-cloud`'s `dsh_sandbox`) and
+`offline_bundle.py`'s default set, so a pulled image needs no rename; only the
+egress sidecar keeps its `:local` tag.
 
 Each row builds with `APT_MIRROR=` / `PIP_INDEX_URL=` (runners reach
 deb.debian.org and pypi.org), a `type=gha` cache scoped per image+arch, and OCI
@@ -1377,9 +1384,9 @@ labels from the tag checkout, then pushes `<tag>-<arch>` to DockerHub, Quay.io
 and GHCR. `images-merge` runs `buildx imagetools create` per registry to publish
 `<tag>` and `latest` as one multi-arch manifest. No step is
 `continue-on-error`, and `images` needs `build`, so a failing test never
-publishes. Docs updated: `README.md` / `README_cn.md` (published images and the
-local re-tag names compose expects), `docs/intranet-deployment.md` path B
-(pull instead of build), `requirements.md` §6 and `AGENTS.md`.
+publishes. Docs updated: `README.md` / `README_cn.md`, `docs/intranet-deployment.md`
+path B (pull instead of build), `.env.example`, `requirements.md` §6 / §13 and
+`AGENTS.md`.
 
 Verified locally: the workflow parses (`python3 -c "import yaml; ..."`), the
 four `file`/`target` pairs match the Dockerfiles, and the merge loop plus the
@@ -1399,6 +1406,17 @@ that derives the members from `Cargo.toml` and requires a matching
 `COPY <member> <member>`, so the next new crate cannot silently break the image.
 `cargo test -p agent-tests --test conventions` **12 passed**; `cargo fmt --all
 -- --check` clean.
+
+The `ariacompute/agent-*` rename covers the published names and everything that
+builds or references them locally: the `just` image recipes, `docker-compose.yml`
+defaults, the cloud's `DEFAULT_IMAGE`, the dsh/sandbox test literals,
+`offline_bundle.py`'s default set and the docs. Only the egress sidecar keeps a
+`:local` tag, so pulling `:latest` for it needs one `docker tag`. Verified:
+`cargo test --workspace` **1489 passed**; `cargo clippy --workspace --all-targets
+-- -D warnings`; `cargo fmt --all -- --check`; `./scripts/coverage.sh`
+**100.00%** included lines (38763/38763); `python3 -m unittest discover -s tests
+-p 'test_offline_bundle.py'` **17/17**; `docker compose config` expands to the
+new names and `just -n` prints them for the three image recipes.
 
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process

@@ -644,7 +644,7 @@ mod tests {
         let mut cfg = DshConfig::for_session(root, "sess-1", "deepseek-v4");
         let sandbox = DshSandbox {
             sandbox: stub,
-            image: "aria-dsh-sandbox:latest".into(),
+            image: "ariacompute/agent-dsh-sandbox:latest".into(),
             mount: SandboxMount::Volume,
             root: DEFAULT_ROOT.into(),
             bin: DEFAULT_BIN.into(),
@@ -693,7 +693,10 @@ mod tests {
             .clone()
             .unwrap();
         let shown = format!("{sandbox:?}");
-        assert!(shown.contains("aria-dsh-sandbox:latest"), "{shown}");
+        assert!(
+            shown.contains("ariacompute/agent-dsh-sandbox:latest"),
+            "{shown}"
+        );
         assert!(shown.contains("aria-egress"), "{shown}");
     }
 
@@ -808,7 +811,10 @@ mod tests {
 
         let record = stub.snapshot();
         let spec = record.specs.first().expect("spawned");
-        assert_eq!(spec.image.as_deref(), Some("aria-dsh-sandbox:latest"));
+        assert_eq!(
+            spec.image.as_deref(),
+            Some("ariacompute/agent-dsh-sandbox:latest")
+        );
         assert_eq!(spec.network.as_deref(), Some("aria-egress"));
         assert_eq!(spec.mounts.len(), 1);
         assert_eq!(spec.mounts[0].target, DEFAULT_ROOT);

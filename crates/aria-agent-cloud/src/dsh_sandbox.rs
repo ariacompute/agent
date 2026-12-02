@@ -18,7 +18,7 @@ use agent_sandbox::{parse_size, proxy_env, Sandbox, SandboxError, SandboxResourc
 use aria_agent_dsh::{DshSandbox, SandboxMount, CONTAINER_PATH, DEFAULT_BIN, DEFAULT_ROOT};
 
 /// Default image built by `docker build --target sandbox`.
-pub const DEFAULT_IMAGE: &str = "aria-dsh-sandbox:latest";
+pub const DEFAULT_IMAGE: &str = "ariacompute/agent-dsh-sandbox:latest";
 /// Non-root uid/gid of that image.
 pub const DEFAULT_USER: &str = "10001:10001";
 /// Default volume-name prefix (`aria-dsh-<tenant>-<session>`).

@@ -506,13 +506,17 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   `publish-npm.yml` asserts the tarball contents before it publishes. A CDN
   timeout after Portal says `PUBLISHED` is sync lag, not a validation failure —
   do not re-upload an immutable version.
-* Container images: the same `release.yml` also builds `aria-agent-cloud`,
-  `aria-dsh-sandbox`, `aria-dsh-sandbox-base` and `aria-egress-proxy` for
-  `linux/amd64` + `linux/arm64` on native runners and pushes them to DockerHub,
-  Quay.io and GHCR as `ariacompute/<image>:<tag>` / `:latest` (the per-arch
-  `:<tag>-amd64` / `:<tag>-arm64` stay published; `images-merge` creates the
-  multi-arch manifest with `buildx imagetools`). `images` needs `build` and no
-  step is `continue-on-error`, so a broken image fails the release. Secrets:
+* Container images: the same `release.yml` builds `ariacompute/agent-cloud`,
+  `ariacompute/agent-dsh-sandbox`, `ariacompute/agent-dsh-sandbox-base` and
+  `ariacompute/agent-egress-proxy` for `linux/amd64` + `linux/arm64` on native
+  runners and publishes them to DockerHub, Quay.io and GHCR under those same
+  names (tag + `latest`; the per-arch `:<tag>-amd64` / `:<tag>-arm64` stay
+  published and `images-merge` creates the multi-arch manifest with `buildx
+  imagetools`). Local Docker/Compose/`just` use the same names, so a pulled image
+  needs no rename: `:latest` for the first three, `:local` for the egress
+  sidecar (`EGRESS_PROXY_IMAGE`) and for `offline_bundle.py`'s default set.
+  `images` needs `build` and no step is `continue-on-error`, so a broken image
+  fails the release. Secrets:
   `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`, `QUAY_USERNAME` / `QUAY_TOKEN`,
   `ARIACOMPUTE_TOKEN` (needs `packages:write`). Quay org repos must pre-exist
   and GHCR packages default to private. The two Rust images compile inside

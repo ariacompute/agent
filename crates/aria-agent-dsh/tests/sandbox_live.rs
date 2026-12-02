@@ -57,7 +57,8 @@ async fn a_containerised_dsh_completes_its_handshake() {
         eprintln!("skip: {reason}");
         return;
     }
-    let image = env("DSH_SANDBOX_IMAGE").unwrap_or_else(|| "aria-dsh-sandbox:latest".to_string());
+    let image = env("DSH_SANDBOX_IMAGE")
+        .unwrap_or_else(|| "ariacompute/agent-dsh-sandbox:latest".to_string());
     let backend: Arc<dyn Sandbox> = Arc::new(agent_sandbox::DockerSandbox::new());
     if !backend.has_image(&image).await.unwrap_or(false) {
         eprintln!("skip: image {image} is not cached locally (run `just sandbox-image`)");

@@ -183,11 +183,12 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   the `aria-agent-cloud` binary and the `ariacompute-agent` FFI cdylib across
   linux-x86_64 / windows-x86_64 / linux-arm64 / macos and uploads them to the
   GitHub Release (`secrets.ARIACOMPUTE_TOKEN`).
-* The same workflow publishes the four deployable images (`aria-agent-cloud`,
-  `aria-dsh-sandbox`, `aria-dsh-sandbox-base`, `aria-egress-proxy`) for
-  `linux/amd64` and `linux/arm64` on native runners (no QEMU) to DockerHub,
-  Quay.io and GHCR as `ariacompute/<image>:<tag>` and `:latest`, plus the
-  per-arch `:<tag>-amd64` / `:<tag>-arm64`; `images-merge` combines the two
+* The same workflow publishes the four deployable images for `linux/amd64` and
+  `linux/arm64` on native runners (no QEMU) to DockerHub, Quay.io and GHCR,
+  always under the `ariacompute/agent-` prefix (`agent-cloud`,
+  `agent-dsh-sandbox`, `agent-dsh-sandbox-base`, `agent-egress-proxy`) as
+  `<registry>/ariacompute/agent-<name>:<tag>` and `:latest`, plus the per-arch
+  `:<tag>-amd64` / `:<tag>-arm64`; `images-merge` combines the two
   architectures into one manifest. The `images` job needs `build` and nothing is
   `continue-on-error`, so a failing test or a broken image fails the release
   instead of publishing silently. Secrets: `DOCKERHUB_USERNAME` /
@@ -582,8 +583,9 @@ built from apt + PyPI, the thinking filter trusts only the compiled-in
 * **One bundle.** `scripts/offline_bundle.py` (stdlib, injected command runner)
   provides `wheels`, `install-dsh`, `extract-runtime`, `collect`, `verify` and
   `load`. `collect` refuses a missing image rather than pulling it, saves the
-  default set (`aria-agent-cloud`, `aria-dsh-sandbox`, `aria-dsh-sandbox-base`,
-  `aria-egress-proxy`, `pgvector/pgvector:pg16`, `nginx:stable-alpine`,
+  default set (`ariacompute/agent-cloud`, `ariacompute/agent-dsh-sandbox`,
+  `ariacompute/agent-dsh-sandbox-base`, `ariacompute/agent-egress-proxy`,
+  `pgvector/pgvector:pg16`, `nginx:stable-alpine`,
   `alpine:latest`) into one `images.tar`, downloads the wheel closure, and
   writes a `manifest.json` with image IDs and SHA-256 hashes. `verify` needs no
   Docker or network and rejects a missing or altered file; `load` verifies,

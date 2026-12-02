@@ -279,7 +279,10 @@ mod tests {
         let ledger = Arc::new(MeteringLedger::new(None, Some(QuotaPolicy::new(10_000))));
         let guarded = QuotaGuardSandbox::new(inner.clone(), ledger, "p", request());
         let handle = SandboxHandle { id: "sbx-1".into() };
-        assert!(guarded.has_image("aria-dsh-sandbox:latest").await.unwrap());
+        assert!(guarded
+            .has_image("ariacompute/agent-dsh-sandbox:latest")
+            .await
+            .unwrap());
         guarded
             .copy_in(&handle, "/aria/session/.aria", Vec::new())
             .await

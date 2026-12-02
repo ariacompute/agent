@@ -992,7 +992,7 @@ mod tests {
     #[tokio::test]
     async fn boot_publishes_the_derived_values() {
         let env = FakeEnv::new(&[
-            ("EGRESS_PROXY_IMAGE", "aria-egress-proxy:local"),
+            ("EGRESS_PROXY_IMAGE", "ariacompute/agent-egress-proxy:local"),
             ("CONTROL_PLANE_URL", "http://cloud:3000"),
         ]);
         let info = bootstrap_with("network", &env, &FakeBackend::ok())
@@ -1004,7 +1004,7 @@ mod tests {
             agent_sandbox::egress_net::DEFAULT_PROXY_CONTAINER
         );
         assert_eq!(info.network, agent_sandbox::egress_net::DEFAULT_NETWORK);
-        assert_eq!(info.image, "aria-egress-proxy:local");
+        assert_eq!(info.image, "ariacompute/agent-egress-proxy:local");
         assert_eq!(info.health, "running");
         let token = env.value("EGRESS_PROXY_TOKEN").unwrap();
         assert_eq!(token.len(), 64, "32 random bytes as hex");

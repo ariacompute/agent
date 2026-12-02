@@ -5,7 +5,7 @@
 # ----------------------------------------------------------------------------
 # A *separate* target, built once and then only referenced by name:
 #
-#   docker build --target sandbox -t aria-dsh-sandbox:latest .
+#   docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest .
 #   # or: just sandbox-image
 #
 # The cloud never pulls it, so a deployment that names a missing image fails at
@@ -16,7 +16,7 @@
 # stage before the one named by `--target`, so putting it after the Rust build
 # would make `--target sandbox` compile the whole workspace and need crates.io.
 #
-# Air-gapped builds reuse a pre-built base (`aria-dsh-sandbox-base:latest`,
+# Air-gapped builds reuse a pre-built base (`ariacompute/agent-dsh-sandbox-base:latest`,
 # produced by `Dockerfile.sandbox-base`) and install dsh from `vendor/dsh-wheels`
 # with `--build-arg DSH_OFFLINE=1`, so neither apt nor PyPI is contacted.
 ARG DSH_BASE_IMAGE=debian:bookworm-slim
@@ -137,7 +137,7 @@ CMD ["sh", "-c", "while true; do sleep 3600; done"]
 #          --network=host \
 #          --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
 #          --build-arg DOCKER_GID=998 \
-#          -f Dockerfile -t aria-agent-cloud .
+#          -f Dockerfile -t ariacompute/agent-cloud .
 #        docker compose up
 #
 #   2) One-shot compose build + run:
@@ -163,7 +163,7 @@ CMD ["sh", "-c", "while true; do sleep 3600; done"]
 #   * PIP_TRUSTED_HOST / PIP_CERT  Internal plain-HTTP or private-CA PyPI mirror
 #                 for the dsh install.
 #   * DSH_OFFLINE=1  Install dsh from `vendor/dsh-wheels` with `--no-index`.
-#                 Combine with `DSH_BASE_IMAGE=aria-dsh-sandbox-base:latest`
+#                 Combine with `DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest`
 #                 (`Dockerfile.sandbox-base`) to skip apt as well.
 #   * DSH_BASE_IMAGE  Base image for the sandbox stage (default
 #                 debian:bookworm-slim).
