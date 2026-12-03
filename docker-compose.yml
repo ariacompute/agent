@@ -134,10 +134,13 @@ services:
       # proxy container itself (so the proxy is NOT a compose service), then runs
       # every sandbox on that network. The proxy image must exist locally:
       #   just egress-proxy-image
-      # `proxy` (default) only injects proxy env with no network isolation.
+      # `proxy` (default) only injects proxy env with no network isolation, so
+      # AGENT_EGRESS_NETWORK stays empty unless network mode is selected; an
+      # unconditional `aria-egress` here makes every sandbox join a network that
+      # was never created.
       AGENT_EGRESS_ENFORCEMENT: ${AGENT_EGRESS_ENFORCEMENT:-proxy}
       EGRESS_PROXY_IMAGE: ${EGRESS_PROXY_IMAGE:-ariacompute/agent-egress-proxy:local}
-      AGENT_EGRESS_NETWORK: ${AGENT_EGRESS_NETWORK:-aria-egress}
+      AGENT_EGRESS_NETWORK: ${AGENT_EGRESS_NETWORK:-}
       # Address the proxy container uses to reach this service (the proxy is
       # attached to this compose network, so the service name resolves).
       CONTROL_PLANE_URL: ${CONTROL_PLANE_URL:-http://cloud:3000}

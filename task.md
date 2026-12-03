@@ -1708,6 +1708,31 @@ Verified: `cargo fmt --all -- --check`、`cargo clippy -p aria-agent-cloud
 `name: Agent DSH`、`description: Agent DSH (A2A agent)`、`url:
 http://localhost:3000/a2a`。
 
+## M51 — 本机 compose 栈的完整 E2E 验证
+
+`AGENT_EGRESS_ENFORCEMENT=proxy` 时，`docker-compose.yml` 仍把
+`AGENT_EGRESS_NETWORK` 默认成 `aria-egress`，dsh 沙箱因此去挂一个只有 `network`
+模式才会创建的网络，真实 turn 以
+`sandbox spawn failed: network aria-egress not found` 返回 500。现在该默认值为空：
+proxy 模式保持默认 bridge，`network` 模式必须在 `.env` / shell 显式设置
+`AGENT_EGRESS_NETWORK`（两份 README 的 network 示例已补上这一行）。
+
+Verified against the running compose stack（`.env` 的 proxy 模式）:
+
+- `DATABASE_URL=…@172.18.0.2:5432/agent ARIA_E2E_DOCKER=1 just e2e` —
+  **24 passed / 0 failed**（含 Postgres 双 router 与真实 Docker 工具执行）。
+- `just --dotenv-path .env dsh-sandbox-e2e` — **1 passed**（真实沙箱 initialize 握手）。
+- `DSH_BIN=$PWD/.venv-dsh/bin/dsh just --dotenv-path .env dsh-e2e` —
+  **3 passed**（两轮真实 dsh，含过滤代理）。
+- `bash scripts/test-api.sh --base-url http://localhost:3000` —
+  **TOTAL 38 / PASS 38 / FAIL 0 / SKIP 0**。
+
+宿主跑 `cargo test` 时不要整份 source `.env`：`AGENT_CREDENTIALS_DIR` /
+`AGENT_RSI_SKILLS_DIR` 指向容器内 `/app/.aria/*`，会以
+`Permission denied (os error 13)` 让 12 个用例失败；只注入 `DATABASE_URL` 与
+`ARIA_E2E_DOCKER` 即可。测试创建的 5 个 smoke 会话及其 turns / items / memory
+行已清理。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

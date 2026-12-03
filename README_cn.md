@@ -1445,6 +1445,7 @@ scripts/check-emudhra.sh /etc/ssl/certs/ca-certificates.crt
 ```bash
 just egress-proxy-image                     # 构建 sidecar 镜像
 export AGENT_EGRESS_ENFORCEMENT=network
+export AGENT_EGRESS_NETWORK=aria-egress     # network 模式必填
 export EGRESS_PROXY_IMAGE=ariacompute/agent-egress-proxy:local
 export CONTROL_PLANE_URL=http://cloud:3000  # 代理如何访问本服务
 docker compose up
@@ -1456,7 +1457,7 @@ docker compose up
 | 变量 | 含义 |
 |---|---|
 | `EGRESS_PROXY_IMAGE` | sidecar 镜像；`network` 模式必填 |
-| `AGENT_EGRESS_NETWORK` | internal 网络名（默认 `aria-egress`） |
+| `AGENT_EGRESS_NETWORK` | internal 网络名；`network` 模式必须显式设置（如 `aria-egress`） |
 | `AGENT_EGRESS_PROXY_URL` | sandbox 内可达的地址（默认 `http://aria-egress-proxy:8080`） |
 | `CONTROL_PLANE_URL` | 代理如何访问本服务 |
 | `EGRESS_PROXY_TOKEN` | 共享密钥；未设置时每次启动随机生成 |

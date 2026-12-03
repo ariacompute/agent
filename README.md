@@ -1578,6 +1578,7 @@ default route. `network` removes the route instead:
 ```bash
 just egress-proxy-image                     # build the sidecar image
 export AGENT_EGRESS_ENFORCEMENT=network
+export AGENT_EGRESS_NETWORK=aria-egress     # required in network mode
 export EGRESS_PROXY_IMAGE=ariacompute/agent-egress-proxy:local
 export CONTROL_PLANE_URL=http://cloud:3000  # how the proxy reaches this service
 docker compose up
@@ -1590,7 +1591,7 @@ with `network_mode=aria-egress`. The proxy is not a compose service.
 | Variable | Meaning |
 |---|---|
 | `EGRESS_PROXY_IMAGE` | sidecar image; required for `network` |
-| `AGENT_EGRESS_NETWORK` | internal network name (default `aria-egress`) |
+| `AGENT_EGRESS_NETWORK` | internal network name; set explicitly in `network` mode (e.g. `aria-egress`) |
 | `AGENT_EGRESS_PROXY_URL` | address reachable from the sandbox (default `http://aria-egress-proxy:8080`) |
 | `CONTROL_PLANE_URL` | how the proxy reaches this service |
 | `EGRESS_PROXY_TOKEN` | shared secret; generated per boot when unset |
