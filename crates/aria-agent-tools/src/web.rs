@@ -560,6 +560,7 @@ mod http_web {
         fn search_rejects_unusable_response_shapes() {
             for body in [
                 "not json",
+                "42",
                 r#"{"query":"q"}"#,
                 r#"{"results":{}}"#,
                 r#"[{"title":"x"}]"#,
