@@ -107,6 +107,11 @@ sandbox turns on `cap_drop=ALL` + `no-new-privileges` and runs as the image's
 non-root uid. `read_only_rootfs` stays off by default: dsh needs `/tmp` and its
 home volume.
 
+The preset dsh applies *inside* that container is a separate decision and is not
+settled here: `workspace-write` needs a backend the image does not ship, so
+whether tools run at all is `AGENT_PERMISSION_PRESET` — see
+[ADR-0029](./0029-in-container-tool-execution.md).
+
 ### 7. `timeout_ms` is enforced where the budget is known
 
 `SandboxShell` wraps `spawn` + `exec` in a `timeout(ExecSpec::timeout_ms)` and
@@ -143,4 +148,6 @@ timeout, because a container can die without closing a pipe.
 * `docs/adr/0019-dsh-runtime.md` — the harness as the turn runtime.
 * `docs/adr/0024-network-enforcement-sidecar.md`, `0025-governed-egress-single-boundary.md`
 * `docs/adr/0022-sandbox-checkpoint-and-metering.md`
+* `docs/adr/0029-in-container-tool-execution.md` — which preset runs tools inside
+  this container, and why `bwrap` was not the answer.
 * `docs/sandbox-dsh-feasibility.md` — the gap analysis this ADR closes.

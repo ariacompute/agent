@@ -65,6 +65,14 @@ pub(crate) fn dsh_base_url(base_url: &str) -> String {
     format!("{root}/anthropic/v1")
 }
 
+/// `session/prompt` payload.
+///
+/// The preset is **not** sent here: dsh 0.2.x composes the session's own mode
+/// (`workspace-write`) and ignores `permissionMode` on both `initialize` and
+/// `session/prompt` (`session/resume` needs an existing session). What a
+/// deployment allows is therefore enforced at the approval gate — dsh asks
+/// before escalating a mutating call, and the installed broker answers
+/// (ADR-0029).
 fn prompt_params(session: &str, input: &str) -> Value {
     json!({
         "sessionId": session,
@@ -85,7 +93,12 @@ pub struct DshConfig {
     pub provider: String,
     /// Model id inside that provider.
     pub model: String,
-    /// dsh permission preset.
+    /// dsh permission preset the deployment asked for.
+    ///
+    /// Validated against [`PERMISSION_MODES`], but dsh 0.2.x does not let the
+    /// client set a session's mode (`initialize` and `session/prompt` ignore it,
+    /// `session/resume` needs an existing session), so what a deployment allows
+    /// is enforced at the approval gate — see [`crate::approval`] and ADR-0029.
     pub permission_mode: String,
     /// Handshake bound (dsh's own default is 30 s).
     pub init_timeout: Duration,
@@ -456,8 +469,10 @@ impl DshRuntime {
                     "cwd": cfg.cwd.to_string_lossy(),
                     "provider": cfg.provider,
                     "model": cfg.model,
-                    "approval_requests": true,
-                    "permission_mode": cfg.permission_mode,
+                    // camelCase: dsh's SDK sends `approvalRequests` and ignores
+                    // the snake_case spelling, which silently left this host
+                    // with no approval addressee.
+                    "approvalRequests": true,
                 }),
                 cfg.init_timeout,
             )
@@ -943,6 +958,9 @@ mod tests {
         assert_eq!(params["sessionId"], "s1");
         assert_eq!(params["contentBlocks"][0]["type"], "text");
         assert_eq!(params["contentBlocks"][0]["text"], "hello");
+        // dsh ignores the preset here, so it must not be sent: a field the
+        // runtime silently drops is how "danger-full-access" looked configured.
+        assert!(params.get("permissionMode").is_none());
         assert!(params.get("blocks").is_none());
     }
 

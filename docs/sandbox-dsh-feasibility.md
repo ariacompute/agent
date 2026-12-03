@@ -374,6 +374,11 @@
 | 中期（可选） | 路径 A 的 P0：双向 exec + 命令化 spawn + 专用镜像 + 超时看门狗 | 只有"运行不可信代码"这一诉求才值得付这个代价 |
 | 中期（配套） | thinking filter 拓扑改造、凭据注入改造、skills 目录注入容器 | 三者是路径 A 的前置条件，不是可选项 |
 
+> **后续**：ADR-0027 已把 dsh 会话放进容器，所以上表"生产禁用 `danger-full-access`"针对的是**宿主**
+> 执行；容器化之后 `danger-full-access` 只表示"容器内没有内层沙箱"，容器仍是边界。哪个权限档能让工具
+> 真正跑起来由 `AGENT_PERMISSION_PRESET` 决定（默认仍是 `workspace_write`，即工具被拒），推导与实测见
+> `docs/adr/0029-in-container-tool-execution.md`。
+
 ### 6.2 零改造现状（必须写清）
 
 - 默认 `AGENT_HARNESS=dsh`（`main.rs:282-287`）：**工具在宿主上跑**，隔离 = dsh 权限档。

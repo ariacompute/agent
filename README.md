@@ -256,7 +256,8 @@ cp .env.example .env
 | `DSH_POOL_MAX` | `8` | Live harness runtimes kept per tenant. |
 | `DSH_IDLE_TTL_SEC` | `900` | Idle window before a pooled runtime is reaped (sessions resume from `DSH_HOME`). |
 | `DSH_THINKING_FILTER` | `enable` | `enable` routes dsh through a proxy that strips Anthropic `redacted_thinking` blocks in both directions (the bundled adapter cannot replay them and fails turn two with `UNSUPPORTED_CONTENT`); `thinking` blocks are preserved. `disable` connects dsh straight to the gateway. Any other value fails at boot. |
-| `DSH_PERMISSION_MODE` | `workspace-write` | Tool-permission ceiling dsh applies inside the sandbox (`read-only` \| `workspace-write` \| `danger-full-access`). Never set it wider than the sandbox allows. |
+| `AGENT_PERMISSION_PRESET` | `workspace_write` | Deployment-wide tool-permission preset (`read_only` \| `workspace_write` \| `danger_full_access`); an unknown value fails boot. dsh composes its own session mode and asks the host before escalating a mutating call to `danger-full-access`, so this is the deployment's answer — only `danger_full_access` grants it, every other preset refuses. Inside the shipped sandbox image that escalation is the only way shell tools run at all: the image has no `bwrap` and Docker's default seccomp forbids the user namespace it needs. The container stays hardened, so this widens what runs *inside* it, never the boundary. |
+| `DSH_PERMISSION_MODE` | `workspace-write` | dsh-scoped alias for `AGENT_PERMISSION_PRESET`, read only when that is unset and `AGENT_HARNESS=dsh`. Host-mode sessions (`DSH_SANDBOX=0`) and the live dsh tests use it directly. |
 | `DSH_SANDBOX` | `1` | Run the harness in a container instead of a host child process (**on by default**, fail-closed). A missing image, an unpreparable workspace or an unattachable harness aborts boot; there is no host fallback. `0` is the explicit, logged escape hatch. |
 | `DSH_SANDBOX_IMAGE` | `ariacompute/agent-dsh-sandbox:latest` | Image built by `just sandbox-image` (`docker build --target sandbox`) or pulled from the release. **The cloud never pulls it**: it must exist locally before the cloud starts, or preflight fails. |
 | `DSH_SANDBOX_MOUNT` | `volume` | Session workspace backing: `volume` (named `aria-dsh-<tenant>-<session>`, DooD-safe) or `bind` (host path; only when the control plane shares a filesystem with the daemon — the directory must be writable by `DSH_SANDBOX_USER`, e.g. `DSH_SANDBOX_USER="$(id -u):$(id -g)"` locally). |
@@ -1678,6 +1679,7 @@ Detailed design records live under [`docs/adr/`](./docs/adr), written in English
 | [Recursive self-improvement](./docs/adr/0026-recursive-self-improvement.md) | Ledger diagnosis, deterministic proposals, replay validation, revision-guarded playbooks, receipted real re-run |
 | [dsh sandbox runtime](./docs/adr/0027-dsh-sandbox-runtime.md) | Containerised harness: keep-alive + attached exec, named-volume session workspace, fail-closed preflight |
 | [A2A server](./docs/adr/0028-a2a-server.md) | The cloud as an A2A remote agent: public cards, JSON-RPC, SSE replay, cancel evicting the runtime |
+| [In-container tool execution](./docs/adr/0029-in-container-tool-execution.md) | `AGENT_PERMISSION_PRESET` decides whether tools run; bwrap rejected as a seccomp relaxation in disguise |
 
 Operational guides live under [`docs/`](./docs):
 
@@ -1741,6 +1743,6 @@ This project is [MIT](./LICENSE) licensed.
 [lastcommit-shield]: https://img.shields.io/github/last-commit/ariacompute/agent?style=flat-square&labelColor=black&color=555
 [sdks-shield]: https://img.shields.io/badge/SDKs-5_languages-555?style=flat-square&labelColor=black
 [tests-shield]: https://img.shields.io/badge/tests-cargo_test--workspace-555?style=flat-square&labelColor=black
-[docs-shield]: https://img.shields.io/badge/docs-25_ADRs-555?style=flat-square&labelColor=black
+[docs-shield]: https://img.shields.io/badge/docs-26_ADRs-555?style=flat-square&labelColor=black
 
 [back-to-top]: https://img.shields.io/badge/-BACK_TO_TOP-151515?style=flat-square

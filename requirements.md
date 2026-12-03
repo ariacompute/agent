@@ -368,6 +368,20 @@ Tracked in `docs/followups/`:
   its volume), joins the governed egress network with the tenant/session labels,
   and gets its own budget (`DSH_SANDBOX_CPUS/MEMORY/PIDS`, default 1 CPU / 1 GiB /
   512 pids).
+* **The tool-permission preset is deployment policy**: `AGENT_PERMISSION_PRESET`
+  (`read_only` | `workspace_write` | `danger_full_access`, default
+  `workspace_write`) is read at the single construction point for cloud runs and
+  validated at boot, so an unknown spelling fails startup instead of silently
+  narrowing every turn; `DSH_PERMISSION_MODE` is the dsh-scoped alias. dsh
+  composes its own session mode and asks the host before escalating a mutating
+  call to `danger-full-access`; the pool answers `allowed-once` only for
+  `danger_full_access` and `rejected` otherwise, so the preset — not a client
+  field — is what decides. Inside the shipped sandbox image that escalation is
+  the only way shell tools run at all: dsh's `workspace-write` backend needs
+  `bwrap`, which the image does not ship, and Docker's default seccomp forbids
+  the user namespace it requires (ADR-0029). Widening the preset never widens the
+  container: `cap_drop=ALL`, `no-new-privileges`, the default seccomp profile,
+  the non-root uid and the per-session volume all stay.
 * The thinking filter is bound and advertised separately: `DSH_THINKING_FILTER_BIND`
   (default `127.0.0.1:0`) is the listener, `DSH_THINKING_FILTER_URL` is what the
   harness is told to use. With a sandboxed harness, `enable` plus a missing or

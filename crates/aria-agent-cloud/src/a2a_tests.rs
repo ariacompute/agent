@@ -2396,7 +2396,10 @@ async fn a_question_parks_the_task_and_exposes_the_dsh_request_shape() {
     let handler = parked.hitl.clone();
     let asking = tokio::spawn(async move {
         handler
-            .handle(METHOD_APPROVAL_REQUEST, &json!({"tool": "shell"}))
+            .handle(
+                METHOD_APPROVAL_REQUEST,
+                &json!({"toolName": "bash", "callId": "c1", "reason": "escalate"}),
+            )
             .await
     });
     parked.wait().await;
@@ -2405,15 +2408,15 @@ async fn a_question_parks_the_task_and_exposes_the_dsh_request_shape() {
         .resume(ResumeInput::Decision(true))
         .await
         .is_ok());
-    assert_eq!(asking.await.unwrap().unwrap()["decision"], "allow");
+    assert_eq!(asking.await.unwrap().unwrap()["outcome"], "allowed-once");
 
-    // A denied approval carries a reason.
+    // A denied approval is a plain rejection: dsh's answer has no reason field.
     let handler = parked.hitl.clone();
     let asking = tokio::spawn(async move {
         handler
             .handle(
                 METHOD_APPROVAL_REQUEST,
-                &json!({"tool": "shell", "sessionId": "sess_dsh"}),
+                &json!({"toolName": "bash", "sessionId": "sess_dsh"}),
             )
             .await
     });
@@ -2424,8 +2427,8 @@ async fn a_question_parks_the_task_and_exposes_the_dsh_request_shape() {
         .await
         .is_ok());
     let denied = asking.await.unwrap().unwrap();
-    assert_eq!(denied["decision"], "deny");
-    assert!(denied["reason"].as_str().unwrap().contains("denied"));
+    assert_eq!(denied["outcome"], "rejected");
+    assert!(denied.get("reason").is_none());
 
     // A question request: options are forwarded and the answer goes back.
     let handler = parked.hitl.clone();

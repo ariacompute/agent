@@ -328,7 +328,27 @@ kept as an explicit `native` fallback (ADR-0019).
      `DSH_THINKING_FILTER_URL` or boot fails; (g) `Sandbox` decorators
      (`NetworkingSandbox`, `QuotaGuardSandbox`, `BrowserSandbox`) must forward
      `exec_attached` / `copy_in` / `has_image` or a wrapper turns the capability
-     into `Unsupported`. See `docs/adr/0027-dsh-sandbox-runtime.md`.
+     into `Unsupported`. (h) **Which tools may run at all is
+     `AGENT_PERMISSION_PRESET`** (default `workspace_write`), not
+     `DSH_PERMISSION_MODE` — the latter is only its dsh-scoped alias. dsh does
+     **not** accept a client-set session mode (`permissionMode` is ignored by
+     `initialize` and `session/prompt`, and `session/resume` rejects a session
+     that does not exist yet); it runs `workspace-write` and asks the host before
+     escalating a mutating call. The pool answers `allowed-once` only for
+     `danger_full_access`. Its wire shape is `approvalRequests` (camelCase) in
+     `initialize`, `{sessionId, toolName, callId, reason}` in `approval/request`,
+     and `{"outcome": "allowed-once"|"rejected"|"cancelled"}` in the answer —
+     the snake_case spelling is silently ignored, which is how a deployment ended
+     up with "no approval channel". Map both directions through
+     `aria_agent_dsh::approval::{approval_params, approval_result}`; do not
+     re-implement them in the A2A bridge. Do not "just add `bubblewrap`" to the
+     image either: Docker's **default seccomp profile refuses to create a user
+     namespace at all** (measured: `unshare -U` = `EPERM` with `cap_drop=ALL`
+     *and* with default caps, fine only under `--cap-add SYS_ADMIN` or
+     `seccomp=unconfined`), so bwrap is a container-level seccomp relaxation in
+     exchange for an in-container path boundary. See
+     `docs/adr/0027-dsh-sandbox-runtime.md` and
+     `docs/adr/0029-in-container-tool-execution.md`.
 
      19. **The A2A surface is a second projection, and it obeys the dsh sandbox.**
      `aria-agent-cloud/src/a2a/**` (+ the pure `aria-agent-a2a` crate) is the A2A

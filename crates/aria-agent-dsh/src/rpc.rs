@@ -25,7 +25,7 @@ use agent_core::CoreError;
 
 use crate::transport::Transport;
 
-/// Handshake method: `initialize(cwd, provider, model, approval_requests)`.
+/// Handshake method: `initialize(cwd, provider, model, approvalRequests)`.
 pub const METHOD_INITIALIZE: &str = "initialize";
 /// Queue one prompt into a session (`session_prompt` in the Python SDK).
 pub const METHOD_SESSION_PROMPT: &str = "session/prompt";
@@ -196,12 +196,14 @@ impl RpcClient {
                 let params = frame.get("params").cloned().unwrap_or(Value::Null);
                 let client = self.clone();
                 let handler = handler.clone();
+                tracing::debug!(method = %method, "dsh server request");
                 tokio::spawn(async move {
                     match handler.handle(&method, &params).await {
                         Ok(result) => {
                             let _ = client.respond(id, result).await;
                         }
                         Err((code, message)) => {
+                            tracing::debug!(method = %method, code, message = %message, "dsh request refused");
                             let _ = client.respond_error(id, code, message).await;
                         }
                     }

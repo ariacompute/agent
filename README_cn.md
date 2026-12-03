@@ -250,7 +250,8 @@ cp .env.example .env
 | `DSH_POOL_MAX` | `8` | 每租户保留的活跃运行时上限。 |
 | `DSH_IDLE_TTL_SEC` | `900` | 池化运行时被回收前的空闲窗口（会话可凭 `DSH_HOME` 续用）。 |
 | `DSH_THINKING_FILTER` | `enable` | `enable` 让 dsh 经本地代理访问网关，双向剥离 Anthropic `redacted_thinking` 块（内置 adapter 无法回放该块，第二轮会报 `UNSUPPORTED_CONTENT`），`thinking` 块保留；`disable` 直连网关。其它取值启动即失败。 |
-| `DSH_PERMISSION_MODE` | `workspace-write` | dsh 在沙箱内应用的权限上限（`read-only` \| `workspace-write` \| `danger-full-access`）。不要设得比沙箱本身更宽。 |
+| `AGENT_PERMISSION_PRESET` | `workspace_write` | 部署级的工具权限预设（`read_only` \| `workspace_write` \| `danger_full_access`），未知取值直接启动失败。dsh 自己决定会话模式，只在把某次写操作升级到 `danger-full-access` 前询问宿主，所以这一项就是部署方的回答：只有 `danger_full_access` 会批准，其它预设一律拒绝。在随附的沙箱镜像里，这次升级是 shell 工具唯一能跑起来的路径：镜像没有 `bwrap`，而 Docker 默认 seccomp 禁止它所需的 user namespace。容器加固不变，所以这里放宽的只是容器**内部**的执行范围，不是容器边界。 |
+| `DSH_PERMISSION_MODE` | `workspace-write` | `AGENT_PERMISSION_PRESET` 的 dsh 作用域别名，仅在该项未设置且 `AGENT_HARNESS=dsh` 时生效。宿主模式会话（`DSH_SANDBOX=0`）与实时 dsh 测试直接用这一项。 |
 | `DSH_SANDBOX` | `1` | 在容器里跑 harness，而不是宿主子进程（**默认开启**，失败即失败）。镜像缺失、工作区无法准备、harness 无法 attach 都会在启动时中止；没有宿主回退。`0` 是显式且会打日志的逃生门。 |
 | `DSH_SANDBOX_IMAGE` | `ariacompute/agent-dsh-sandbox:latest` | 由 `just sandbox-image`（`docker build --target sandbox`）构建、或从发布拉取的镜像。**cloud 本身从不拉取**：本地必须已有，否则 preflight 失败。 |
 | `DSH_SANDBOX_MOUNT` | `volume` | 会话工作区的承载方式：`volume`（命名卷 `aria-dsh-<tenant>-<session>`，DooD 下安全）或 `bind`（宿主路径；仅当控制面与守护进程同一文件系统，且该目录必须对 `DSH_SANDBOX_USER` 可写，本地可用 `DSH_SANDBOX_USER="$(id -u):$(id -g)"`）。 |
@@ -1534,6 +1535,7 @@ docker compose up
 | [递归自我改进](./docs/adr/0026-recursive-self-improvement.md) | 账本诊断、确定性提案、重放验证、带版本号的手册、有回执的真实重跑 |
 | [dsh 沙箱运行时](./docs/adr/0027-dsh-sandbox-runtime.md) | 容器化 harness：keep-alive + attach exec、命名卷会话工作区、失败即失败的 preflight |
 | [A2A 服务端](./docs/adr/0028-a2a-server.md) | 云端作为 A2A 远端 agent：公开卡、JSON-RPC、SSE 重放、取消时驱逐运行时 |
+| [容器内工具执行](./docs/adr/0029-in-container-tool-execution.md) | 由 `AGENT_PERMISSION_PRESET` 决定工具能否运行；bwrap 实为“用放宽 seccomp 换容器内边界”而被否决 |
 
 运维指南位于 [`docs/`](./docs)：
 
@@ -1597,6 +1599,6 @@ This project is [MIT](./LICENSE) licensed.
 [lastcommit-shield]: https://img.shields.io/github/last-commit/ariacompute/agent?style=flat-square&labelColor=black&color=555
 [sdks-shield]: https://img.shields.io/badge/SDKs-5_languages-555?style=flat-square&labelColor=black
 [tests-shield]: https://img.shields.io/badge/tests-cargo_test--workspace-555?style=flat-square&labelColor=black
-[docs-shield]: https://img.shields.io/badge/docs-25_ADRs-555?style=flat-square&labelColor=black
+[docs-shield]: https://img.shields.io/badge/docs-26_ADRs-555?style=flat-square&labelColor=black
 
 [back-to-top]: https://img.shields.io/badge/-BACK_TO_TOP-151515?style=flat-square

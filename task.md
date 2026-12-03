@@ -1730,8 +1730,72 @@ Verified against the running compose stack（`.env` 的 proxy 模式）:
 宿主跑 `cargo test` 时不要整份 source `.env`：`AGENT_CREDENTIALS_DIR` /
 `AGENT_RSI_SKILLS_DIR` 指向容器内 `/app/.aria/*`，会以
 `Permission denied (os error 13)` 让 12 个用例失败；只注入 `DATABASE_URL` 与
-`ARIA_E2E_DOCKER` 即可。测试创建的 5 个 smoke 会话及其 turns / items / memory
-行已清理。
+`ARIA_E2E_DOCKER` 即可。测试创建的 smoke 会话及其 turns / items / memory 行已清理。
+
+额外用实时 API 发起真实 turn，确认 `aria-sandbox-*` 内出现
+`deepseek-harness-sdk-runtime` 进程且 `/aria/session` 已挂载；同一轮要求 dsh 调用
+shell 工具时被拒绝——沙箱镜像没有 `bwrap`，`workspace-write` 后端不可用，而
+`danger-full-access` 需要审批通道。该限制属于 dsh 的内层工具隔离，不在 HTTP E2E
+覆盖范围内；要执行工具需给 `agent-dsh-sandbox` 增加 bwrap 或配置审批。
+
+## M52 — 容器内工具执行：bwrap 与审批通道的取舍
+
+M51 记下的现象是「沙箱镜像没有 `bwrap`，`workspace-write` 后端不可用；`danger-full-access`
+需要审批通道」，于是默认部署能对话、却跑不了任何会写盘的工具。本轮把两个候选方案判到底：
+
+- **方案 A（镜像装 bubblewrap）不是"装一个包"**：本机实测（Docker 29.1.3 / WSL2
+  6.18.33.2），Docker **默认 seccomp 直接拒绝创建 user namespace**——`unshare -U` 在
+  `cap_drop=ALL` 与默认 caps 下都是 `EPERM`，只有 `--cap-add SYS_ADMIN` 或
+  `--security-opt seccomp=unconfined` 才成立；宿主 `bwrap` 权限是 `0755`（非 setuid），
+  所以 `no-new-privileges` 帮不上忙，只能走非特权 userns。把宿主 bwrap 借进镜像实测：
+  默认 seccomp 下 `bwrap: No permissions to create new namespace`；
+  `seccomp=unconfined` + `cap_drop=ALL` + `no-new-privileges` 下
+  `--ro-bind / / --dev /dev --proc /proc` 成功。即 A 的真实代价是「用容器级 seccomp 放宽
+  换容器内路径边界」，而 DooD 下自定义 profile 必须落在 daemon 宿主上，控制面带不进去。
+- **方案 B（把 `danger-full-access` 变成显式部署选择）**：容器本来就是边界（ADR-0027），
+  `cap_drop=ALL` / `no-new-privileges` / 默认 seccomp / 非 root / 每会话命名卷全部不变；
+  A2A 的审批通道（`PausingHitl` + `tasks/resume` 的 `metadata.decision`）已在代码里，
+  `PermissionPreset::FullAccess.auto_approves_mutation()` 也不再走审批往返。
+
+采用 B（`docs/adr/0029-in-container-tool-execution.md`）。改动：
+
+- `app.rs` 新增 `permission_preset_from_env` / `deployment_preset_from`（纯函数；显式
+  `AGENT_PERMISSION_PRESET` 优先，`DSH_PERMISSION_MODE` 作为 dsh 作用域别名，未知拼写返回
+  错误并让 boot 失败），`agent_config` 使用该值；`main.rs` 在 boot 校验、打印实际生效的预设，
+  `danger_full_access` 时按 harness 告警（`DSH_SANDBOX=0` 再补一条）。默认仍是
+  `workspace_write`。
+- **真正让工具跑起来的是审批通道，不是权限档字符串**：实测 dsh 0.2.3a3 不接受客户端设置的会话
+  模式——`permissionMode` 在 `initialize` 与 `session/prompt` 都被忽略，`session/resume` 对
+  尚不存在的会话直接返回 `session "…" not found`。它自己以 `workspace-write` 运行，遇到没有
+  后端的写调用时**向宿主请求把这一次升级到 `danger-full-access`**。所以 dsh 池现在只在预设为
+  `danger_full_access` 时安装 `AutoAllow`，其余一律 `DenyAll`；A2A 侧仍由 `PausingHitl` 走真人。
+- **同时修掉 dsh 的线格式漂移**（M51 的“no approval channel”真因）：`initialize` 的
+  `approval_requests` 应为 `approvalRequests`（snake_case 被静默忽略）；`approval/request`
+  参数是 `{sessionId, toolName, callId, reason}`（我们只认 `tool`），回答是
+  `{"outcome":"allowed-once"|"rejected"|"cancelled"}`（我们是 `{"decision":…}`）。
+  两个方向收敛到 `aria_agent_dsh::approval::{approval_params, approval_result}`，池桥与 A2A
+  桥共用一份；`Unavailable` 仍以 JSON-RPC error 返回原因，永不落到 allow。
+
+顺带修掉一个「文档说生效、代码里被覆盖」的旋钮：`DSH_PERMISSION_MODE` 一直被
+`DshConfig::for_session` 读入、随后被 `.with_permission_mode(dsh_permission_mode(preset))`
+覆盖，README / `.env.example` 却按生效描述。
+
+Verified（本机 compose 栈的 Postgres + 真 Docker + 真网关；为不改动运行中的镜像，用同一份源码在
+宿主跑 `target/debug/aria-agent serve --port 3010`，`DSH_SANDBOX=1`、真沙箱镜像、真卷）：
+
+- `AGENT_PERMISSION_PRESET=danger_full_access`：真实 turn 里 dsh 先以 `workspace-write` 被拒，
+  随后发出 `approval/request`（`toolName: "bash"`），宿主 `allowed-once`，命令执行成功——
+  `docker exec aria-sandbox-… ls -l /aria/session/cwd/.dsh-final-ok` 显示文件由 uid 10001 创建。
+- 默认 `workspace_write`：同一 prompt 下发 `approval/request` 得到拒绝，容器内**没有**标记文件，
+  模型如实回报“未执行”。即“默认行为不变”成立。
+- `cargo test --workspace` 全绿；`cargo test -p agent-tests --test conventions` 21 passed；
+  `cargo fmt --all -- --check` 与 `cargo clippy -p aria-agent-cloud --all-targets -- -D warnings`
+  通过。验证用的会话经 `DELETE /v1/agents/sessions/{id}` 删除，`aria-sandbox-*` 容器与
+  `aria-dsh-admin-sess_*` 卷已清理。
+
+已知遗留：`ask_user_question` 的线格式同样漂移（dsh 发 `{requestId, sessionId, questions:[…]}`
+批次，桥仍按 `{question, options}` 解析）。云端装的是 `NoQuestions`，今天失败即拒绝，故未在
+本轮猜字段；需要真人提问时先取一份真实 payload 再改。
 
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process

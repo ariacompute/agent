@@ -11,7 +11,7 @@ use agent_browser::{BrowserCatalog, BrowserSandbox, BrowserToolHandler};
 use agent_core::context::ContextStore;
 #[cfg(feature = "web")]
 use agent_core::seams::{EgressMode, EgressPolicy};
-use agent_core::seams::{PlaybookStore, RsiConfig};
+use agent_core::seams::{PermissionPreset, PlaybookStore, RsiConfig};
 use agent_core::seams::{SeamError, SeamResult, SubagentRequest, Subagents};
 use agent_core::session::{
     ChainPersistence, SessionError, SessionEvent, SessionPersistence, SessionRecord, SessionResult,
@@ -648,6 +648,59 @@ fn harness_from_value(value: Option<String>) -> String {
         .unwrap_or_else(|| "native".to_string())
 }
 
+/// Deployment tool-permission preset (`AGENT_PERMISSION_PRESET`).
+///
+/// Which tools may run at all is deployment policy, not a per-request choice, so
+/// it is read here — the single construction point for cloud runs — and the
+/// value is also validated at boot so a typo fails the process instead of
+/// silently narrowing every turn back to `workspace_write` (ADR-0029).
+///
+/// `DSH_PERMISSION_MODE` is accepted as the dsh-scoped alias it has always been
+/// documented as; it used to be read by `DshConfig` and then overwritten by this
+/// preset, which made the documented knob a no-op.
+pub fn permission_preset_from_env() -> Result<Option<String>, String> {
+    deployment_preset_from(
+        std::env::var("AGENT_PERMISSION_PRESET").ok(),
+        &harness_from_env(),
+        std::env::var("DSH_PERMISSION_MODE").ok(),
+    )
+}
+
+/// Pure half of [`permission_preset_from_env`].
+///
+/// Precedence: `AGENT_PERMISSION_PRESET` (deployment-wide) beats
+/// `DSH_PERMISSION_MODE` (dsh only). `Ok(None)` means "keep `AgentConfig`'s
+/// default"; the returned spelling is normalised through
+/// [`PermissionPreset::as_str`] so callers compare one form.
+fn deployment_preset_from(
+    explicit: Option<String>,
+    harness: &str,
+    dsh_mode: Option<String>,
+) -> Result<Option<String>, String> {
+    let candidate = match non_blank(explicit) {
+        Some(value) => Some(value),
+        None if harness == "dsh" => non_blank(dsh_mode),
+        None => None,
+    };
+    let Some(raw) = candidate else {
+        return Ok(None);
+    };
+    match PermissionPreset::parse(&raw) {
+        Some(preset) => Ok(Some(preset.as_str().to_string())),
+        None => Err(format!(
+            "unknown permission preset `{raw}` \
+             (expected read_only|workspace_write|danger_full_access)"
+        )),
+    }
+}
+
+/// A value that is present but blank means "unset".
+fn non_blank(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// Deployment default for one run.
 ///
 /// Egress enforcement is deployment policy, so it is read from the environment
@@ -662,6 +715,14 @@ pub fn agent_config(name: &str, instructions: &str, session: &str) -> AgentConfi
         std::env::var("AGENT_EGRESS_PROXY_URL").ok(),
         std::env::var("AGENT_ALLOW_UNENFORCED_EGRESS").ok(),
     );
+    let default_preset = AgentConfig::default().permission_preset;
+    // Boot calls `permission_preset_from_env` and refuses to start on a bad
+    // spelling, so the fallback below is unreachable in the binary; narrowing to
+    // the default is the safe half if a long-lived process ever needs it.
+    let permission_preset = permission_preset_from_env()
+        .ok()
+        .flatten()
+        .unwrap_or(default_preset);
     AgentConfig {
         session: session.to_string(),
         agent_name: name.to_string(),
@@ -679,6 +740,7 @@ pub fn agent_config(name: &str, instructions: &str, session: &str) -> AgentConfi
         // channel, so tool calls are pre-approved by the deployment preset. With
         // an interactive channel a broker is injected instead (ADR-0016).
         approval_mode: "auto".into(),
+        permission_preset,
         egress_enforcement: enforcement,
         egress_network: network,
         egress_proxy_url: proxy_url,
@@ -1122,6 +1184,71 @@ mod tests {
             Some("0".into()),
         );
         assert_eq!(blank, ("proxy".into(), String::new(), String::new(), false));
+    }
+
+    #[test]
+    fn permission_preset_is_absent_unless_configured() {
+        assert_eq!(deployment_preset_from(None, "dsh", None).unwrap(), None);
+        // Blank is "unset", not an empty preset.
+        assert_eq!(
+            deployment_preset_from(Some("  ".into()), "dsh", Some("".into())).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn permission_preset_normalises_every_accepted_spelling() {
+        for (raw, expected) in [
+            ("read-only", "read_only"),
+            (" READ_ONLY ", "read_only"),
+            ("workspace-write", "workspace_write"),
+            ("write", "workspace_write"),
+            ("DANGER-FULL-ACCESS", "danger_full_access"),
+            ("full_access", "danger_full_access"),
+        ] {
+            assert_eq!(
+                deployment_preset_from(Some(raw.into()), "native", None).unwrap(),
+                Some(expected.to_string()),
+                "raw = {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_preset_beats_the_dsh_alias() {
+        assert_eq!(
+            deployment_preset_from(
+                Some("danger_full_access".into()),
+                "dsh",
+                Some("read-only".into())
+            )
+            .unwrap(),
+            Some("danger_full_access".to_string())
+        );
+        // The alias is dsh-scoped: a native run keeps `AgentConfig`'s default
+        // rather than inheriting a `DSH_`-prefixed variable.
+        assert_eq!(
+            deployment_preset_from(None, "native", Some("danger-full-access".into())).unwrap(),
+            None
+        );
+        assert_eq!(
+            deployment_preset_from(None, "dsh", Some("danger-full-access".into())).unwrap(),
+            Some("danger_full_access".to_string())
+        );
+    }
+
+    #[test]
+    fn an_unknown_permission_preset_is_an_error_naming_the_choices() {
+        let err = deployment_preset_from(Some("root".into()), "dsh", None).unwrap_err();
+        assert!(err.contains("`root`"), "{err}");
+        for expected in ["read_only", "workspace_write", "danger_full_access"] {
+            assert!(err.contains(expected), "{err} misses {expected}");
+        }
+        // An invalid explicit value is an error even when the alias is valid: it
+        // must not be silently replaced by the fallback spelling.
+        assert!(
+            deployment_preset_from(Some("wat".into()), "dsh", Some("read_only".into())).is_err()
+        );
     }
 
     /// Records the spec the backend was asked to spawn.

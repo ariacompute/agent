@@ -345,6 +345,26 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         std::env::set_var("AGENT_HARNESS", "dsh");
     }
     let harness_name = aria_agent_cloud::app::harness_from_env();
+    // Deployment tool policy, resolved once and validated here: a typo must fail
+    // the process, not silently narrow every turn back to `workspace_write`
+    // (ADR-0029). `agent_config` re-reads the same value per run.
+    let permission_preset = aria_agent_cloud::app::permission_preset_from_env()
+        .map_err(|e| format!("AGENT_PERMISSION_PRESET: {e}"))?
+        .unwrap_or_else(|| agent_core::AgentConfig::default().permission_preset);
+    tracing::info!(preset = %permission_preset, "tool-permission preset in force");
+    if permission_preset == PermissionPreset::FullAccess.as_str() {
+        if harness_name == "native" {
+            tracing::warn!(
+                "tool-permission preset `danger_full_access` on the native harness: tool \
+                 calls run in this process with the workspace-root restriction lifted"
+            );
+        } else {
+            tracing::warn!(
+                "tool-permission preset `danger_full_access`: the harness runs tools with no \
+                 inner sandbox, so the container is the only boundary (ADR-0029)"
+            );
+        }
+    }
     // One pool registry per process, shared by two consumers: the harness factory
     // (a tenant reuses its pool) and `cancel_harness` (an A2A cancel evicts just
     // that one session's runtime, which for dsh *is* its container).
@@ -400,6 +420,12 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 "DSH_SANDBOX=0: the dsh session runs on the host; dsh's permission \
                  preset is the only boundary (ADR-0019)"
             );
+            if permission_preset == PermissionPreset::FullAccess.as_str() {
+                tracing::warn!(
+                    "the host session also has `danger_full_access`: shell tools run \
+                     directly on this machine with no inner sandbox (ADR-0029)"
+                );
+            }
         }
         // `deepseek-official` cannot replay an Anthropic `redacted_thinking`
         // block (second turn => UNSUPPORTED_CONTENT). With
@@ -499,8 +525,15 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             let pool = registry.entry(tenant.clone()).or_insert_with(|| {
                 let preset = PermissionPreset::parse(&cfg.permission_preset)
                     .unwrap_or(PermissionPreset::WorkspaceWrite);
-                let approvals: Arc<dyn ApprovalBroker> = match cfg.approval_mode.as_str() {
-                    "auto" => Arc::new(AutoAllow),
+                // `approval_mode = "auto"` pre-approves what the *deployment*
+                // allows. dsh asks before escalating a mutating call; under
+                // `workspace_write` no inner backend exists, so that request is
+                // literally "may I run unconfined?" — and only a deployment that
+                // chose `danger_full_access` has said yes (ADR-0029). A2A tasks
+                // still reach a human through `RoutingBridge` + `PausingHitl`.
+                let approvals: Arc<dyn ApprovalBroker> = match (cfg.approval_mode.as_str(), preset)
+                {
+                    ("auto", PermissionPreset::FullAccess) => Arc::new(AutoAllow),
                     _ => Arc::new(DenyAll),
                 };
                 let fallback = Arc::new(SeamApprovalBridge::new(
@@ -523,6 +556,10 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                     &cfg.session,
                     &dsh_model,
                 )
+                // Records (and validates) the preset the deployment asked for.
+                // dsh 0.2.x composes the session's own mode and ignores this in
+                // `initialize` / `session/prompt`, so what actually decides is
+                // the approval broker above — keep both in step (ADR-0029).
                 .with_permission_mode(dsh_permission_mode(preset));
                 if let Some(bin) = &bin {
                     dsh = dsh.with_bin(bin.clone());

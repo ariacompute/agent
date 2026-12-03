@@ -363,26 +363,14 @@ impl ServerRequestHandler for PausingHitl {
     async fn handle(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         match method {
             METHOD_APPROVAL_REQUEST => {
-                let tool = params.get("tool").and_then(Value::as_str).ok_or_else(|| {
-                    (
-                        CODE_INVALID_PARAMS,
-                        "approval request without `tool`".to_string(),
-                    )
-                })?;
-                let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-                let session = params
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&self.context_id)
-                    .to_string();
-                let request =
-                    ApprovalRequest::new(tool, session, arguments).with_preset(self.preset);
+                // One wire shape for both bridges: dsh sends `toolName` (camelCase)
+                // and expects `{"outcome": …}`, not `{"decision": …}`.
+                let call = aria_agent_dsh::approval::approval_params(params)?;
+                let session = call.session.unwrap_or_else(|| self.context_id.clone());
+                let request = ApprovalRequest::new(call.tool, session, call.arguments)
+                    .with_preset(self.preset);
                 let decision = self.decide(&request).await;
-                Ok(if decision.is_allowed() {
-                    json!({"decision": "allow"})
-                } else {
-                    json!({"decision": "deny", "reason": decision.reason()})
-                })
+                aria_agent_dsh::approval::approval_result(&decision)
             }
             METHOD_USER_QUESTION => {
                 let question = params
