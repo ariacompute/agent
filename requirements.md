@@ -54,7 +54,7 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
 * **Context memory**: Postgres + pgvector (`context_fragments`,
   `vector(256)`, HNSW cosine index), sharded per principal, hybrid
   vector + keyword recall. pgvector missing ⇒ startup fails (ADR-0010).
-* **Default agent.** `ensure_schema` seeds `id: agent-demo` /
+* **Default agent.** `ensure_schema` seeds `id: agent-dsh` /
   `name: Agent Demo` (admin-owned) so a fresh deployment is usable immediately.
 
 ## 3. Agent SDKs
@@ -556,9 +556,12 @@ Tracked in `docs/followups/`:
   **re-check every hop**, and a refused hop hands the model both the reason and
   the refused URL. Registering the family does **not** open egress: every fetch
   also passes the governed egress policy (ADR-0025), and `web_search` stays
-  `Unavailable` until `ARIA_WEB_SEARCH_URL` is set. That endpoint must itself be
-  **publicly reachable**: `web_search` applies the same public-target gate to it,
-  and it does not bypass the egress allowlist.
+  `Unavailable` only when `ARIA_WEB_SEARCH_URL` is empty; the shipped `.env`
+  sets it to the public keyless Scaff Search endpoint. The provider accepts
+  either a top-level `{title,url,snippet}` array or the same array under
+  `results`. That endpoint must itself be **publicly reachable**: `web_search`
+  applies the same public-target gate to it, and it does not bypass the egress
+  allowlist.
 * **Operators: the outbound gate ignores `HTTP(S)_PROXY`.** Both the `web`
   provider and A2A push call `no_proxy()`, because a proxy would resolve the
   target name itself and move it past the gate. A deployment behind an egress
@@ -653,3 +656,32 @@ built from apt + PyPI, the thinking filter trusts only the compiled-in
   missing images, `docker save` arguments, checksum rejection, `--no-index`,
   venv install, ELF extraction, CLI parsing and the Dockerfile offline guards.
   CI runs it in the `sdk` job.
+
+## 14. Local production deployment (compose)
+
+The committed compose file is the production example, not just a dev scaffold:
+
+* The thinking filter binds `0.0.0.0:8787` inside the cloud container and is
+  published as `8787:8787`; a sandboxed harness on the default bridge dials
+  `http://172.17.0.1:8787`. `DSH_THINKING_FILTER_URL` must be explicit and not
+  loopback when `DSH_SANDBOX=1` + `DSH_THINKING_FILTER=enable` — boot fails
+  otherwise (`thinking_filter_base`).
+* The RSI skill catalog is the host directory `~/.ariacompute/skills`, bind
+  mounted at `/app/.aria/skills` and pinned by `AGENT_RSI_SKILLS_DIR`. The host
+  directory must be owned by uid 10001 (the container's `aria` user), so skills
+  survive container and image rebuilds. The encrypted credential store uses
+  the `credentials` named volume at `/app/.aria/credentials` and needs a real
+  `AGENT_CREDENTIAL_MASTER_KEY` (no plaintext fallback).
+* The deployment `.env` uses `AGENT_EGRESS_MODE=denylist` (web tools registered),
+  `A2A_DEFAULT_AGENT=agent-dsh`, `A2A_PUBLIC_URL=http://localhost:3000`, and a
+  `DOCKER_GID` matching `stat -c '%g' /var/run/docker.sock`. This matches the
+  seeded agent id, so bare `/a2a` and the well-known card resolve on a fresh
+  deployment; pointing the env at an unknown id would still answer
+  `agent_not_found`. `ARIA_WEB_SEARCH_URL` defaults to the public keyless Scaff
+  Search endpoint, so `web_search` and `web_fetch` both work; an empty value
+  disables search. Template `AGENT_CLOUD_API_KEY` / `POSTGRES_PASSWORD` are
+  still placeholders and must be replaced before the service is exposed.
+* With no `egress_policies` row, `GET /v1/governance/egress-policy` reports the
+  virtual revision-1 `deny_all`; agent assembly still uses the env-derived
+  policy. Both READMEs document the host-directory, build and verification
+  steps, and `.env.example` mirrors the non-secret values.

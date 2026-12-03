@@ -1642,6 +1642,50 @@ API note: dropping the two enum variants, `is_playwright()` and the
 `playwright_based` field is a breaking change for downstream code that matched
 them; the four remaining engines keep their names, images and env overrides.
 
+## M49 — 本机生产化 compose 部署配置
+
+- `.env` 填好沙箱过滤器（`0.0.0.0:8787` / `http://172.17.0.1:8787`）、`DOCKER_GID=108`、
+  `AGENT_EGRESS_MODE=denylist`、凭据目录与主密钥、`A2A_DEFAULT_AGENT=agent-dsh` /
+  `A2A_PUBLIC_URL=http://localhost:3000`、`AGENT_RSI_SKILLS_DIR=/app/.aria/skills` 与
+  `ARIA_WEB_SEARCH_URL="https://search.scaff.dev/api/search?q={query}&num={limit}"`
+  （公网免密钥，`web_search` 可用；留空即关闭）。`.env.example` 同步了全部非密钥取值，
+  密钥保持占位符。
+- `HttpWeb::search` 同时接受顶层 `{title,url,snippet}` 数组与 `{"results":[...]}`
+  包装（Scaff 的默认格式）；`web.rs` 补了两种正常形状，以及非 JSON、缺 `results`、
+  `results` 非数组、hit 缺字段的异常用例。
+- `Dockerfile` 预建并 chown `/app/.aria/skills` 与 `/app/.aria/credentials`；
+  `docker-compose.yml` 增加 `~/.ariacompute/skills:/app/.aria/skills` 宿主挂卷、
+  `credentials:/app/.aria/credentials` 命名卷和 `8787:8787` 发布。宿主目录用 root 容器
+  chown 到 `10001:10001`，先前误用的 `./.aria/skills` 已移除。
+- `README.md` / `README_cn.md` 的部署章节新增生产化步骤（宿主目录准备、`.env` 取值、
+  构建、验证与 egress 虚拟基线说明）；`requirements.md` 追加 §14 记录契约。随后按用户
+  要求把 `A2A_DEFAULT_AGENT` 从 `agent` 改为 `agent-dsh`，并把 `ensure_schema` 的预置
+  id 从 `agent-demo` 一并改为 `agent-dsh`（显示名仍为 `Agent Demo`），两份 README、
+  `requirements.md` 与 `AGENTS.md` 规则 10 已同步。
+
+Verified: `docker compose config --quiet` 通过且插值正确；`docker build ... -t
+ariacompute/agent-cloud .` 曾退出码 0，镜像内 `aria` 属于 GID 108 的 `docker` 组、
+两个目录 owner 为 `10001:10001`；`docker compose up -d` 后 cloud / postgres healthy，
+日志出现 `thinking filter proxy enabled` 与 `a2a: default agent agent="agent-dsh"`；
+`/healthz` 200，`/v1/governance/status` 为 `credentials_configured: true`，A2A 卡片
+URL 为 `http://localhost:3000/a2a`；容器内写入的 skills 探针在宿主可见且容器重启后仍在；
+`select count(*) from egress_policies` 为 0（env 策略生效）；`cargo test -p
+agent-tests --test conventions` **21 passed / 0 failed**。
+
+`agent-dsh` 的最终收敛：`.env` / `.env.example`、两份 README、`requirements.md` §14、
+`AGENTS.md` 规则 10 与 `store/pg.rs` 的 seed 均为 `agent-dsh`；库内原有 `agent-demo`
+以事务改名，相关 `runs` / `agent_sessions` / `a2a_tasks` 的 `agent_id` 同步更新（实际均
+0 行），库里只剩 `agent-dsh|Agent Demo`。`GET /v1/agents/agent-dsh` 200，
+`GET /v1/agents/agent-demo` 404；`/.well-known/agent-card.json` 返回
+`url: http://localhost:3000/a2a`。`nginx` 的 compose 健康状态一度显示 unhealthy，
+但 `http://localhost/healthz` 与卡片路由实测均为 200。
+
+本次全量 `docker build` 在 pip 下载 `files.pythonhosted.org` 时超时失败（PyPI 网络抖动），
+不是代码错误；Rust builder 阶段已成功产出含 `agent-dsh` seed 的二进制（镜像层
+`a4106631...`）。该二进制被提取并覆盖进原有可用镜像，commit 为
+`ariacompute/agent-cloud:latest`（`b2ffb8e5eadd`），随后 `--force-recreate cloud`
+使新 env 与二进制同时生效。未做一次干净的端到端全量重建。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

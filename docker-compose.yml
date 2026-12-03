@@ -148,11 +148,17 @@ services:
     # line out (and the `DOCKER_GID` build arg is then unused).
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      # RSI-promoted skills live on the host so they survive container/image rebuilds.
+      - ~/.ariacompute/skills:/app/.aria/skills
+      # Encrypted credential store (owner must be uid 10001 inside the image).
+      - credentials:/app/.aria/credentials
       # Private-CA gateway: uncomment together with DSH_CA_CERT above.
       # - ./certs/intranet-ca.pem:/etc/aria/ca.pem:ro
     # Direct access to the cloud API (debug / when nginx is not needed).
     ports:
       - "${CLOUD_PORT:-3000}:3000"
+      # Container-reachable thinking filter (sandbox dials 172.17.0.1:8787).
+      - "8787:8787"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:3000/healthz || exit 1"]
       interval: 5s
@@ -180,3 +186,4 @@ services:
 
 volumes:
   pgdata:
+  credentials:

@@ -321,7 +321,7 @@ WORKDIR /app
 COPY --from=builder /usr/local/bin/aria-agent /usr/local/bin/aria-agent
 
 # The harness writes one home per session; the non-root user must own it.
-RUN mkdir -p /app/.aria/dsh && chown -R aria:aria /app/.aria
+RUN mkdir -p /app/.aria/dsh /app/.aria/skills /app/.aria/credentials && chown -R aria:aria /app/.aria
 
 # Context memory is Postgres-backed (`context_fragments`, pgvector) — no local
 # volume is mounted any more.

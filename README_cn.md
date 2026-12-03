@@ -271,7 +271,7 @@ cp .env.example .env
 | `A2A_PUBLIC_URL` | _(空)_ → `http://127.0.0.1:<port>` | 卡里公布的源站（`url = {A2A_PUBLIC_URL}/a2a`）。卡无法从被代理的请求推断外部地址，所以真实部署必须设；回落 loopback 时启动会打 warn。 |
 | `A2A_CARDS_FILE` | _(空)_ | JSON 文件，覆盖卡的 `description` 与 `skills`（camelCase）。不配置时卡写 `"{name} (A2A agent)"` 并只提供一条中性的 `chat` 技能。文件格式错误会**启动失败**。 |
 | `A2A_PUSH_ALLOW_HOSTS` | _(空)_ → 仅公网目标 | 逗号分隔的 push 目标放行名单，仅用于**非公网**地址：`host`（任意端口）或 `host:port`（IPv6 可写 `::1` 或 `[::1]`）。留空即拒绝 loopback / 私网 / link-local / 云元数据目标，注册时判一次、每次 POST 前再判一次——后一次还会解析域名，指向这些地址的公共域名同样被拒。只有确实要往内网推的部署才填；非空启动会打 warn。 |
-| `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title","url","snippet"}` 的 JSON 数组。不配置时 `web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。 |
+| `ARIA_WEB_SEARCH_URL` | `https://search.scaff.dev/api/search?q={query}&num={limit}` | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title","url","snippet"}` 的 JSON 数组，或把同样的数组放在顶层 `results` 键下（Scaff 即此格式）。留空则 `web_search` 不可用，`web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。 |
 | `RUST_LOG` | `info` | Rust 日志级别：`error` \| `warn` \| `info` \| `debug` \| `trace`。 |
 | `CLOUD_PORT` | `3000` | 对 `cloud` 服务**直连**暴露的主机端口（容器内始终监听 3000）。 |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | sandbox 使用的 Docker Engine API 端点（DooD）。可改为远程 / DinD 守护进程。 |
@@ -400,7 +400,74 @@ BASE_URL=http://localhost:3000 bash scripts/test-api.sh
 转发到上游，因此结果反映真实后端健康状态。`cloud` 的 compose 健康检查执行
 `curl -fsS http://localhost:3000/healthz`，`nginx` 仅在 `cloud` 健康后才启动。
 
-### 4. 上下文存储（PostgreSQL + pgvector）
+### 4. 生产环境部署
+
+在 `.env` 中设置以下取值（真实密钥不要写进 `.env.example`）：
+
+```dotenv
+AGENT_CLOUD_API_KEY=<强随机 API 密钥>
+POSTGRES_PASSWORD=<强随机密码>
+AGENT_EGRESS_MODE=denylist
+AGENT_CREDENTIALS_DIR=/app/.aria/credentials
+AGENT_CREDENTIAL_MASTER_KEY=<强随机口令>
+AGENT_RSI_SKILLS_DIR=/app/.aria/skills
+A2A_DEFAULT_AGENT=agent-dsh
+A2A_PUBLIC_URL=http://localhost:3000
+ARIA_WEB_SEARCH_URL="https://search.scaff.dev/api/search?q={query}&num={limit}"
+DSH_THINKING_FILTER_BIND=0.0.0.0:8787
+DSH_THINKING_FILTER_URL=http://172.17.0.1:8787
+DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+```
+
+`A2A_DEFAULT_AGENT=agent-dsh` 把裸 `/a2a` 指向已预置的 `agent-dsh` 智能体。
+id 不存在时这两条路由仍返回 `agent_not_found`，按智能体 id 访问的
+`/v1/agents/{id}/a2a` 不受影响。
+
+`ARIA_WEB_SEARCH_URL` 使用公网免密钥的 Scaff Search 端点，`web_fetch` 与
+`web_search` 均可用；留空则只保留 `web_fetch`。对外暴露服务前请把上面两处占位值
+（`AGENT_CLOUD_API_KEY` 与 `POSTGRES_PASSWORD`）换成真实值。
+
+compose 文件已包含对应挂载与端口：`~/.ariacompute/skills:/app/.aria/skills`、
+`credentials:/app/.aria/credentials` 和 `8787:8787`。先准备宿主技能目录（属主
+`10001:10001`），沙箱镜像若本地没有先构建一次（cloud 从不自动拉取），然后构建并
+启动 cloud 镜像：
+
+```bash
+# 1) 准备宿主技能目录：容器内 aria 用户的 uid/gid 为 10001，必须拥有该目录
+mkdir -p ~/.ariacompute/skills
+docker run --rm -v "$HOME/.ariacompute/skills:/skills" alpine:3.21 chown 10001:10001 /skills
+
+# 2) 沙箱镜像：cloud 从不自动拉取，本地没有时先构建一次
+just sandbox-image
+
+# 3) 构建 cloud 镜像：BUILD_PROXY 可留空；DOCKER_GID 必须等于宿主机 docker.sock 的属组
+docker build \
+  --network=host \
+  --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
+  --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
+  -f Dockerfile -t ariacompute/agent-cloud .
+
+# 4) 启动 postgres / cloud / nginx
+docker compose up -d
+```
+
+验证：
+
+```bash
+curl -fsS http://localhost:3000/healthz
+curl -fsS -H "Authorization: Bearer <AGENT_CLOUD_API_KEY>" \
+  http://localhost:3000/v1/governance/status  # credentials_configured: true
+curl -fsS http://localhost:3000/.well-known/agent-card.json  # url = http://localhost:3000/a2a
+docker compose exec -T cloud sh -c 'touch /app/.aria/skills/.probe'
+ls -l ~/.ariacompute/skills/.probe  # 宿主可见，容器重启后仍在
+docker compose exec -T cloud rm -f /app/.aria/skills/.probe
+```
+
+`GET /v1/governance/egress-policy` 在没有存储行时返回 revision 1 的虚拟 `deny_all`，
+这不是 env 失效：此时 agent 组装使用的是 `AGENT_EGRESS_MODE=denylist`。可用
+`select count(*) from egress_policies` 返回 `0` 来确认。
+
+### 5. 上下文存储（PostgreSQL + pgvector）
 
 对话/长期上下文保存在 Postgres 的 `context_fragments` 表（`vector(256)` +
 HNSW 余弦索引），按 `principal_id` 分片。compose 使用
@@ -410,7 +477,7 @@ HNSW 余弦索引），按 `principal_id` 分片。compose 使用
 
 SDK 的 `local` 后端通过 `aria-memo` CLI 在端侧保留 aria memo（SQLite）副本，不受此约束。
 
-### 5. 通过 Docker socket 的 sandbox
+### 6. 通过 Docker socket 的 sandbox
 
 当 agent 调用需要隔离的工具时，云端服务通过 Docker **Engine API**（默认的
 `docker` sandbox provider）拉起一个短生命周期容器来执行。该方式对齐 playground：
@@ -462,13 +529,13 @@ echo "DOCKER_GID set to $DOCKER_GID"
 （`--cpus` / `--memory`），可能需要按你部署的 Cube 运行时调整。取值非法时会回退
 默认值并记录告警，因此服务总能正常启动。
 
-### 6. 数据卷
+### 7. 数据卷
 
 | 卷 | 存储后端 | 用途 |
 |----|----------|------|
 | `pgdata` | Postgres（pgvector） | `agents` / `runs` 元数据 **与** `context_fragments`（上下文记忆）。 |
 
-### 7. 内网 / 气隙部署
+### 8. 内网 / 气隙部署
 
 内网部署不需要改代码，但有三处默认值假设你能访问公网：沙箱镜像从 apt + PyPI
 构建、思考过滤器只信任 `webpki-roots`、出网默认 `deny_all`。
@@ -788,7 +855,7 @@ async for event in streamed.events:
 
 ### 默认智能体
 
-`ensure_schema` 会预置一个默认智能体 —— `id: agent-demo`、
+`ensure_schema` 会预置一个默认智能体 —— `id: agent-dsh`、
 `name: Agent Demo` —— 让全新部署（以及 Aria Playground）开箱即可运行。
 已用旧默认值（`playground-demo`）预置过的部署，会在下次启动时被就地重命名。
 用 `GET /v1/agents` 可列出当前密钥可见的智能体（管理员看到全部，租户只看自己

@@ -21,7 +21,8 @@
 //! With `--features web` the [`HttpWeb`] provider is available: it fetches text
 //! bodies through `reqwest` and answers `web_search` only when a search endpoint
 //! is configured through `ARIA_WEB_SEARCH_URL` (a URL template containing
-//! `{query}` / `{limit}` that returns a JSON array of `{title,url,snippet}`).
+//! `{query}` / `{limit}` that returns either a JSON array of `{title,url,snippet}`
+//! or an object with such an array under `results`).
 
 use crate::{arg_str, arg_usize, family_handler, Family};
 use agent_core::seams::{EgressDecision, EgressSeam, SeamError, WebSeam};
@@ -160,8 +161,9 @@ family_handler!(WebToolHandler);
 /// Deliberately narrow: it only speaks plain HTTP(S), refuses non-public targets
 /// twice (on the spelling and on what the name resolves to), re-checks every
 /// redirect hop against the same gate, caps body size, and returns `Unavailable`
-/// for `web_search` when no search endpoint is configured — the deployment must
-/// opt in explicitly, there is no "search the internet for me" default.
+/// for `web_search` when no search endpoint is configured — the binary has no
+/// built-in search provider, but the shipped `.env` opts into a public keyless
+/// endpoint.
 #[cfg(feature = "web")]
 mod http_web {
     use super::*;
@@ -311,6 +313,36 @@ mod http_web {
         out
     }
 
+    /// Accept both the original top-level array and the common `{results:[...]}`
+    /// envelope used by keyless public search APIs (the shipped Scaff default).
+    fn parse_search_hits(body: &str) -> SeamResult<Vec<WebResult>> {
+        let value: serde_json::Value = serde_json::from_str(body)
+            .map_err(|e| SeamError::Invalid(format!("search response is not JSON: {e}")))?;
+        let hits = match value {
+            serde_json::Value::Array(hits) => hits,
+            serde_json::Value::Object(mut object) => match object.remove("results") {
+                Some(serde_json::Value::Array(hits)) => hits,
+                _ => {
+                    return Err(SeamError::Invalid(
+                        "search response must be an array or an object with a `results` array"
+                            .into(),
+                    ))
+                }
+            },
+            _ => {
+                return Err(SeamError::Invalid(
+                    "search response must be an array or an object with a `results` array".into(),
+                ))
+            }
+        };
+        hits.into_iter()
+            .map(|hit| {
+                serde_json::from_value(hit)
+                    .map_err(|e| SeamError::Invalid(format!("invalid search hit: {e}")))
+            })
+            .collect()
+    }
+
     /// HTTP provider used when the `web` feature is enabled.
     pub struct HttpWeb {
         client: reqwest::Client,
@@ -429,8 +461,7 @@ mod http_web {
                 )));
             }
             let body = self.read_capped(resp, &url).await?;
-            let hits: Vec<WebResult> = serde_json::from_str(&body)
-                .map_err(|e| SeamError::Invalid(format!("search response is not JSON: {e}")))?;
+            let hits = parse_search_hits(&body)?;
             Ok(hits.into_iter().take(limit.max(1)).collect())
         }
 
@@ -510,6 +541,34 @@ mod http_web {
             .expect("template with placeholder");
             assert_eq!(url, "https://search.example.com/q?q=rust%20async&n=3");
             assert!(search_url("https://search.example.com/q", "x", 3).is_none());
+        }
+
+        #[test]
+        fn search_accepts_arrays_and_results_envelopes() {
+            let array = r#"[{"title":"a","url":"https://a.example","snippet":"s1"}]"#;
+            let hits = parse_search_hits(array).expect("top-level array");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].title, "a");
+
+            let wrapped = r#"{"query":"q","results":[{"title":"b","url":"https://b.example","snippet":"s2"}]}"#;
+            let hits = parse_search_hits(wrapped).expect("results envelope");
+            assert_eq!(hits[0].url, "https://b.example");
+            assert_eq!(hits[0].snippet, "s2");
+        }
+
+        #[test]
+        fn search_rejects_unusable_response_shapes() {
+            for body in [
+                "not json",
+                r#"{"query":"q"}"#,
+                r#"{"results":{}}"#,
+                r#"[{"title":"x"}]"#,
+            ] {
+                assert!(
+                    matches!(parse_search_hits(body), Err(SeamError::Invalid(_))),
+                    "{body}"
+                );
+            }
         }
 
         #[tokio::test]
@@ -769,6 +828,38 @@ mod http_web {
             let hits = web.search("rust async", 1).await.unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].title, "a");
+        }
+
+        #[tokio::test]
+        async fn search_renders_a_results_wrapped_response() {
+            let base = stub_server(1, |_| {
+                http_response(
+                    "200 OK\r\nContent-Type: application/json",
+                    br#"{"query":"rust async","count":1,"results":[
+                         {"title":"wrapped","url":"https://wrapped.example","snippet":"s3"}]}"#,
+                )
+            })
+            .await;
+            let web = HttpWeb::for_tests(Some(format!("{base}/search?q={{query}}&num={{limit}}")));
+            let hits = web.search("rust async", 3).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].title, "wrapped");
+            assert_eq!(hits[0].url, "https://wrapped.example");
+            assert_eq!(hits[0].snippet, "s3");
+        }
+
+        #[tokio::test]
+        async fn search_reports_a_wrapper_without_results() {
+            let base = stub_server(1, |_| {
+                http_response(
+                    "200 OK\r\nContent-Type: application/json",
+                    br#"{"query":"q","error":"rate limited"}"#,
+                )
+            })
+            .await;
+            let web = HttpWeb::for_tests(Some(format!("{base}/search?q={{query}}")));
+            let error = web.search("q", 1).await.unwrap_err();
+            assert!(matches!(error, SeamError::Invalid(_)), "{error:?}");
         }
 
         #[tokio::test]

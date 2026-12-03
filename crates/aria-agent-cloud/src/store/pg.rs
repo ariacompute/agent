@@ -743,18 +743,18 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     ] {
         pool.execute(stmt).await?;
     }
-    // Seed the default playground agent. Both statements are idempotent: the
-    // UPDATE renames the legacy seed (`playground-demo`) in place and is
-    // skipped once `agent-demo` exists; the INSERT re-creates a missing one.
+    // Seed the default agent. Both statements are idempotent: the UPDATE
+    // renames the legacy seed (`playground-demo`) in place and is skipped once
+    // `agent-dsh` exists; the INSERT re-creates a missing one.
     pool.execute(
-        "UPDATE agents SET id = 'agent-demo', name = 'Agent Demo' \
+        "UPDATE agents SET id = 'agent-dsh', name = 'Agent Demo' \
          WHERE id = 'playground-demo' \
-           AND NOT EXISTS (SELECT 1 FROM agents WHERE id = 'agent-demo')",
+           AND NOT EXISTS (SELECT 1 FROM agents WHERE id = 'agent-dsh')",
     )
     .await?;
     pool.execute(
         "INSERT INTO agents (id, name, principal_id) \
-         VALUES ('agent-demo', 'Agent Demo', 'admin') \
+         VALUES ('agent-dsh', 'Agent Demo', 'admin') \
          ON CONFLICT (id) DO NOTHING",
     )
     .await?;

@@ -184,7 +184,7 @@ kept as an explicit `native` fallback (ADR-0019).
    and there is **no** trailing `data: [DONE]` sentinel. Changing this contract
    is breaking for every SDK and downstream — update `event_envelope.rs`, its
    tests, both SDKs, the READMEs and the binding examples together.
-10. **Default agent seed.** `ensure_schema` seeds `id: agent-demo` /
+10. **Default agent seed.** `ensure_schema` seeds `id: agent-dsh` /
     `name: Agent Demo` (admin-owned) and renames a legacy `playground-demo` row
     in place. Both statements are idempotent.
 11. **Downstream migrations are follow-ups, not in-repo edits.** The playground,

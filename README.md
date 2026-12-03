@@ -277,7 +277,7 @@ cp .env.example .env
 | `A2A_PUBLIC_URL` | _(empty)_ → `http://127.0.0.1:<port>` | Origin the card advertises (`url = {A2A_PUBLIC_URL}/a2a`). A card cannot be derived from a proxied request, so a real deployment must set it; the loopback fallback logs a warning at boot. |
 | `A2A_CARDS_FILE` | _(empty)_ | JSON file overriding the card's `description` and `skills` (camelCase). Without it the card says `"{name} (A2A agent)"` and offers one neutral `chat` skill. A malformed file **fails boot**. |
 | `A2A_PUSH_ALLOW_HOSTS` | _(empty)_ → public targets only | Comma-separated push targets that are **not** public, as `host` (any port) or `host:port` (IPv6 `::1` or `[::1]`). Empty refuses loopback / private / link-local / cloud-metadata targets at registration and again before every POST — the second check also resolves the name, so a public name pointing at one of those addresses is refused too. Only for a deployment that really pushes into its own network; a non-empty list is logged at boot. |
-| `ARIA_WEB_SEARCH_URL` | _(empty)_ → `web_search` unavailable | Search endpoint template containing `{query}` (and optionally `{limit}`); the query is percent-encoded. It must answer a JSON array of `{"title", "url", "snippet"}`. `web_fetch` works without it. The endpoint itself must be **publicly reachable**: `web_search` runs the same public-target gate as `web_fetch` (spelling and resolved address), and both still need the governed egress allowlist. |
+| `ARIA_WEB_SEARCH_URL` | `https://search.scaff.dev/api/search?q={query}&num={limit}` | Search endpoint template containing `{query}` (and optionally `{limit}`); the query is percent-encoded. It must answer a JSON array of `{"title", "url", "snippet"}`, or the same array under a top-level `results` key (as Scaff does). Empty disables `web_search`; `web_fetch` works without it. The endpoint itself must be **publicly reachable**: `web_search` runs the same public-target gate as `web_fetch` (spelling and resolved address), and both still need the governed egress allowlist. |
 | `RUST_LOG` | `info` | Rust log filter: `error` \| `warn` \| `info` \| `debug` \| `trace`. |
 | `CLOUD_PORT` | `3000` | Host port published for **direct** access to the `cloud` service (the container always listens on 3000). |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker Engine API endpoint for the sandbox (DooD). Override for a remote / DinD daemon. |
@@ -431,7 +431,78 @@ the answer reflects real backend health. The compose health check for `cloud`
 issues `curl -fsS http://localhost:3000/healthz`; `nginx` only starts once
 `cloud` reports healthy.
 
-### 4. Context storage (PostgreSQL + pgvector)
+### 4. Production deployment
+
+Set these in `.env` (never put the real secrets in `.env.example`):
+
+```dotenv
+AGENT_CLOUD_API_KEY=<strong random API key>
+POSTGRES_PASSWORD=<strong random password>
+AGENT_EGRESS_MODE=denylist
+AGENT_CREDENTIALS_DIR=/app/.aria/credentials
+AGENT_CREDENTIAL_MASTER_KEY=<strong random passphrase>
+AGENT_RSI_SKILLS_DIR=/app/.aria/skills
+A2A_DEFAULT_AGENT=agent-dsh
+A2A_PUBLIC_URL=http://localhost:3000
+ARIA_WEB_SEARCH_URL="https://search.scaff.dev/api/search?q={query}&num={limit}"
+DSH_THINKING_FILTER_BIND=0.0.0.0:8787
+DSH_THINKING_FILTER_URL=http://172.17.0.1:8787
+DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+```
+
+`A2A_DEFAULT_AGENT=agent-dsh` points the bare `/a2a` routes at the seeded agent
+with id `agent-dsh`. An unknown id leaves those routes answering
+`agent_not_found`; the per-agent `/v1/agents/{id}/a2a` routes still work either
+way.
+
+`ARIA_WEB_SEARCH_URL` uses the public keyless Scaff Search endpoint, so
+`web_fetch` and `web_search` are both available. Set it empty to keep only
+`web_fetch`. Replace the two placeholders above (`AGENT_CLOUD_API_KEY` and
+`POSTGRES_PASSWORD`) before exposing the service.
+
+The compose file already carries the matching mounts/ports:
+`~/.ariacompute/skills:/app/.aria/skills`, `credentials:/app/.aria/credentials`
+and `8787:8787`. Prepare the host skills directory (owned by `10001:10001`),
+build the sandbox image once if it is not present locally (the cloud never
+pulls it), then build and start the cloud image:
+
+```bash
+# 1) Prepare the host skills directory: the in-container aria user is uid/gid 10001 and must own it
+mkdir -p ~/.ariacompute/skills
+docker run --rm -v "$HOME/.ariacompute/skills:/skills" alpine:3.21 chown 10001:10001 /skills
+
+# 2) Sandbox image: the cloud never pulls it; build it once if it is missing locally
+just sandbox-image
+
+# 3) Build the cloud image: BUILD_PROXY may be left empty; DOCKER_GID must match the host docker.sock group
+docker build \
+  --network=host \
+  --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
+  --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
+  -f Dockerfile -t ariacompute/agent-cloud .
+
+# 4) Start postgres / cloud / nginx
+docker compose up -d
+```
+
+Verify:
+
+```bash
+curl -fsS http://localhost:3000/healthz
+curl -fsS -H "Authorization: Bearer <AGENT_CLOUD_API_KEY>" \
+  http://localhost:3000/v1/governance/status  # credentials_configured: true
+curl -fsS http://localhost:3000/.well-known/agent-card.json  # url = http://localhost:3000/a2a
+docker compose exec -T cloud sh -c 'touch /app/.aria/skills/.probe'
+ls -l ~/.ariacompute/skills/.probe  # visible on the host; survives container restarts
+docker compose exec -T cloud rm -f /app/.aria/skills/.probe
+```
+
+`GET /v1/governance/egress-policy` reports the virtual `deny_all` at revision 1
+while no policy row exists. That is the "no stored row" baseline, not the
+effective env policy: agent assembly uses `AGENT_EGRESS_MODE=denylist` in that
+case. Confirm with `select count(*) from egress_policies` returning `0`.
+
+### 5. Context storage (PostgreSQL + pgvector)
 
 Conversational / long-term context lives in Postgres (`context_fragments`,
 `vector(256)` with an HNSW cosine index), sharded per `principal_id`. The compose
@@ -442,7 +513,7 @@ extension is unavailable (no silent keyword-only fallback).
 The SDKs' `local` memory backend keeps an aria memo (SQLite) copy on the device
 (through the `aria-memo` CLI) and is not affected by this requirement.
 
-### 5. Sandbox via the Docker socket
+### 6. Sandbox via the Docker socket
 
 When an agent invokes a tool that needs isolation, the cloud service spawns a
 short-lived container through the Docker **Engine API** (the default
@@ -501,13 +572,13 @@ runs under the `kata` runtime. The **Cube** provider maps them to best-effort
 deployed Cube runtime. Invalid values fall back to the defaults and log a
 warning, so the service always boots.
 
-### 6. Volumes
+### 7. Volumes
 
 | Volume | Backed by | Purpose |
 |--------|-----------|---------|
 | `pgdata` | Postgres (pgvector) | `agents` / `runs` metadata **and** `context_fragments` (context memory). |
 
-### 7. Intranet / air-gapped deployment
+### 8. Intranet / air-gapped deployment
 
 An intranet deployment needs no code changes, but three defaults assume public
 connectivity: the sandbox image is built from apt + PyPI, the thinking filter
@@ -873,7 +944,7 @@ async for event in streamed.events:
 
 ### Default agent
 
-`ensure_schema` seeds a default agent — `id: agent-demo`,
+`ensure_schema` seeds a default agent — `id: agent-dsh`,
 `name: Agent Demo` — so a fresh deployment (and the Aria Playground) has
 something to run out of the box. Deployments seeded with the previous default
 (`playground-demo`) are renamed in place on the next boot. List the agents
