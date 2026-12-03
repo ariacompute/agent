@@ -1686,6 +1686,28 @@ agent-tests --test conventions` **21 passed / 0 failed**。
 `ariacompute/agent-cloud:latest`（`b2ffb8e5eadd`），随后 `--force-recreate cloud`
 使新 env 与二进制同时生效。未做一次干净的端到端全量重建。
 
+## M50 — A2A 卡片名称与描述跟随默认 agent
+
+`A2A_DEFAULT_AGENT=agent-dsh` 之前对外发布的是 `Agent Demo`，因为卡片取的是预置
+agent 行的显示名。现在 `ensure_schema` 把预置显示名改为 `Agent DSH`，并新增一条
+幂等 UPDATE，把旧库里仍为 `Agent Demo` 的 `agent-dsh` 行收敛为 `Agent DSH`；运维
+通过 API 自定义过的名称不受影响。卡片名称仍取 `A2A_DEFAULT_AGENT` 选中 agent 的
+显示名，描述仍由 `build_card` 自动拼成 `{name} (A2A agent)`，因此
+`/.well-known/agent-card.json` 返回 `Agent DSH` / `Agent DSH (A2A agent)`。
+
+`store/pg.rs` 增加 DB-gated 用例：先把 seed 行写回 `Agent Demo`，再跑
+`ensure_schema`，断言收敛为 `Agent DSH`。`AGENTS.md` 规则 10、`requirements.md`
+§2、两份 README 的 Default agent 段、`.env` / `.env.example` 的 A2A 注释与
+`releasenotes_emoji.md` 已同步。
+
+Verified: `cargo fmt --all -- --check`、`cargo clippy -p aria-agent-cloud
+--all-targets -- -D warnings`、`cargo test --workspace` 全绿（aria-agent-cloud lib
+337 passed；conventions 21 passed）；新增 DB 用例连接本地 compose Postgres
+**1 passed**，库内为 `agent-dsh|Agent DSH`，运行中的
+`GET /.well-known/agent-card.json` 返回
+`name: Agent DSH`、`description: Agent DSH (A2A agent)`、`url:
+http://localhost:3000/a2a`。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

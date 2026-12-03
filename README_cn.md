@@ -426,8 +426,9 @@ DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 ```
 
 `A2A_DEFAULT_AGENT=agent-dsh` 把裸 `/a2a` 指向已预置的 `agent-dsh` 智能体。
-id 不存在时这两条路由仍返回 `agent_not_found`，按智能体 id 访问的
-`/v1/agents/{id}/a2a` 不受影响。
+well-known 卡片取该智能体的显示名与 `{name} (A2A agent)` 描述，因此预置值对外
+发布为 `Agent DSH` / `Agent DSH (A2A agent)`。id 不存在时这两条路由仍返回
+`agent_not_found`，按智能体 id 访问的 `/v1/agents/{id}/a2a` 不受影响。
 
 `ARIA_WEB_SEARCH_URL` 使用公网免密钥的 Scaff Search 端点，`web_fetch` 与
 `web_search` 均可用；留空则只保留 `web_fetch`。对外暴露服务前请把上面两处占位值
@@ -863,11 +864,15 @@ async for event in streamed.events:
 ### 默认智能体
 
 `ensure_schema` 会预置一个默认智能体 —— `id: agent-dsh`、
-`name: Agent Demo` —— 让全新部署（以及 Aria Playground）开箱即可运行。
-已用旧默认值（`playground-demo`）预置过的部署，会在下次启动时被就地重命名。
-用 `GET /v1/agents` 可列出当前密钥可见的智能体（管理员看到全部，租户只看自己
-的）。SDK 引用不存在的智能体 **名称** 时，会在首次创建会话时自动建号；显式传入
-不存在的 `agent_id` 仍返回 404，不会静默新建。
+`name: Agent DSH` —— 让全新部署（以及 Aria Playground）开箱即可运行。
+已用旧默认值（`playground-demo`）预置过的部署，会在下次启动时被就地重命名；
+既有 `agent-dsh` 行如果仍叫 `Agent Demo`，也会被收敛为 `Agent DSH`。
+公开的 A2A 卡片跟随 `A2A_DEFAULT_AGENT` 选中的智能体：`name` 取该智能体的
+显示名，description 自动拼成 `{name} (A2A agent)`，因此预置默认值对外发布为
+`Agent DSH` / `Agent DSH (A2A agent)`。用 `GET /v1/agents` 可列出当前密钥
+可见的智能体（管理员看到全部，租户只看自己的）。SDK 引用不存在的智能体
+**名称** 时，会在首次创建会话时自动建号；显式传入不存在的 `agent_id` 仍
+返回 404，不会静默新建。
 
 <div align="right">
 

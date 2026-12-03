@@ -104,7 +104,8 @@ DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 ```
 
 - `A2A_DEFAULT_AGENT=agent-dsh` 指向 `ensure_schema` 预置的 `agent-dsh`（显示名
-  `Agent Demo`）。id 不存在时裸 `/a2a` 与 well-known 卡片返回 `agent_not_found`；
+  `Agent DSH`；卡片 `name` 与 `description` 取该显示名，分别为 `Agent DSH` 与
+  `Agent DSH (A2A agent)`）。id 不存在时裸 `/a2a` 与 well-known 卡片返回 `agent_not_found`；
   `/v1/agents/{id}/a2a` 不受影响。
 - `ARIA_WEB_SEARCH_URL` 使用公网免密钥的 Scaff Search，因此 `web_fetch` 与 `web_search`
   都可用；留空则只保留 `web_fetch`。该端点仍要过公网闸门与出网策略，且不走代理。

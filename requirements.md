@@ -55,7 +55,10 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   `vector(256)`, HNSW cosine index), sharded per principal, hybrid
   vector + keyword recall. pgvector missing ⇒ startup fails (ADR-0010).
 * **Default agent.** `ensure_schema` seeds `id: agent-dsh` /
-  `name: Agent Demo` (admin-owned) so a fresh deployment is usable immediately.
+  `name: Agent DSH` (admin-owned) so a fresh deployment is usable immediately;
+  rows seeded as `Agent Demo` converge in place, and the A2A card's name and
+  description follow the display name of the agent selected by
+  `A2A_DEFAULT_AGENT`.
 
 ## 3. Agent SDKs
 * **JS**: `sdk/js` → npm `@ariacompute/agent`. Mirrors `@openai/agents`:

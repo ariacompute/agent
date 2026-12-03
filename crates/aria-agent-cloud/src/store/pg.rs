@@ -743,19 +743,26 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     ] {
         pool.execute(stmt).await?;
     }
-    // Seed the default agent. Both statements are idempotent: the UPDATE
+    // Seed the default agent. The statements are idempotent: the first UPDATE
     // renames the legacy seed (`playground-demo`) in place and is skipped once
-    // `agent-dsh` exists; the INSERT re-creates a missing one.
+    // `agent-dsh` exists; the INSERT re-creates a missing one; the last UPDATE
+    // converges a row seeded by an older release (`agent-dsh` / `Agent Demo`)
+    // without clobbering a name an operator set through the API.
     pool.execute(
-        "UPDATE agents SET id = 'agent-dsh', name = 'Agent Demo' \
+        "UPDATE agents SET id = 'agent-dsh', name = 'Agent DSH' \
          WHERE id = 'playground-demo' \
            AND NOT EXISTS (SELECT 1 FROM agents WHERE id = 'agent-dsh')",
     )
     .await?;
     pool.execute(
         "INSERT INTO agents (id, name, principal_id) \
-         VALUES ('agent-dsh', 'Agent Demo', 'admin') \
+         VALUES ('agent-dsh', 'Agent DSH', 'admin') \
          ON CONFLICT (id) DO NOTHING",
+    )
+    .await?;
+    pool.execute(
+        "UPDATE agents SET name = 'Agent DSH' \
+         WHERE id = 'agent-dsh' AND name = 'Agent Demo'",
     )
     .await?;
     // Recursive self-improvement tables (ADR-0026). Kept in their own module so
@@ -960,5 +967,23 @@ mod tests {
 
         store.delete_session(&session.id).await.unwrap();
         store.delete_agent(&tenant, &id).await.unwrap();
+    }
+
+    /// DB-gated: the default agent must publish as `Agent DSH`, and an older
+    /// `Agent Demo` row must be converged in place so the public card follows
+    /// `A2A_DEFAULT_AGENT` without a manual rename.
+    #[tokio::test]
+    async fn the_default_agent_is_converged_to_agent_dsh() {
+        let pool = crate::pg_testkit::db_or_skip!(crate::pg_testkit::maybe_pool().await);
+        sqlx::query("UPDATE agents SET name = 'Agent Demo' WHERE id = 'agent-dsh'")
+            .execute(&pool)
+            .await
+            .expect("stage the legacy seed name");
+        ensure_schema(&pool).await.expect("schema applies");
+        let name: String = sqlx::query_scalar("SELECT name FROM agents WHERE id = 'agent-dsh'")
+            .fetch_one(&pool)
+            .await
+            .expect("seeded default agent");
+        assert_eq!(name, "Agent DSH");
     }
 }

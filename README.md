@@ -458,7 +458,9 @@ DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 ```
 
 `A2A_DEFAULT_AGENT=agent-dsh` points the bare `/a2a` routes at the seeded agent
-with id `agent-dsh`. An unknown id leaves those routes answering
+with id `agent-dsh`. The well-known card takes that agent's display name and
+`{name} (A2A agent)` description, so the seed publishes as `Agent DSH` /
+`Agent DSH (A2A agent)`. An unknown id leaves those routes answering
 `agent_not_found`; the per-agent `/v1/agents/{id}/a2a` routes still work either
 way.
 
@@ -953,13 +955,17 @@ async for event in streamed.events:
 ### Default agent
 
 `ensure_schema` seeds a default agent — `id: agent-dsh`,
-`name: Agent Demo` — so a fresh deployment (and the Aria Playground) has
+`name: Agent DSH` — so a fresh deployment (and the Aria Playground) has
 something to run out of the box. Deployments seeded with the previous default
-(`playground-demo`) are renamed in place on the next boot. List the agents
-visible to your key with `GET /v1/agents` (admins see every agent, tenants
-only their own). An SDK that references an unknown agent **name** creates that
-agent on first session creation; an explicit unknown `agent_id` still returns
-404 instead of silently minting a new one.
+(`playground-demo`) are renamed in place on the next boot, and existing
+`agent-dsh` rows still named `Agent Demo` are converged to `Agent DSH`. The
+public A2A card follows the agent selected by `A2A_DEFAULT_AGENT`: its `name`
+is that agent's display name and its description is `{name} (A2A agent)`, so
+the seeded default publishes as `Agent DSH` / `Agent DSH (A2A agent)`. List the
+agents visible to your key with `GET /v1/agents` (admins see every agent,
+tenants only their own). An SDK that references an unknown agent **name**
+creates that agent on first session creation; an explicit unknown `agent_id`
+still returns 404 instead of silently minting a new one.
 
 <div align="right">
 
