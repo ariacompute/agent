@@ -359,17 +359,19 @@ you need to pin a platform.
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
+  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .
 docker compose up
 ```
 
-**Method B — one-shot compose build + run:**
+**Method B — compose build + run:**
 
 ```bash
 export BUILD_PROXY=http://127.0.0.1:7897  # optional; unset = direct internet
 export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
-docker compose up --build
+docker compose build --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple cloud
+docker compose up
 ```
 
 Build-time args (all optional):
@@ -379,7 +381,12 @@ Build-time args (all optional):
 | `BUILD_PROXY` | _(empty)_ | HTTP(S) proxy for `apt`/`cargo`/`git` **during the build**. Empty ⇒ direct internet. Use `--network=host` (or the compose `build.network: host`) so the build container's `127.0.0.1` reaches a host-side proxy (e.g. Clash on `127.0.0.1:7897`). |
 | `DOCKER_GID` | `998` | GID of the host `docker` group owning `/var/run/docker.sock`; the non-root `aria` user joins this group so the mounted socket is reachable. |
 | `APT_MIRROR` | `mirrors.aliyun.com` | apt archive mirror *host* (e.g. `mirrors.tuna.tsinghua.edu.cn`, `mirrors.ustc.edu.cn`). |
+| `PIP_INDEX_URL` | _(empty → pypi.org)_ | PyPI index for pip in the cloud stage; the sandbox stage defaults to `https://mirrors.aliyun.com/pypi/simple`. Set an explicit mirror when pypi.org is slow: pip's self-upgrade uses the default 15s timeout and does not read `BUILD_PROXY`. |
 
+> The release workflow deliberately passes `PIP_INDEX_URL=` so GitHub runners
+> use pypi.org; do not copy that into a slow local WSL build. `BUILD_PROXY`
+> configures apt/cargo/git, not pip.
+>
 > `network: host` for the build is a **Linux** requirement to reach a
 > `127.0.0.1` proxy. On Docker Desktop (Mac/Windows) build host networking is
 > unsupported — listen the proxy on `0.0.0.0`, or drop `network: host` and pass
@@ -474,10 +481,11 @@ docker run --rm -v "$HOME/.ariacompute/skills:/skills" alpine:3.21 chown 10001:1
 # 2) Sandbox image: the cloud never pulls it; build it once if it is missing locally
 just sandbox-image
 
-# 3) Build the cloud image: BUILD_PROXY may be left empty; DOCKER_GID must match the host docker.sock group
+# 3) Build the cloud image: PIP_INDEX_URL pins a reachable PyPI mirror; BUILD_PROXY may be left empty; DOCKER_GID must match the host docker.sock group
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
+  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .
 

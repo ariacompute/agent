@@ -345,17 +345,19 @@ compose 与 `just` 用的是同一套本地镜像名，拉下来的镜像无需�
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
+  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .
 docker compose up
 ```
 
-**方式 B — 一条命令由 compose 构建并运行：**
+**方式 B — 由 compose 构建并运行：**
 
 ```bash
 export BUILD_PROXY=http://127.0.0.1:7897  # 可选；不设置则直连公网
 export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
-docker compose up --build
+docker compose build --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple cloud
+docker compose up
 ```
 
 构建参数（均为可选）：
@@ -365,7 +367,11 @@ docker compose up --build
 | `BUILD_PROXY` | _(空)_ | 构建期内 `apt`/`cargo`/`git` 使用的 HTTP(S) 代理。留空 ⇒ 直连公网。配合 `--network=host`（或 compose 的 `build.network: host`），使构建容器内 `127.0.0.1` 即宿主机侧代理（如 `127.0.0.1:7897` 的 Clash）。 |
 | `DOCKER_GID` | `998` | 拥有 `/var/run/docker.sock` 的宿主机 `docker` 组 GID；非 root 的 `aria` 用户加入该组后即可访问挂载的 socket。 |
 | `APT_MIRROR` | `mirrors.aliyun.com` | apt 镜像源 *主机名*（如 `mirrors.tuna.tsinghua.edu.cn`、`mirrors.ustc.edu.cn`）。 |
+| `PIP_INDEX_URL` | _(空 → pypi.org)_ | cloud 阶段 `/opt/dsh` 的 pip 源；沙箱阶段默认是 `https://mirrors.aliyun.com/pypi/simple`。pypi.org 慢时显式传镜像地址——pip 自升级用默认 15s 超时，且不读 `BUILD_PROXY`。 |
 
+> 发布工作流刻意传 `PIP_INDEX_URL=`，让 GitHub Runner 直连 pypi.org；本地 WSL
+> 构建不要照搬。`BUILD_PROXY` 只配置 apt/cargo/git，不影响 pip。
+>
 > 构建使用 `network: host` 是 **Linux** 下访问 `127.0.0.1` 代理的要求。在 Docker
 > Desktop（Mac/Windows）上构建阶段不支持 host 网络——请将代理监听在 `0.0.0.0`，
 > 或不加 `network: host` 而改用可路由的宿主机地址作为代理。
@@ -440,10 +446,11 @@ docker run --rm -v "$HOME/.ariacompute/skills:/skills" alpine:3.21 chown 10001:1
 # 2) 沙箱镜像：cloud 从不自动拉取，本地没有时先构建一次
 just sandbox-image
 
-# 3) 构建 cloud 镜像：BUILD_PROXY 可留空；DOCKER_GID 必须等于宿主机 docker.sock 的属组
+# 3) 构建 cloud 镜像：PIP_INDEX_URL 指定可达的 PyPI 镜像；BUILD_PROXY 可留空；DOCKER_GID 必须等于宿主机 docker.sock 的属组
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
+  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .
 
