@@ -1272,7 +1272,7 @@ mod tests {
             .expect("delegated");
         assert_eq!(out, json!({"ok": true}));
         handler
-            .handle("ask_user_question", &json!({"sessionId": "other"}))
+            .handle("user-question/ask", &json!({"sessionId": "other"}))
             .await
             .expect("delegated");
         handler

@@ -1793,9 +1793,46 @@ Verified（本机 compose 栈的 Postgres + 真 Docker + 真网关；为不改�
   通过。验证用的会话经 `DELETE /v1/agents/sessions/{id}` 删除，`aria-sandbox-*` 容器与
   `aria-dsh-admin-sess_*` 卷已清理。
 
-已知遗留：`ask_user_question` 的线格式同样漂移（dsh 发 `{requestId, sessionId, questions:[…]}`
-批次，桥仍按 `{question, options}` 解析）。云端装的是 `NoQuestions`，今天失败即拒绝，故未在
-本轮猜字段；需要真人提问时先取一份真实 payload 再改。
+已知遗留（已在 M53 修掉）：`ask_user_question` 的线格式同样漂移。
+
+## M53 — 用户提问的线格式（同一类漂移）
+
+M52 记下「等真实 payload 再改」。本轮从镜像里的 SDK 取到权威定义，不是猜的：
+`/opt/dsh/lib/python3.11/site-packages/deepseek_harness/models.py`（`UserQuestionRequest` /
+`UserQuestionAnswer`）与 `client.py`（按方法名分发、校验、回包）。
+
+- **方法名错了**：`ask_user_question` 是模型调用的**工具名**，运行时发给宿主的 JSON-RPC 方法是
+  `user-question/ask`。我们按工具名注册，于是每个提问在 dispatch 层就变成
+  `-32601 method not found`，根本到不了桥。
+- **参数是批次**：`{requestId, sessionId, questions: [{id, question, options?}]}`；每个 question
+  至少要有字符串 `id` 与 `question`（SDK 自己也这样校验，不满足回 `-32602`）。
+- **回包是每问一项**：`{"answers": [{"id", "selected": [...], "custom"?}]}`，每个原始 id 恰好
+  一次；或 `{"cancelled": true}` 表示用户主动放弃。空 `answers` 不是批准。
+
+改动：`aria-agent-dsh/src/approval.rs` 新增 `UserQuestion` / `user_question_params` /
+`question_answer` / `answer_questions`，池桥与 A2A 桥（`PausingHitl`）共用这一份；seam 仍是
+单问接口，所以一个批次按顺序逐问调用，任何一问失败就整体返回 JSON-RPC error
+（`-32002`，`CODE_QUESTION_UNAVAILABLE`），绝不返回半份答案——dsh 要求每个 id 恰好一项。
+选项标签接受裸字符串，或对象里的 `label` / `value` / `text`（dsh 原样转发工具自己的 options）；
+回答命中标签进 `selected`，否则进 `custom`。
+
+效果：云端仍装 `NoQuestions`，所以没有提问通道的部署继续失败即拒绝（默认行为不变）；但 A2A
+任务现在真的会停在 `input-required`，`tasks/resume` 带回的答案会按 dsh 的形状交回运行时。
+
+Verified：`cargo test -p aria-agent-dsh --lib` 147 passed；`cargo test -p aria-agent-cloud --lib`
+（真 Postgres）341 passed；`cargo test --workspace` 全绿；`cargo fmt --all -- --check` 与
+`cargo clippy -p aria-agent-cloud -p aria-agent-dsh --all-targets -- -D warnings` 通过；
+`scripts/coverage.sh` 两趟均 `lines included: 39121/39121 (100.00%)`。另外用镜像里的 SDK 本体
+校验了两个方向：`UserQuestionRequest.model_validate` 接受
+`{requestId, sessionId, questions:[{id, question, options}]}`，`UserQuestionAnswer.model_validate`
+接受 `{"answers":[{id, selected}]}` 与 `{"answers":[{id, selected: [], custom}]}`，
+所以形状不是照文档猜的，而是能被 dsh 自己的模型解析。
+
+顺带修掉 `store/pg_rsi.rs` 的 `reports_are_tenant_scoped_and_decode_their_findings` 不收尾的
+问题：它每次运行都插入一行**同一 fixture 时间戳**的报告且不删除，累积到 10 行以上后
+`list_reports(&admin, 10)` 就取不到刚插入的那行（本机实测第 12 行开始红）。现在按同文件
+`corrupt_findings_are_a_config_error` 的写法在末尾删掉自己那一行。
+
 
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process

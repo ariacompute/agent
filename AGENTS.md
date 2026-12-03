@@ -339,9 +339,15 @@ kept as an explicit `native` fallback (ADR-0019).
      `initialize`, `{sessionId, toolName, callId, reason}` in `approval/request`,
      and `{"outcome": "allowed-once"|"rejected"|"cancelled"}` in the answer —
      the snake_case spelling is silently ignored, which is how a deployment ended
-     up with "no approval channel". Map both directions through
-     `aria_agent_dsh::approval::{approval_params, approval_result}`; do not
-     re-implement them in the A2A bridge. Do not "just add `bubblewrap`" to the
+     up with "no approval channel". The question sibling is
+     `user-question/ask` — not `ask_user_question`, which is only the tool name —
+     with `{requestId, sessionId, questions: [{id, question, options?}]}` and
+     `{"answers": [{"id", "selected": [...], "custom"?}]}` (one entry per
+     original id; `{"cancelled": true}` dismisses, and an empty list is not an
+     approval). Map both directions through
+     `aria_agent_dsh::approval::{approval_params, approval_result}` and
+     `{user_question_params, answer_questions}`; do not re-implement them in the
+     A2A bridge. Do not "just add `bubblewrap`" to the
      image either: Docker's **default seccomp profile refuses to create a user
      namespace at all** (measured: `unshare -U` = `EPERM` with `cap_drop=ALL`
      *and* with default caps, fine only under `--cap-add SYS_ADMIN` or

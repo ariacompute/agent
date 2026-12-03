@@ -43,9 +43,6 @@ use super::push::PushNotifier;
 use super::runtime::A2aRuntime;
 use super::store::{A2aTaskRow, A2aTaskStore};
 
-/// JSON-RPC "invalid params".
-pub const CODE_INVALID_PARAMS: i64 = -32602;
-
 /// What the parked task is waiting for.
 #[derive(Debug, Clone, PartialEq)]
 enum PendingKind {
@@ -373,30 +370,9 @@ impl ServerRequestHandler for PausingHitl {
                 aria_agent_dsh::approval::approval_result(&decision)
             }
             METHOD_USER_QUESTION => {
-                let question = params
-                    .get("question")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        (
-                            CODE_INVALID_PARAMS,
-                            "question request without `question`".to_string(),
-                        )
-                    })?;
-                let options: Vec<String> = params
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                match self.ask(question, &options).await {
-                    Ok(answer) => Ok(json!({"answer": answer})),
-                    Err(e) => Err((CODE_METHOD_NOT_FOUND, e.to_string())),
-                }
+                // Same single-sourced shape as the pooled bridge: dsh sends a
+                // `questions` batch and expects one `{id, selected}` per entry.
+                aria_agent_dsh::approval::answer_questions(self, params).await
             }
             other => Err((
                 CODE_METHOD_NOT_FOUND,

@@ -389,7 +389,11 @@ Tracked in `docs/followups/`:
 * `ExecSpec::timeout_ms` is enforced by the shell seam (and the container is
   destroyed on timeout); the sandboxed transport also bounds idle reads.
 * Approvals and user questions are answered from the installed seams and fail
-  closed when absent.
+  closed when absent. dsh asks with `approval/request`
+  (`{sessionId, toolName, callId, reason}` → `{"outcome": "allowed-once"}`) and
+  `user-question/ask` (a `questions` batch →
+  `{"answers": [{id, selected, custom?}]}`, one entry per original id); a
+  question with no provider is a JSON-RPC error, never an empty answer.
 * Each session gets its own `DSH_HOME` and workspace; the child environment is an
   allow-list; `~/.dsh` is never discovered. Runtimes are pooled per session with a
   hard capacity and an idle TTL.

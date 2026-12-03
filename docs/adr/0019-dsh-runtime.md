@@ -104,10 +104,13 @@ payload fragments cannot flood SSE errors.
 
 ### 4. Approvals and questions go through the seams
 
-`approval/request` → `ApprovalBroker::decide` → `{"decision":"allow"|"deny"}`;
-`ask_user_question` → `UserQuestions::ask`. A missing provider answers **deny**
+`approval/request` → `ApprovalBroker::decide` → `{"outcome":"allowed-once"|"rejected"}`;
+`user-question/ask` → `UserQuestions::ask`, one call per question in the batch →
+`{"answers":[{id, selected, custom?}]}`. A missing provider answers **deny**
 with the reason (or a JSON-RPC error for questions), so a harness turn is exactly
-as strict as a native one. Approval decisions are emitted from the harness side;
+as strict as a native one. Both wire shapes were corrected against the runtime in
+ADR-0029; the earlier spellings (`{"decision":…}`, `ask_user_question`) are gone.
+Approval decisions are emitted from the harness side;
 they are not re-emitted as `AgentEvent::Approval` (that event is a native-pipeline
 detail).
 

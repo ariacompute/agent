@@ -62,6 +62,8 @@ Python SDK's public surface:
 | `initialize {approval_requests: true}` | `{approvalRequests: true}` — the snake_case key is **ignored**, which is why `approval_mode = "auto"` still produced "no approval channel is available" |
 | `approval/request {tool}` | `{sessionId, toolName, callId, reason}` |
 | answer `{"decision": "allow"}` | `{"outcome": "allowed-once" \| "rejected" \| "cancelled"}` |
+| method `ask_user_question {question, options}` | method `user-question/ask` with `{requestId, sessionId, questions: [{id, question, options?}]}` — `ask_user_question` is the *tool* name, so every question fell through to "method not found" |
+| answer `{"answer": "…"}` | `{"answers": [{"id", "selected": [...], "custom"?}]}` (or `{"cancelled": true}`); one entry per original id, and an empty list is not an approval |
 
 And the session's preset is **not client-settable**: the runtime composes
 `workspace-write`, refuses a mutating call when no backend implements it, and
@@ -116,10 +118,14 @@ Turning tools on is one explicit line in `.env`.
   cannot reach the host, another session, another tenant's volume, or the
   internet except through the proxy. That is the ADR-0027 premise, now stated
   for the tool path too.
-* `ask_user_question` has the same class of drift (dsh sends a
-  `{requestId, sessionId, questions: [...]}` batch; the bridge still expects
-  `{question, options}`). The cloud installs `NoQuestions`, so it fails closed
-  today; the mapping is recorded as a follow-up rather than guessed.
+* `ask_user_question` had the same class of drift and is fixed the same way: the
+  request is `user-question/ask` with a `questions` batch, the answer is
+  `{"answers": [{id, selected, custom?}]}`, and both live in
+  `approval::user_question_params` / `approval::answer_questions`. A deployment
+  that installs no question provider still fails closed (`NoQuestions` ⇒ a
+  JSON-RPC error), but an A2A task now really parks: `PausingHitl` receives the
+  batch, `tasks/resume` carries the human's answer, and dsh gets one entry per
+  question id.
 * Re-open Option A when a requirement demands "no writes outside `cwd` **inside**
   the container". The prerequisite is a seccomp profile that admits unprivileged
   user namespaces (operator-supplied under DooD, or `seccomp=unconfined`), a boot

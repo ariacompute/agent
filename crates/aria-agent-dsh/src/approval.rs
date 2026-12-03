@@ -1,7 +1,7 @@
 //! Bridge dsh's server→client requests onto the approval / question seams.
 //!
 //! dsh asks the host before a mutating tool runs (`approval/request`) and when a
-//! tool needs a human answer (`ask_user_question`). Both are answered through
+//! tool needs a human answer (`user-question/ask`). Both are answered through
 //! the seams the deployment already installed, so a harness turn is exactly as
 //! strict as a native one:
 //!
@@ -10,13 +10,19 @@
 //! * no question provider ⇒ JSON-RPC error, so the tool fails closed instead of
 //!   receiving an empty string that looks like an answer.
 //!
-//! The wire shape is dsh's, not ours: `approval/request` carries
-//! `{sessionId, toolName, callId, reason}` and the answer is
-//! `{"outcome": "allowed-once" | "rejected" | "cancelled"}`. Both are
-//! single-sourced here ([`approval_params`] / [`approval_result`]) so the A2A
-//! bridge cannot drift from the pooled one — the snake_case spelling we used to
-//! send was silently ignored, which is how a deployment ended up with
-//! "no approval channel".
+//! Both wire shapes are dsh's, not ours:
+//!
+//! | request | params | answer |
+//! |---|---|---|
+//! | `approval/request` | `{sessionId, toolName, callId, reason}` | `{"outcome": "allowed-once" \| "rejected" \| "cancelled"}` |
+//! | `user-question/ask` | `{requestId, sessionId, questions: [{id, question, options?}]}` | `{"answers": [{id, selected: [...], custom?}]}` |
+//!
+//! They are single-sourced here ([`approval_params`] / [`approval_result`] and
+//! [`user_question_params`] / [`answer_questions`]) so the A2A bridge cannot
+//! drift from the pooled one — the snake_case approval spelling we used to send
+//! was silently ignored, and the question method was named after the tool
+//! (`ask_user_question`) instead of the RPC (`user-question/ask`), which is how
+//! a deployment ended up with "no approval channel" and "no question channel".
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -35,6 +41,11 @@ pub const CODE_INVALID_PARAMS: i64 = -32602;
 /// An error, not `rejected`: the model must see *why* nobody answered, and this
 /// can never be mistaken for a grant.
 pub const CODE_APPROVAL_UNAVAILABLE: i64 = -32001;
+/// JSON-RPC server error used when no question provider could answer.
+///
+/// An error, not `{"answers": []}`: an empty batch is not an implicit approval,
+/// and the model must see why nobody answered.
+pub const CODE_QUESTION_UNAVAILABLE: i64 = -32002;
 
 /// The fields dsh sends in `approval/request`.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +100,123 @@ pub fn approval_result(decision: &ApprovalDecision) -> Result<Value, (i64, Strin
     }
 }
 
+/// One question inside a `user-question/ask` batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserQuestion {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+/// Parse the `questions` array of `user-question/ask`.
+///
+/// Mirrors dsh's own validation (`questions require id and question strings`):
+/// a batch must be non-empty and every entry needs both fields, so a malformed
+/// request is refused before a provider is asked anything.
+pub fn user_question_params(params: &Value) -> Result<Vec<UserQuestion>, (i64, String)> {
+    let items = params
+        .get("questions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            (
+                CODE_INVALID_PARAMS,
+                "user-question/ask without a `questions` array".to_string(),
+            )
+        })?;
+    if items.is_empty() {
+        return Err((
+            CODE_INVALID_PARAMS,
+            "user-question/ask with an empty `questions` array".to_string(),
+        ));
+    }
+    let mut questions = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let id = item.get("id").and_then(Value::as_str).ok_or_else(|| {
+            (
+                CODE_INVALID_PARAMS,
+                format!("question {index} without an `id`"),
+            )
+        })?;
+        let question = item
+            .get("question")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                (
+                    CODE_INVALID_PARAMS,
+                    format!("question `{id}` without `question` text"),
+                )
+            })?;
+        questions.push(UserQuestion {
+            id: id.to_string(),
+            question: question.to_string(),
+            options: question_options(item.get("options")),
+        });
+    }
+    Ok(questions)
+}
+
+/// Labels from a question's `options`.
+///
+/// dsh forwards the tool's own option objects unchanged, so accept a bare
+/// string or an object carrying the label under `label` / `value` / `text`; the
+/// seam only speaks labels. Anything else contributes no option, which makes the
+/// answer free text instead of dropping the question.
+fn question_options(raw: Option<&Value>) -> Vec<String> {
+    raw.and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(option_label).collect())
+        .unwrap_or_default()
+}
+
+fn option_label(item: &Value) -> Option<String> {
+    if let Some(label) = item.as_str() {
+        return Some(label.to_string());
+    }
+    ["label", "value", "text"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+/// The result item for one question.
+///
+/// An answer that names an offered option goes in `selected` (dsh requires the
+/// field); anything else is free text and goes in `custom`. `selected` is always
+/// present, so `{}` can never be read as an answer.
+pub fn question_answer(question: &UserQuestion, answer: &str) -> Value {
+    if question.options.iter().any(|option| option == answer) {
+        json!({"id": question.id, "selected": [answer]})
+    } else {
+        json!({"id": question.id, "selected": [], "custom": answer})
+    }
+}
+
+/// Answer a whole `user-question/ask` batch through `provider`.
+///
+/// The seam is single-question, so a batch becomes one call per question in
+/// order. A failure anywhere becomes an error instead of a partial list: dsh
+/// requires exactly one answer per original id, and a shorter list would leave
+/// the turn with an unanswerable question.
+pub async fn answer_questions(
+    provider: &dyn UserQuestions,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
+    let questions = user_question_params(params)?;
+    let mut answers = Vec::with_capacity(questions.len());
+    for question in &questions {
+        let answer = provider
+            .ask(&question.question, &question.options)
+            .await
+            .map_err(|e| {
+                (
+                    CODE_QUESTION_UNAVAILABLE,
+                    format!("user question unavailable: {e}"),
+                )
+            })?;
+        answers.push(question_answer(question, &answer));
+    }
+    Ok(json!({"answers": answers}))
+}
+
 /// Answers dsh's approval / question requests from the installed seams.
 pub struct SeamApprovalBridge {
     approvals: Arc<dyn ApprovalBroker>,
@@ -130,30 +258,7 @@ impl ServerRequestHandler for SeamApprovalBridge {
                 approval_result(&self.approvals.decide(&request).await)
             }
             crate::rpc::METHOD_USER_QUESTION => {
-                let question = params
-                    .get("question")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        (
-                            CODE_INVALID_PARAMS,
-                            "question request without `question`".into(),
-                        )
-                    })?;
-                let options: Vec<String> = params
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                match self.questions.ask(question, &options).await {
-                    Ok(answer) => Ok(json!({"answer": answer})),
-                    Err(e) => Err((CODE_METHOD_NOT_FOUND, e.to_string())),
-                }
+                answer_questions(self.questions.as_ref(), params).await
             }
             other => Err((
                 CODE_METHOD_NOT_FOUND,
@@ -167,6 +272,7 @@ impl ServerRequestHandler for SeamApprovalBridge {
 mod tests {
     use super::*;
     use agent_core::seams::{AutoAllow, DenyAll, NoQuestions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn deny_all_is_reported_as_a_refusal_with_its_reason() {
@@ -281,61 +387,155 @@ mod tests {
         }
     }
 
+    fn question_bridge(questions: Arc<dyn UserQuestions>) -> SeamApprovalBridge {
+        SeamApprovalBridge::new(
+            Arc::new(AutoAllow),
+            questions,
+            "s1",
+            PermissionPreset::WorkspaceWrite,
+        )
+    }
+
     #[tokio::test]
-    async fn questions_use_the_installed_provider_and_fail_closed_without_one() {
-        let answering = SeamApprovalBridge::new(
-            Arc::new(AutoAllow),
-            Arc::new(Answering),
-            "s1",
-            PermissionPreset::WorkspaceWrite,
-        );
-        let answer = answering
+    async fn a_question_is_answered_as_an_option_label() {
+        let bridge = question_bridge(Arc::new(Answering));
+        let answer = bridge
             .handle(
                 crate::rpc::METHOD_USER_QUESTION,
-                &json!({"question": "which env?", "options": ["dev", "prod"]}),
+                &json!({
+                    "requestId": "req_1",
+                    "sessionId": "s1",
+                    "questions": [
+                        {"id": "env", "question": "which env?", "options": ["dev", "prod"]},
+                    ],
+                }),
             )
             .await
             .expect("handled");
-        assert_eq!(answer["answer"], "dev");
+        assert_eq!(
+            answer,
+            json!({"answers": [{"id": "env", "selected": ["dev"]}]})
+        );
+    }
 
-        // No options: the provider still gets a chance to answer freely.
-        let free = answering
+    #[tokio::test]
+    async fn a_batch_is_one_seam_call_per_question_and_free_text_is_custom() {
+        let bridge = question_bridge(Arc::new(Answering));
+        let answer = bridge
             .handle(
                 crate::rpc::METHOD_USER_QUESTION,
-                &json!({"question": "anything else?"}),
+                &json!({
+                    "requestId": "req_2",
+                    "questions": [
+                        {
+                            "id": "q1",
+                            "question": "pick one",
+                            "options": [
+                                {"label": "prod", "description": "live"},
+                                {"text": "dev"},
+                                7,
+                            ],
+                        },
+                        {"id": "q2", "question": "anything else?"},
+                    ],
+                }),
             )
             .await
             .expect("handled");
-        assert_eq!(free["answer"], "free form");
-
-        let headless = SeamApprovalBridge::new(
-            Arc::new(AutoAllow),
-            Arc::new(NoQuestions),
-            "s1",
-            PermissionPreset::WorkspaceWrite,
+        assert_eq!(
+            answer,
+            json!({"answers": [
+                {"id": "q1", "selected": ["prod"]},
+                {"id": "q2", "selected": [], "custom": "free form"},
+            ]})
         );
-        let err = headless
+    }
+
+    #[tokio::test]
+    async fn a_headless_question_is_an_error_never_an_empty_answer() {
+        let bridge = question_bridge(Arc::new(NoQuestions));
+        let err = bridge
             .handle(
                 crate::rpc::METHOD_USER_QUESTION,
-                &json!({"question": "which env?"}),
+                &json!({"requestId": "r", "questions": [{"id": "q", "question": "which?"}]}),
             )
             .await
             .unwrap_err();
-        assert_eq!(err.0, CODE_METHOD_NOT_FOUND);
+        assert_eq!(err.0, CODE_QUESTION_UNAVAILABLE);
         assert!(err.1.contains("unavailable"), "{err:?}");
 
-        // Malformed requests and unknown methods are refused.
+        // Unknown methods stay a plain "method not found".
         assert_eq!(
-            headless
-                .handle(crate::rpc::METHOD_USER_QUESTION, &json!({}))
-                .await
+            bridge.handle("fs/read", &json!({})).await.unwrap_err().0,
+            CODE_METHOD_NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_mid_batch_answers_nothing() {
+        struct FailsOnSecond(AtomicUsize);
+
+        #[async_trait]
+        impl UserQuestions for FailsOnSecond {
+            async fn ask(
+                &self,
+                _question: &str,
+                _options: &[String],
+            ) -> Result<String, agent_core::seams::SeamError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok("first".into())
+                } else {
+                    Err(agent_core::seams::SeamError::Unavailable("gone".into()))
+                }
+            }
+        }
+
+        let bridge = question_bridge(Arc::new(FailsOnSecond(AtomicUsize::new(0))));
+        let err = bridge
+            .handle(
+                crate::rpc::METHOD_USER_QUESTION,
+                &json!({"questions": [
+                    {"id": "a", "question": "one"},
+                    {"id": "b", "question": "two"},
+                ]}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, CODE_QUESTION_UNAVAILABLE);
+        assert!(err.1.contains("gone"), "{err:?}");
+    }
+
+    #[test]
+    fn malformed_question_batches_are_invalid_params() {
+        assert_eq!(
+            user_question_params(&json!({})).unwrap_err().0,
+            CODE_INVALID_PARAMS
+        );
+        assert_eq!(
+            user_question_params(&json!({"questions": []}))
                 .unwrap_err()
                 .0,
             CODE_INVALID_PARAMS
         );
         assert_eq!(
-            headless.handle("fs/read", &json!({})).await.unwrap_err().0,
-            CODE_METHOD_NOT_FOUND
+            user_question_params(&json!({"questions": [{"question": "no id"}]}))
+                .unwrap_err()
+                .0,
+            CODE_INVALID_PARAMS
         );
+        assert_eq!(
+            user_question_params(&json!({"questions": [{"id": "q"}]}))
+                .unwrap_err()
+                .0,
+            CODE_INVALID_PARAMS
+        );
+
+        // An unusable `options` value contributes no labels rather than failing,
+        // which makes the answer free text instead of dropping the question.
+        let parsed = user_question_params(&json!({
+            "questions": [{"id": "q", "question": "?", "options": "not an array"}],
+        }))
+        .expect("parsed");
+        assert!(parsed[0].options.is_empty());
     }
 }

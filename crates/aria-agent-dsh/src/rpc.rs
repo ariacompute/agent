@@ -32,7 +32,11 @@ pub const METHOD_SESSION_PROMPT: &str = "session/prompt";
 /// Server→client approval request.
 pub const METHOD_APPROVAL_REQUEST: &str = "approval/request";
 /// Server→client user-question request.
-pub const METHOD_USER_QUESTION: &str = "ask_user_question";
+///
+/// `ask_user_question` is the *tool* the model calls; the JSON-RPC method the
+/// runtime uses to ask the host is `user-question/ask` (dsh 0.2.x). Using the
+/// tool name here meant every question fell through to "method not found".
+pub const METHOD_USER_QUESTION: &str = "user-question/ask";
 /// JSON-RPC "method not found".
 pub const CODE_METHOD_NOT_FOUND: i64 = -32601;
 /// Default notification buffer (backpressure, never unbounded).
@@ -304,7 +308,7 @@ mod tests {
     impl ServerRequestHandler for AllowAll {
         async fn handle(&self, method: &str, _params: &Value) -> Result<Value, (i64, String)> {
             if method == METHOD_APPROVAL_REQUEST {
-                Ok(json!({"decision": "allow"}))
+                Ok(json!({"outcome": "allowed-once"}))
             } else {
                 Err((CODE_METHOD_NOT_FOUND, "nope".into()))
             }
@@ -414,10 +418,10 @@ mod tests {
             .unwrap();
         let answer: Value = serde_json::from_str(&written.recv().await.expect("answer")).unwrap();
         assert_eq!(answer["id"], 9);
-        assert_eq!(answer["result"]["decision"], "allow");
+        assert_eq!(answer["result"]["outcome"], "allowed-once");
 
         inbound
-            .send(r#"{"jsonrpc":"2.0","id":"x","method":"ask_user_question","params":{}}"#.into())
+            .send(r#"{"jsonrpc":"2.0","id":"x","method":"user-question/ask","params":{}}"#.into())
             .unwrap();
         let refused: Value = serde_json::from_str(&written.recv().await.expect("refusal")).unwrap();
         assert_eq!(refused["id"], "x");

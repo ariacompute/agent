@@ -874,6 +874,14 @@ mod tests {
             store.get_report(&admin, &row.id).await.expect("get").id,
             row.id
         );
+        // Every row here carries the same fixture timestamp, so an admin list
+        // bounded at 10 stops reaching this one once earlier runs pile up. Leave
+        // the table as we found it.
+        sqlx::query("DELETE FROM rsi_reports WHERE id = $1")
+            .bind(&row.id)
+            .execute(store.pool())
+            .await
+            .expect("clean up");
     }
 
     #[tokio::test]

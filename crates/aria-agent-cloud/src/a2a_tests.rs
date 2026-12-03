@@ -2430,13 +2430,19 @@ async fn a_question_parks_the_task_and_exposes_the_dsh_request_shape() {
     assert_eq!(denied["outcome"], "rejected");
     assert!(denied.get("reason").is_none());
 
-    // A question request: options are forwarded and the answer goes back.
+    // A question request: options are forwarded and one answer per question id
+    // goes back in dsh's shape.
     let handler = parked.hitl.clone();
     let asking = tokio::spawn(async move {
         handler
             .handle(
                 METHOD_USER_QUESTION,
-                &json!({"question": "which?", "options": ["a", "b", 7]}),
+                &json!({
+                    "requestId": "req_1",
+                    "questions": [
+                        {"id": "env", "question": "which?", "options": ["a", "b", 7]},
+                    ],
+                }),
             )
             .await
     });
@@ -2446,7 +2452,10 @@ async fn a_question_parks_the_task_and_exposes_the_dsh_request_shape() {
         .resume(ResumeInput::Text("b".into()))
         .await
         .is_ok());
-    assert_eq!(asking.await.unwrap().unwrap()["answer"], "b");
+    assert_eq!(
+        asking.await.unwrap().unwrap(),
+        json!({"answers": [{"id": "env", "selected": ["b"]}]})
+    );
 
     // Malformed requests are rejected without parking anything.
     let err = parked
@@ -2646,7 +2655,10 @@ async fn the_routing_bridge_prefers_a_parked_task_and_falls_back() {
 
     // No session in the request: the fallback answers.
     let answer = bridge
-        .handle(METHOD_USER_QUESTION, &json!({"question": "q"}))
+        .handle(
+            METHOD_USER_QUESTION,
+            &json!({"questions": [{"id": "q", "question": "q"}]}),
+        )
         .await
         .unwrap();
     assert_eq!(answer["fallback"], true);
@@ -2664,7 +2676,11 @@ async fn the_routing_bridge_prefers_a_parked_task_and_falls_back() {
         bridge
             .handle(
                 METHOD_USER_QUESTION,
-                &json!({"sessionId": "sess_r", "question": "routed?"}),
+                &json!({
+                    "requestId": "req_r",
+                    "sessionId": "sess_r",
+                    "questions": [{"id": "q", "question": "routed?"}],
+                }),
             )
             .await
     });
@@ -2674,7 +2690,10 @@ async fn the_routing_bridge_prefers_a_parked_task_and_falls_back() {
         .resume(ResumeInput::Text("yes".into()))
         .await
         .is_ok());
-    assert_eq!(asking.await.unwrap().unwrap()["answer"], "yes");
+    assert_eq!(
+        asking.await.unwrap().unwrap(),
+        json!({"answers": [{"id": "q", "selected": [], "custom": "yes"}]})
+    );
 }
 
 // ------------------------------------------------------------ executor bits
