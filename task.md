@@ -1829,17 +1829,20 @@ M52 记下「等真实 payload 再改」。本轮从镜像里的 SDK 取到权�
 
 - 强制提问的 turn 里日志出现
   `dsh server request method=user-question/ask`，紧跟
-  `dsh request refused method=user-question/ask code=-32002 user question unavailable: ... no user-question provider is configured (headless run)`。
+  `dsh request refused method=user-question/ask code=-32002 user question unavailable: no user-question provider is configured (headless run)`
+  （`SeamError::Unavailable` 的 `Display` 自带 `capability unavailable:` 前缀，故障转移时再套一层会读成
+  「unavailable: capability unavailable」；现在只对 `Unavailable` 取内部 reason，其余变体统一
+  `user question failed: …`，两者都是 `-32002`）。
   即请求确实发自运行时、并被我们的桥按新形状解析（未加能力位时这里**什么都没有**）。
 - A2A：`message/send` 返回 `status.state = input-required`，`status.message` 就是问题原文；
   `tasks/resume {id, metadata:{answer:"staging"}}` 后任务转 `working → completed`，最终产物里
   模型说「The user answered "staging"」——说明我们回的
   `{"answers":[{id, selected: [], custom: "staging"}]}` 被运行时接受并交回模型。
 
-Verified：`cargo test -p aria-agent-dsh --lib` 148 passed；`cargo test -p aria-agent-cloud --lib`
+Verified：`cargo test -p aria-agent-dsh --lib` 149 passed；`cargo test -p aria-agent-cloud --lib`
 （真 Postgres）341 passed；`cargo test --workspace` 全绿；`cargo fmt --all -- --check` 与
 `cargo clippy -p aria-agent-cloud -p aria-agent-dsh --all-targets -- -D warnings` 通过；
-`scripts/coverage.sh` 两趟均 `lines included: 39125/39125 (100.00%)`。另外用镜像里的 SDK 本体
+`scripts/coverage.sh` 两趟均 `lines included: 39143/39143 (100.00%)`。另外用镜像里的 SDK 本体
 校验了两个方向：`UserQuestionRequest.model_validate` 接受
 `{requestId, sessionId, questions:[{id, question, options}]}`，`UserQuestionAnswer.model_validate`
 接受 `{"answers":[{id, selected}]}` 与 `{"answers":[{id, selected: [], custom}]}`，

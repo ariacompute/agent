@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use agent_core::seams::{
-    ApprovalBroker, ApprovalDecision, ApprovalRequest, PermissionPreset, UserQuestions,
+    ApprovalBroker, ApprovalDecision, ApprovalRequest, PermissionPreset, SeamError, UserQuestions,
 };
 
 use crate::rpc::{ServerRequestHandler, CODE_METHOD_NOT_FOUND};
@@ -207,10 +207,16 @@ pub async fn answer_questions(
             .ask(&question.question, &question.options)
             .await
             .map_err(|e| {
-                (
-                    CODE_QUESTION_UNAVAILABLE,
-                    format!("user question unavailable: {e}"),
-                )
+                // `SeamError::Unavailable` already renders its reason, so
+                // prefixing the rendered error would read "user question
+                // unavailable: capability unavailable: …".
+                let message = match e {
+                    SeamError::Unavailable(reason) => {
+                        format!("user question unavailable: {reason}")
+                    }
+                    other => format!("user question failed: {other}"),
+                };
+                (CODE_QUESTION_UNAVAILABLE, message)
             })?;
         answers.push(question_answer(question, &answer));
     }
@@ -462,12 +468,49 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.0, CODE_QUESTION_UNAVAILABLE);
-        assert!(err.1.contains("unavailable"), "{err:?}");
+        // The seam's reason, prefixed once: `SeamError::Unavailable` renders as
+        // "capability unavailable: …", so reusing its Display would say it twice.
+        assert_eq!(
+            err.1,
+            "user question unavailable: no user-question provider is configured (headless run)"
+        );
 
         // Unknown methods stay a plain "method not found".
         assert_eq!(
             bridge.handle("fs/read", &json!({})).await.unwrap_err().0,
             CODE_METHOD_NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn other_seam_errors_keep_their_own_wording() {
+        struct Refuses;
+
+        #[async_trait]
+        impl UserQuestions for Refuses {
+            async fn ask(
+                &self,
+                _question: &str,
+                _options: &[String],
+            ) -> Result<String, agent_core::seams::SeamError> {
+                Err(agent_core::seams::SeamError::Denied(
+                    "the task was cancelled".into(),
+                ))
+            }
+        }
+
+        let bridge = question_bridge(Arc::new(Refuses));
+        let err = bridge
+            .handle(
+                crate::rpc::METHOD_USER_QUESTION,
+                &json!({"questions": [{"id": "q", "question": "?"}]}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, CODE_QUESTION_UNAVAILABLE);
+        assert_eq!(
+            err.1,
+            "user question failed: denied: the task was cancelled"
         );
     }
 
