@@ -30,7 +30,10 @@ path:
 
 Use this when the intranet has an apt mirror and a PyPI mirror. The cloud image
 still needs crates.io or a pre-populated Cargo cache; most sites ship the
-pre-built cloud image (path B) and only rebuild the sandbox image here.
+pre-built cloud image (path B) and only rebuild the sandbox image here. If the
+site has a Cargo registry mirror, the cloud image can be rebuilt too —
+`--build-arg CARGO_MIRROR=sparse+<index-url>/` rewrites the builder's
+`[source.crates-io]` (compose reads the same variable from `.env`).
 
 ```bash
 docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest \
@@ -318,6 +321,7 @@ DSH_HOME=/tmp/dsh-home DSH_CA_CERT=/etc/aria/ca.pem "$DSH_BIN" --profile sdk
 |---------|--------------|-----|
 | Filter boot error mentioning a certificate / unknown authority | `DSH_CA_CERT` unset, wrong path, or not visible inside the `cloud` container | mount the PEM and use the container path |
 | Boot error says `DSH_CA_CERT` has no PEM blocks | DER file or an empty bundle | convert to PEM, concatenate the full chain |
+| Cloud image build sits on `Updating crates.io index`, then fails with `SSL connect error` / `unexpected eof while reading` | the index answers single requests but cargo's bulk sparse fetch through the site proxy never completes | rebuild with a registry mirror: `--build-arg CARGO_MIRROR=sparse+<index-url>/` |
 | `SELF_SIGNED_CERT_IN_CHAIN` from `dsh` only | CA not uploaded to the session (sandbox) or not on the host path (host mode) | check `<DSH_SANDBOX_ROOT>/ca.pem` in the session volume; check the host file |
 | Boot: sandbox image is missing | image never built or loaded on this host | path A/B/C above; the control plane does not pull |
 | `pip download` produced no `deepseek_harness_runtime_bin` wheel | missing or wrong `--platform` | pass the target's tag, e.g. `manylinux_2_28_x86_64` |

@@ -136,12 +136,14 @@ CMD ["sh", "-c", "while true; do sleep 3600; done"]
 #        docker build \
 #          --network=host \
 #          --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
+#          --build-arg CARGO_MIRROR=sparse+https://mirrors.ustc.edu.cn/crates.io-index/ \
 #          --build-arg DOCKER_GID=998 \
 #          -f Dockerfile -t ariacompute/agent-cloud .
 #        docker compose up
 #
 #   2) One-shot compose build + run:
 #        export BUILD_PROXY=http://127.0.0.1:7897   # optional; empty = direct
+#        export CARGO_MIRROR=sparse+https://mirrors.ustc.edu.cn/crates.io-index/
 #        export DOCKER_GID=998
 #        docker compose up --build
 #
@@ -150,6 +152,18 @@ CMD ["sh", "-c", "while true; do sleep 3600; done"]
 #                 direct internet connection. Use `--network=host` (or the
 #                 compose `build.network: host`) so the container's 127.0.0.1
 #                 reaches the host-side proxy (e.g. Clash on 127.0.0.1:7897).
+#   * CARGO_MIRROR  Sparse crates.io index mirror, baked into the builder's
+#                 cargo config as a `[source.crates-io] replace-with`. Empty
+#                 (default) keeps index.crates.io. Set it where cargo's *bulk*
+#                 sparse-index fetch stalls on "Updating crates.io index" for
+#                 minutes while `curl https://index.crates.io/config.json`
+#                 answers instantly — the index is reachable per request, but
+#                 many concurrent TLS handshakes through a proxy/TUN never
+#                 finish, and cargo reports an SSL/EOF error only after six
+#                 minutes. Example:
+#                   --build-arg CARGO_MIRROR=sparse+https://mirrors.ustc.edu.cn/crates.io-index/
+#                 Also usable: sparse+https://rsproxy.cn/index/ ,
+#                 sparse+https://mirrors.aliyun.com/crates.io-index/ .
 #   * DOCKER_GID   GID of the host `docker` group owning /var/run/docker.sock
 #                 (default 998). Lets the non-root `aria` user reach the mounted
 #                 socket. Get it with `stat -c '%g' /var/run/docker.sock`.
@@ -228,6 +242,17 @@ RUN if [ -n "${BUILD_PROXY}" ]; then \
         mkdir -p /usr/local/cargo \
         && printf '[http]\nproxy = "%s"\n[https]\nproxy = "%s"\n' \
             "${BUILD_PROXY}" "${BUILD_PROXY}" > /usr/local/cargo/config.toml; \
+    fi
+
+# Optional crates.io index mirror (see CARGO_MIRROR above). Written as source
+# replacement, so `Cargo.lock`/`--locked` keep working: the mirror serves the
+# same index entries and checksums under the `crates-io` source id. Appended,
+# not overwritten, so the proxy config above survives when both are set.
+ARG CARGO_MIRROR=
+RUN if [ -n "${CARGO_MIRROR}" ]; then \
+        mkdir -p /usr/local/cargo \
+        && printf '\n[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "%s"\n\n[net]\nretry = 5\n' \
+            "${CARGO_MIRROR}" >> /usr/local/cargo/config.toml; \
     fi
 
 WORKDIR /src

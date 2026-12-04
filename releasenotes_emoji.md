@@ -141,10 +141,11 @@ docker run --rm -v "$HOME/.ariacompute/skills:/skills" alpine:3.21 chown 10001:1
 # 2) 沙箱镜像：cloud 从不自动拉取，本地没有时先构建一次
 just sandbox-image
 
-# 3) 构建 cloud 镜像：PIP_INDEX_URL 指定可达的 PyPI 镜像；BUILD_PROXY 可留空；DOCKER_GID 必须等于宿主机 docker.sock 的属组
+# 3) 构建 cloud 镜像：PIP_INDEX_URL 指定可达的 PyPI 镜像；BUILD_PROXY 可留空；CARGO_MIRROR 让 cargo 绕开 index.crates.io（经代理批量抓取稀疏索引会挂住）；DOCKER_GID 必须等于宿主机 docker.sock 的属组
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
+  --build-arg CARGO_MIRROR=sparse+https://mirrors.ustc.edu.cn/crates.io-index/ \
   --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .

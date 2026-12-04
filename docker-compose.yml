@@ -36,7 +36,9 @@
 # `build:` block) and may come from the shell environment or the `.env` file.
 # `BUILD_PROXY` is empty by default => the build uses a direct internet
 # connection. `network: host` (Linux only) lets the build container reach a
-# host-side proxy on 127.0.0.1.
+# host-side proxy on 127.0.0.1. `CARGO_MIRROR` is empty by default => cargo
+# talks to index.crates.io; set it to a sparse mirror when that index stalls on
+# "Updating crates.io index" (see the Dockerfile).
 #
 # Then (pick one entrypoint):
 #   * Direct:        POST http://localhost:3000/v1/agents  (CLOUD_PORT)
@@ -76,6 +78,8 @@ services:
       network: host
       args:
         BUILD_PROXY: ${BUILD_PROXY:-}
+        # Sparse crates.io mirror; empty = index.crates.io (see Dockerfile).
+        CARGO_MIRROR: ${CARGO_MIRROR:-}
         DOCKER_GID: ${DOCKER_GID:-998}
     depends_on:
       postgres:

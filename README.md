@@ -501,10 +501,11 @@ docker run --rm -v "$HOME/.ariacompute/skills:/skills" alpine:3.21 chown 10001:1
 # 2) Sandbox image: the cloud never pulls it; build it once if it is missing locally
 just sandbox-image
 
-# 3) Build the cloud image: PIP_INDEX_URL pins a reachable PyPI mirror; BUILD_PROXY may be left empty; DOCKER_GID must match the host docker.sock group
+# 3) Build the cloud image: PIP_INDEX_URL pins a reachable PyPI mirror; BUILD_PROXY may be left empty; CARGO_MIRROR keeps cargo off index.crates.io (its bulk sparse fetch stalls behind a proxy); DOCKER_GID must match the host docker.sock group
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
+  --build-arg CARGO_MIRROR=sparse+https://mirrors.ustc.edu.cn/crates.io-index/ \
   --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .
