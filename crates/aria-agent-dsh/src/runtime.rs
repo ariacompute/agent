@@ -80,6 +80,24 @@ fn prompt_params(session: &str, input: &str) -> Value {
     })
 }
 
+/// `initialize` handshake payload.
+///
+/// camelCase throughout, and both answerers are advertised. dsh's SDK sends
+/// `approvalRequests` (the snake_case spelling is silently ignored) and adds
+/// `capabilities.userQuestions` when the host can answer a question; without
+/// the capability the runtime keeps its own answerers and reports a question as
+/// "no user-questions answerer accepted the request" without ever sending
+/// `user-question/ask`.
+fn initialize_params(cfg: &DshConfig) -> Value {
+    json!({
+        "cwd": cfg.cwd.to_string_lossy(),
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "approvalRequests": true,
+        "capabilities": {"userQuestions": true},
+    })
+}
+
 /// Everything needed to start one harness runtime.
 #[derive(Debug, Clone)]
 pub struct DshConfig {
@@ -463,19 +481,7 @@ impl DshRuntime {
         let arc = Arc::new(client.clone());
         arc.start_reader(handler);
         let init = client
-            .call(
-                METHOD_INITIALIZE,
-                json!({
-                    "cwd": cfg.cwd.to_string_lossy(),
-                    "provider": cfg.provider,
-                    "model": cfg.model,
-                    // camelCase: dsh's SDK sends `approvalRequests` and ignores
-                    // the snake_case spelling, which silently left this host
-                    // with no approval addressee.
-                    "approvalRequests": true,
-                }),
-                cfg.init_timeout,
-            )
+            .call(METHOD_INITIALIZE, initialize_params(&cfg), cfg.init_timeout)
             .await;
         if let Err(e) = init {
             // A container whose handshake failed must not keep billing.
@@ -962,6 +968,18 @@ mod tests {
         // runtime silently drops is how "danger-full-access" looked configured.
         assert!(params.get("permissionMode").is_none());
         assert!(params.get("blocks").is_none());
+    }
+
+    #[test]
+    fn the_handshake_advertises_both_answerers() {
+        let cfg = DshConfig::for_session(Path::new("/srv"), "s1", "m");
+        let params = initialize_params(&cfg);
+        assert_eq!(params["approvalRequests"], true);
+        // Without this dsh never sends `user-question/ask` at all.
+        assert_eq!(params["capabilities"]["userQuestions"], true);
+        // The snake_case spellings are ignored by the runtime; never send them.
+        assert!(params.get("approval_requests").is_none());
+        assert!(params["capabilities"].get("user_questions").is_none());
     }
 
     #[test]

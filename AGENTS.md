@@ -339,7 +339,10 @@ kept as an explicit `native` fallback (ADR-0019).
      `initialize`, `{sessionId, toolName, callId, reason}` in `approval/request`,
      and `{"outcome": "allowed-once"|"rejected"|"cancelled"}` in the answer —
      the snake_case spelling is silently ignored, which is how a deployment ended
-     up with "no approval channel". The question sibling is
+     up with "no approval channel". The handshake must also advertise
+     `capabilities: {"userQuestions": true}` — without it the runtime keeps its
+     own answerer and never sends `user-question/ask` (the model sees "no
+     user-questions answerer accepted the request"). The question method is
      `user-question/ask` — not `ask_user_question`, which is only the tool name —
      with `{requestId, sessionId, questions: [{id, question, options?}]}` and
      `{"answers": [{"id", "selected": [...], "custom"?}]}` (one entry per

@@ -59,11 +59,17 @@ Python SDK's public surface:
 
 | Ours | dsh 0.2.x |
 |---|---|
-| `initialize {approval_requests: true}` | `{approvalRequests: true}` — the snake_case key is **ignored**, which is why `approval_mode = "auto"` still produced "no approval channel is available" |
+| `initialize {approval_requests: true}` | `{approvalRequests: true, capabilities: {"userQuestions": true}}` — both snake_case spellings are **ignored**, which is why `approval_mode = "auto"` still produced "no approval channel is available" and why a question never left the runtime at all |
 | `approval/request {tool}` | `{sessionId, toolName, callId, reason}` |
 | answer `{"decision": "allow"}` | `{"outcome": "allowed-once" \| "rejected" \| "cancelled"}` |
 | method `ask_user_question {question, options}` | method `user-question/ask` with `{requestId, sessionId, questions: [{id, question, options?}]}` — `ask_user_question` is the *tool* name, so every question fell through to "method not found" |
 | answer `{"answer": "…"}` | `{"answers": [{"id", "selected": [...], "custom"?}]}` (or `{"cancelled": true}`); one entry per original id, and an empty list is not an approval |
+
+The capability flag is not optional: without `capabilities.userQuestions` the
+runtime keeps its own answerer and reports `no user-questions answerer accepted
+the request` locally, so `user-question/ask` is never sent — measured by turning
+`aria_agent_dsh` to debug and watching an empty dispatch log while the model
+reported exactly that error.
 
 And the session's preset is **not client-settable**: the runtime composes
 `workspace-write`, refuses a mutating call when no backend implements it, and
@@ -119,7 +125,8 @@ Turning tools on is one explicit line in `.env`.
   internet except through the proxy. That is the ADR-0027 premise, now stated
   for the tool path too.
 * `ask_user_question` had the same class of drift and is fixed the same way: the
-  request is `user-question/ask` with a `questions` batch, the answer is
+  handshake advertises `capabilities.userQuestions`, the request is
+  `user-question/ask` with a `questions` batch, the answer is
   `{"answers": [{id, selected, custom?}]}`, and both live in
   `approval::user_question_params` / `approval::answer_questions`. A deployment
   that installs no question provider still fails closed (`NoQuestions` ⇒ a

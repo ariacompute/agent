@@ -1804,6 +1804,12 @@ M52 记下「等真实 payload 再改」。本轮从镜像里的 SDK 取到权�
 - **方法名错了**：`ask_user_question` 是模型调用的**工具名**，运行时发给宿主的 JSON-RPC 方法是
   `user-question/ask`。我们按工具名注册，于是每个提问在 dispatch 层就变成
   `-32601 method not found`，根本到不了桥。
+- **还差一个握手开关**：改完方法名后真机仍然报 `no user-questions answerer accepted the request`，
+  且把 `aria_agent_dsh` 开到 debug 后 dispatch 日志是**空的**——运行时压根没发请求。原因在
+  `client.py:181`：SDK 只有在装了提问回调时才发
+  `initialize {capabilities: {"userQuestions": true}}`。没有这个能力位，dsh 保留自己的应答器并
+  在本地直接报错。`initialize_params` 现在同时发 `approvalRequests` 与
+  `capabilities.userQuestions`。
 - **参数是批次**：`{requestId, sessionId, questions: [{id, question, options?}]}`；每个 question
   至少要有字符串 `id` 与 `question`（SDK 自己也这样校验，不满足回 `-32602`）。
 - **回包是每问一项**：`{"answers": [{"id", "selected": [...], "custom"?}]}`，每个原始 id 恰好
@@ -1819,10 +1825,21 @@ M52 记下「等真实 payload 再改」。本轮从镜像里的 SDK 取到权�
 效果：云端仍装 `NoQuestions`，所以没有提问通道的部署继续失败即拒绝（默认行为不变）；但 A2A
 任务现在真的会停在 `input-required`，`tasks/resume` 带回的答案会按 dsh 的形状交回运行时。
 
-Verified：`cargo test -p aria-agent-dsh --lib` 147 passed；`cargo test -p aria-agent-cloud --lib`
+实测（宿主二进制 + 真沙箱镜像 + 真网关，`RUST_LOG=info,aria_agent_dsh=debug`）：
+
+- 强制提问的 turn 里日志出现
+  `dsh server request method=user-question/ask`，紧跟
+  `dsh request refused method=user-question/ask code=-32002 user question unavailable: ... no user-question provider is configured (headless run)`。
+  即请求确实发自运行时、并被我们的桥按新形状解析（未加能力位时这里**什么都没有**）。
+- A2A：`message/send` 返回 `status.state = input-required`，`status.message` 就是问题原文；
+  `tasks/resume {id, metadata:{answer:"staging"}}` 后任务转 `working → completed`，最终产物里
+  模型说「The user answered "staging"」——说明我们回的
+  `{"answers":[{id, selected: [], custom: "staging"}]}` 被运行时接受并交回模型。
+
+Verified：`cargo test -p aria-agent-dsh --lib` 148 passed；`cargo test -p aria-agent-cloud --lib`
 （真 Postgres）341 passed；`cargo test --workspace` 全绿；`cargo fmt --all -- --check` 与
 `cargo clippy -p aria-agent-cloud -p aria-agent-dsh --all-targets -- -D warnings` 通过；
-`scripts/coverage.sh` 两趟均 `lines included: 39121/39121 (100.00%)`。另外用镜像里的 SDK 本体
+`scripts/coverage.sh` 两趟均 `lines included: 39125/39125 (100.00%)`。另外用镜像里的 SDK 本体
 校验了两个方向：`UserQuestionRequest.model_validate` 接受
 `{requestId, sessionId, questions:[{id, question, options}]}`，`UserQuestionAnswer.model_validate`
 接受 `{"answers":[{id, selected}]}` 与 `{"answers":[{id, selected: [], custom}]}`，
