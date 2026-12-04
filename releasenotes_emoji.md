@@ -92,6 +92,8 @@ Rust / Swift / Kotlin SDK 都是薄 HTTP 客户端，不在端侧内嵌运行时
 AGENT_CLOUD_API_KEY=<强随机 API 密钥>
 POSTGRES_PASSWORD=<强随机密码>
 AGENT_EGRESS_MODE=denylist
+AGENT_PERMISSION_PRESET=danger_full_access
+DSH_PERMISSION_MODE=danger-full-access
 AGENT_CREDENTIALS_DIR=/app/.aria/credentials
 AGENT_CREDENTIAL_MASTER_KEY=<强随机口令>
 AGENT_RSI_SKILLS_DIR=/app/.aria/skills
@@ -102,6 +104,14 @@ DSH_THINKING_FILTER_BIND=0.0.0.0:8787
 DSH_THINKING_FILTER_URL=http://172.17.0.1:8787
 DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 ```
+
+- `AGENT_PERMISSION_PRESET=danger_full_access`（`DSH_PERMISSION_MODE` 是它的 dsh 作用域
+  别名）：dsh 自己的 `workspace-write` 后端在随附沙箱镜像里没有 `bwrap`，Docker 默认
+  seccomp 又禁止它所需的 user namespace，所以保持默认预设时每次 `bash` 升级都被
+  `/v1` 桥回答 `DenyAll`，命令从不执行；改成 `danger_full_access` 后同一次升级回答
+  `AutoAllow`，`/v1` 的 turn 才真正跑到沙箱里。A2A 仍是真人通道：`PausingHitl` 把任务
+  停在 `input-required`，等 `tasks/resume` 决定。容器加固（`cap_drop=ALL`、
+  `no-new-privileges`、非 root 10001）不变，放宽的只是容器内部执行范围。
 
 - `A2A_DEFAULT_AGENT=agent-dsh` 指向 `ensure_schema` 预置的 `agent-dsh`（显示名
   `Agent DSH`；卡片 `name` 与 `description` 取该显示名，分别为 `Agent DSH` 与

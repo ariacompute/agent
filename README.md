@@ -447,6 +447,8 @@ Set these in `.env` (never put the real secrets in `.env.example`):
 AGENT_CLOUD_API_KEY=<strong random API key>
 POSTGRES_PASSWORD=<strong random password>
 AGENT_EGRESS_MODE=denylist
+AGENT_PERMISSION_PRESET=danger_full_access
+DSH_PERMISSION_MODE=danger-full-access
 AGENT_CREDENTIALS_DIR=/app/.aria/credentials
 AGENT_CREDENTIAL_MASTER_KEY=<strong random passphrase>
 AGENT_RSI_SKILLS_DIR=/app/.aria/skills
@@ -457,6 +459,21 @@ DSH_THINKING_FILTER_BIND=0.0.0.0:8787
 DSH_THINKING_FILTER_URL=http://172.17.0.1:8787
 DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 ```
+
+`AGENT_PERMISSION_PRESET=danger_full_access` (with `DSH_PERMISSION_MODE` as its
+dsh-scoped alias) is what makes the tool layer usable here. dsh runs its own
+`workspace-write` mode inside the sandbox image, but that backend needs `bwrap`,
+which the image does not ship, and Docker's default seccomp refuses the user
+namespace bubblewrap requires. Left at the `workspace_write` default, every
+`bash` call asks the host to escalate, the `/v1` bridge answers `DenyAll` (there
+is no human channel on that surface), and the command never runs. With
+`danger_full_access` the same escalation is answered `AutoAllow`, so `/v1` runs
+execute. A2A is unaffected either way: dsh still makes the request and
+`PausingHitl` parks the task on `input-required` until `tasks/resume` decides,
+so the approval stays a human decision there. The sandbox container remains
+hardened (`cap_drop=ALL`, `no-new-privileges`, non-root uid 10001), so this
+widens what runs *inside* the container, never its boundary; a deployment that
+does not want sandboxed tools keeps `workspace_write` and gets refusals.
 
 `A2A_DEFAULT_AGENT=agent-dsh` points the bare `/a2a` routes at the seeded agent
 with id `agent-dsh`. The well-known card takes that agent's display name and

@@ -415,6 +415,8 @@ BASE_URL=http://localhost:3000 bash scripts/test-api.sh
 AGENT_CLOUD_API_KEY=<强随机 API 密钥>
 POSTGRES_PASSWORD=<强随机密码>
 AGENT_EGRESS_MODE=denylist
+AGENT_PERMISSION_PRESET=danger_full_access
+DSH_PERMISSION_MODE=danger-full-access
 AGENT_CREDENTIALS_DIR=/app/.aria/credentials
 AGENT_CREDENTIAL_MASTER_KEY=<强随机口令>
 AGENT_RSI_SKILLS_DIR=/app/.aria/skills
@@ -425,6 +427,17 @@ DSH_THINKING_FILTER_BIND=0.0.0.0:8787
 DSH_THINKING_FILTER_URL=http://172.17.0.1:8787
 DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 ```
+
+`AGENT_PERMISSION_PRESET=danger_full_access`（`DSH_PERMISSION_MODE` 是它的 dsh
+作用域别名）是这里让工具层真正可用的取值。dsh 在沙箱镜像里跑的是自己的
+`workspace-write` 模式，但该后端需要 `bwrap`，镜像并不提供，而 Docker 默认 seccomp
+又禁止它所需的 user namespace。保持默认的 `workspace_write` 时，每次 `bash` 调用都会
+向宿主申请升级，`/v1` 桥回答 `DenyAll`（该接口没有真人通道），命令因此从不执行；
+改成 `danger_full_access` 后同一次升级被回答 `AutoAllow`，`/v1` 的 turn 就能真正执行。
+A2A 不受影响：dsh 照样发请求，`PausingHitl` 把任务停在 `input-required`，直到
+`tasks/resume` 给出决定——审批在那里仍然是真人决定。沙箱容器依旧加固
+（`cap_drop=ALL`、`no-new-privileges`、非 root uid 10001），所以放宽的只是容器**内部**
+的执行范围，不是容器边界；不需要沙箱内工具的部署保持 `workspace_write`，得到的是拒绝。
 
 `A2A_DEFAULT_AGENT=agent-dsh` 把裸 `/a2a` 指向已预置的 `agent-dsh` 智能体。
 well-known 卡片取该智能体的显示名与 `{name} (A2A agent)` 描述，因此预置值对外
