@@ -1850,6 +1850,17 @@ Verified：`cargo test -p aria-agent-dsh --lib` 148 passed；`cargo test -p aria
 `list_reports(&admin, 10)` 就取不到刚插入的那行（本机实测第 12 行开始红）。现在按同文件
 `corrupt_findings_are_a_config_error` 的写法在末尾删掉自己那一行。
 
+## M54 — compose 里 nginx 的健康检查
+
+`agent-nginx-1` 长期 `unhealthy`，但 `wget http://127.0.0.1/healthz` 在容器内返回 `ok`、宿主访问
+`localhost:80/healthz` 也是 200。原因是 `docker-compose.yml` 的探针写成
+`http://localhost/healthz`：容器内 `localhost` 解析为 `::1`，而 nginx 只监听 IPv4，alpine 的
+`wget` 又没有 curl 那种 Happy Eyeballs 回退，于是永远 `Connection refused`（failing streak 37）。
+改成 `http://127.0.0.1/healthz` 并注明原因。cloud 的探针用 `curl http://localhost:3000/healthz`，
+能自动回退到 IPv4，未动。
+
+Verified：`docker compose config --quiet` 通过；`docker compose up -d nginx` 后
+`State.Health.Status = healthy`、`FailingStreak = 0`、最近一次探针输出 `ok`。
 
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
