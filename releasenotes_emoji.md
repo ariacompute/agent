@@ -65,7 +65,8 @@ Rust / Swift / Kotlin SDK 都是薄 HTTP 客户端，不在端侧内嵌运行时
   强制模式（移除 sandbox 默认路由）、JSONL 审计、生命周期计量、加密凭据库与空闲挂起。
 - 🌐 **Web 工具**：`web_fetch` / `web_search` 仅在出网策略真能服务时挂载；两者都做拼写
   与解析地址的公网闸门、逐跳复查重定向，并绕开 `HTTP(S)_PROXY`（代理会替目标解析，
-  把检查移到闸门之外）。`ARIA_WEB_SEARCH_URL` 默认指向公网免密钥的 Scaff Search，
+  把检查移到闸门之外）。仓库发运的 `.env` 模板把 `ARIA_WEB_SEARCH_URL` 指向公网免密钥的
+  Scaff Search（代码本身没有默认值，未设置则 `web_search` 不可用），
   响应既接受顶层 `{title,url,snippet}` 数组，也接受其 `results` 包装。
 - 🤝 **同一端口也是 A2A agent**：公开 `/.well-known/agent-card.json`，`A2A_DEFAULT_AGENT`
   决定裸 `/a2a` 背后的智能体；`contextId` 复用 `agent_sessions.id`，支持 JSON-RPC、

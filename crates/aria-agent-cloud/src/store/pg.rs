@@ -743,28 +743,6 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     ] {
         pool.execute(stmt).await?;
     }
-    // Seed the default agent. The statements are idempotent: the first UPDATE
-    // renames the legacy seed (`playground-demo`) in place and is skipped once
-    // `agent-dsh` exists; the INSERT re-creates a missing one; the last UPDATE
-    // converges a row seeded by an older release (`agent-dsh` / `Agent Demo`)
-    // without clobbering a name an operator set through the API.
-    pool.execute(
-        "UPDATE agents SET id = 'agent-dsh', name = 'Agent DSH' \
-         WHERE id = 'playground-demo' \
-           AND NOT EXISTS (SELECT 1 FROM agents WHERE id = 'agent-dsh')",
-    )
-    .await?;
-    pool.execute(
-        "INSERT INTO agents (id, name, principal_id) \
-         VALUES ('agent-dsh', 'Agent DSH', 'admin') \
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .await?;
-    pool.execute(
-        "UPDATE agents SET name = 'Agent DSH' \
-         WHERE id = 'agent-dsh' AND name = 'Agent Demo'",
-    )
-    .await?;
     // Recursive self-improvement tables (ADR-0026). Kept in their own module so
     // the RSI DDL lives next to the queries that use it.
     super::pg_rsi::ensure_rsi_schema(pool).await?;
@@ -781,6 +759,31 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     ] {
         pool.execute(sql).await?;
     }
+    // Seed last, once every table exists: the migration below also touches
+    // `a2a_tasks`, which the replay above creates. The data migration goes
+    // first, because it folds a legacy seed id (`agent-demo` from v1.15.x,
+    // `playground-demo` from older releases) onto `agent-dsh` together with
+    // every child reference, so the INSERT sees a free target id and an upgrade
+    // keeps exactly one seeded agent. The file is one simple-query batch, i.e.
+    // one transaction, and its statements are idempotent. The INSERT re-creates
+    // a missing row, and the last UPDATE converges a row seeded by an older
+    // release (`agent-dsh` / `Agent Demo`) without clobbering a name an operator
+    // set through the API.
+    pool.execute(include_str!(
+        "../../../../migrations/0011_converge_seed_agent_id.sql"
+    ))
+    .await?;
+    pool.execute(
+        "INSERT INTO agents (id, name, principal_id) \
+         VALUES ('agent-dsh', 'Agent DSH', 'admin') \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .await?;
+    pool.execute(
+        "UPDATE agents SET name = 'Agent DSH' \
+         WHERE id = 'agent-dsh' AND name = 'Agent Demo'",
+    )
+    .await?;
     Ok(())
 }
 
@@ -985,5 +988,153 @@ mod tests {
             .await
             .expect("seeded default agent");
         assert_eq!(name, "Agent DSH");
+    }
+
+    /// Stage what an older release left behind: one seed row plus a child row in
+    /// every table that carries `agent_id`. `tag` keeps the primary keys of a
+    /// second staging round apart.
+    async fn stage_legacy_seed(pool: &PgPool, legacy: &str, tag: &str) {
+        sqlx::query(
+            "INSERT INTO agents (id, name, principal_id, instructions) \
+             VALUES ($1, 'Agent Demo', 'admin', 'legacy instructions')",
+        )
+        .bind(legacy)
+        .execute(pool)
+        .await
+        .expect("stage the legacy agent");
+        sqlx::query(
+            "INSERT INTO runs (id, agent_id, session, input, output) \
+             VALUES ($1, $2, $3, 'in', 'out')",
+        )
+        .bind(format!("run-{tag}"))
+        .bind(legacy)
+        .bind(format!("session-{tag}"))
+        .execute(pool)
+        .await
+        .expect("stage a run");
+        sqlx::query(
+            "INSERT INTO agent_sessions (id, principal_id, agent_id) VALUES ($1, 'admin', $2)",
+        )
+        .bind(format!("session-{tag}"))
+        .bind(legacy)
+        .execute(pool)
+        .await
+        .expect("stage a session");
+        sqlx::query(
+            "INSERT INTO session_turns (id, principal_id, session_id, agent_id, status) \
+             VALUES ($1, 'admin', $2, $3, 'done')",
+        )
+        .bind(format!("turn-{tag}"))
+        .bind(format!("session-{tag}"))
+        .bind(legacy)
+        .execute(pool)
+        .await
+        .expect("stage a turn");
+        sqlx::query(
+            "INSERT INTO a2a_tasks (task_id, principal_id, agent_id, context_id, turn_id, \
+                 state, created_at_ms, updated_at_ms) \
+             VALUES ($1, 'admin', $2, $3, $4, 'done', 0, 0)",
+        )
+        .bind(format!("task-{tag}"))
+        .bind(legacy)
+        .bind(format!("session-{tag}"))
+        .bind(format!("turn-{tag}"))
+        .execute(pool)
+        .await
+        .expect("stage an A2A task");
+    }
+
+    /// DB-gated: an upgrade from a database seeded as `agent-demo` must fold that
+    /// row onto `agent-dsh` and carry `runs` / `agent_sessions` / `session_turns`
+    /// / `a2a_tasks` with it. `runs.agent_id` has a foreign key in databases
+    /// built from `migrations/0001_init.sql`, so the successor row has to exist
+    /// before the children move. A throwaway database keeps the staged legacy
+    /// state away from the shared fixture database.
+    #[tokio::test]
+    async fn a_legacy_seed_id_is_converged_with_its_child_rows() {
+        let pool = crate::pg_testkit::db_or_skip!(crate::pg_testkit::maybe_pool().await);
+        let database = format!("aria_seed_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&pool)
+            .await
+            .expect("create probe database");
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let probe_url = match url.rsplit_once('/') {
+            Some((base, _)) => format!("{base}/{database}"),
+            None => panic!("DATABASE_URL has no database segment"),
+        };
+        let probe = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&probe_url)
+            .await
+            .expect("connect to probe database");
+
+        ensure_schema(&probe).await.expect("schema applies");
+        probe
+            .execute(
+                "ALTER TABLE runs ADD CONSTRAINT runs_agent_id_fkey \
+                 FOREIGN KEY (agent_id) REFERENCES agents(id)",
+            )
+            .await
+            .expect("add the foreign key migrations/0001_init.sql creates");
+        probe
+            .execute("DELETE FROM agents WHERE id = 'agent-dsh'")
+            .await
+            .expect("drop the freshly seeded successor");
+        stage_legacy_seed(&probe, "agent-demo", "one").await;
+
+        ensure_schema(&probe).await.expect("schema applies again");
+
+        let legacy: i64 = sqlx::query_scalar("SELECT count(*) FROM agents WHERE id = 'agent-demo'")
+            .fetch_one(&probe)
+            .await
+            .expect("count the legacy row");
+        assert_eq!(legacy, 0, "the legacy seed id must be gone");
+        let (name, instructions): (String, Option<String>) =
+            sqlx::query_as("SELECT name, instructions FROM agents WHERE id = 'agent-dsh'")
+                .fetch_one(&probe)
+                .await
+                .expect("the converged successor");
+        assert_eq!(name, "Agent DSH");
+        assert_eq!(
+            instructions.as_deref(),
+            Some("legacy instructions"),
+            "the rename must copy the row, not re-seed an empty one"
+        );
+        for table in ["runs", "agent_sessions", "session_turns", "a2a_tasks"] {
+            let moved: i64 = sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM {table} WHERE agent_id = 'agent-dsh'"
+            ))
+            .fetch_one(&probe)
+            .await
+            .expect("count the moved rows");
+            assert_eq!(moved, 1, "{table} still points at the legacy seed id");
+        }
+
+        // The v1.16.0 shape: the new id was seeded next to the old row. Its
+        // children follow the successor and the duplicate row goes away.
+        stage_legacy_seed(&probe, "agent-demo", "two").await;
+        ensure_schema(&probe)
+            .await
+            .expect("schema applies a third time");
+        let seeds: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agents WHERE id IN ('agent-demo', 'agent-dsh')",
+        )
+        .fetch_one(&probe)
+        .await
+        .expect("count the seed rows");
+        assert_eq!(seeds, 1, "the two seed rows must converge into one");
+        let tasks: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM a2a_tasks WHERE agent_id = 'agent-dsh'")
+                .fetch_one(&probe)
+                .await
+                .expect("count the A2A tasks");
+        assert_eq!(tasks, 2, "the later task must follow the successor too");
+
+        probe.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&pool)
+            .await
+            .expect("drop probe database");
     }
 }

@@ -185,11 +185,14 @@ kept as an explicit `native` fallback (ADR-0019).
    is breaking for every SDK and downstream — update `event_envelope.rs`, its
    tests, both SDKs, the READMEs and the binding examples together.
 10. **Default agent seed.** `ensure_schema` seeds `id: agent-dsh` /
-    `name: Agent DSH` (admin-owned) and renames a legacy `playground-demo` row
-    in place. Rows still named `Agent Demo` are converged to `Agent DSH`, so the
-    public A2A card (name + `"{name} (A2A agent)"` description) follows the
-    display name of the agent selected by `A2A_DEFAULT_AGENT`. All statements
-    are idempotent.
+    `name: Agent DSH` (admin-owned) and folds a legacy seed id (`agent-demo`, or
+    the older `playground-demo`) onto it through
+    `migrations/0011_converge_seed_agent_id.sql`, which copies the row and
+    re-points `runs` / `agent_sessions` / `session_turns` / `a2a_tasks` in one
+    transaction (the `runs` foreign key requires the successor row first). Rows
+    still named `Agent Demo` are converged to `Agent DSH`, so the public A2A card
+    (name + `"{name} (A2A agent)"` description) follows the display name of the
+    agent selected by `A2A_DEFAULT_AGENT`. All statements are idempotent.
 11. **Downstream migrations are follow-ups, not in-repo edits.** The playground,
     serve and cockpit adaptations are tracked in `docs/followups/*.md`; do not
     edit those repositories as part of an agent-repo change.

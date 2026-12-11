@@ -1,5 +1,66 @@
 # Release notes
 
+## A tool-permission preset, dsh questions on the real wire format, and search shipped in the template
+
+v1.16.0 adds a deployment-level tool-permission preset, fixes the dsh question
+channel (every question used to fail as `-32601` because the tool name was sent
+as the JSON-RPC method), and turns web search on in the shipped template. The
+seeded default agent changes name, and the upgrade now carries the old row's
+history across instead of leaving it behind.
+
+### Highlights
+
+- **One permission knob, validated at boot** — `AGENT_PERMISSION_PRESET`
+  accepts `read_only`, `workspace_write` (the code default) and
+  `danger_full_access`; it is read once (`app::agent_config`), and an unknown
+  spelling fails boot instead of silently narrowing every turn. An explicit
+  preset wins over `DSH_PERMISSION_MODE`, which is only honoured when
+  `harness=dsh`. Only `danger_full_access` installs `AutoAllow` in the dsh pool;
+  every other preset is `DenyAll`.
+- **Questions travel as `user-question/ask`** — the dsh harness sent the tool
+  name `ask_user_question` as the method and announced `approval_requests` in
+  snake case, which dsh ignored, so each question came back `-32601`. The
+  request is now a batch (`{requestId, sessionId, questions:[{id, question,
+  options?}]}`) and every answer is one `{answers:[{id, selected, custom?}]}`
+  entry: a matched label goes to `selected`, anything else to `custom`.
+- **Fail closed, and say why** — an unavailable channel answers JSON-RPC
+  `-32001` / `-32002` with the reason and never falls back to allow; an empty
+  `answers` array is no longer read as implicit approval. The pool bridge and
+  the A2A bridge (`PausingHitl`) share the same `approval::*` request/response
+  shapes, so the two cannot drift apart again.
+- **Search works from a fresh `.env`** — the provider accepts the Scaff
+  `{results:[…]}` envelope in addition to a bare array, and the template points
+  `ARIA_WEB_SEARCH_URL` at the public keyless Scaff endpoint. The variable still
+  has **no code default**: unset means `web_search` answers `Unavailable` and
+  `web_fetch` is unaffected. The template endpoint is a third party — replace it
+  before depending on its availability or sending it your queries.
+- **The default agent is `Agent DSH`** — the seed is `id: agent-dsh`, `name:
+  Agent DSH`, and the A2A card's name and description follow the display name,
+  so `A2A_DEFAULT_AGENT=agent-dsh` publishes `Agent DSH (A2A agent)`. A database
+  that still carries `agent-demo` (or the older `playground-demo`) has that row
+  folded onto `agent-dsh` on boot: the row is copied and `runs` /
+  `agent_sessions` / `session_turns` / `a2a_tasks` follow it, in one idempotent
+  transaction. A name an operator set through the API is kept.
+- **Compose is production-shaped** — the nginx healthcheck probes `127.0.0.1`,
+  the `proxy` enforcement mode leaves `AGENT_EGRESS_NETWORK` unset (it starts no
+  network and no proxy), the thinking-filter relay is published on `8787` for
+  the sandbox, the template enables the encrypted credential store, and the
+  cloud image build reads a sparse crates.io mirror.
+- **Documented endpoints are a test now** — a conventions guard compares every
+  `/v1/...` path in the docs with the routes the router registers, and the ghost
+  governance-policy endpoint references are gone.
+
+### Upgrading
+
+- Review `AGENT_PERMISSION_PRESET` and `AGENT_EGRESS_ENFORCEMENT` against your
+  own `.env`. The shipped template selects `danger_full_access` and, in `proxy`
+  mode, creates no egress network, so copying it means the sandbox runs tools
+  with host-direct network access. The template also still ships
+  `AGENT_CREDENTIAL_MASTER_KEY=your-credential-master-key`; replace it before
+  the service is reachable.
+- The seed migration runs at boot. `GET /v1/agents` should show one seeded agent
+  (`agent-dsh`) after the upgrade; no manual SQL is needed.
+
 ## A create-only policy write is a 409, and the browser catalog is down to four engines
 
 Two findings from the v14 completeness assessment were places where the docs and

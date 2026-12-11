@@ -56,9 +56,11 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   vector + keyword recall. pgvector missing ⇒ startup fails (ADR-0010).
 * **Default agent.** `ensure_schema` seeds `id: agent-dsh` /
   `name: Agent DSH` (admin-owned) so a fresh deployment is usable immediately;
-  rows seeded as `Agent Demo` converge in place, and the A2A card's name and
-  description follow the display name of the agent selected by
-  `A2A_DEFAULT_AGENT`.
+  a legacy `agent-demo` (or the older `playground-demo`) row converges onto
+  that id together with its `runs` / `agent_sessions` / `session_turns` /
+  `a2a_tasks` references, rows seeded as `Agent Demo` converge in place, and the
+  A2A card's name and description follow the display name of the agent selected
+  by `A2A_DEFAULT_AGENT`.
 
 ## 3. Agent SDKs
 * **JS**: `sdk/js` → npm `@ariacompute/agent`. Mirrors `@openai/agents`:
@@ -700,8 +702,9 @@ The committed compose file is the production example, not just a dev scaffold:
   `DOCKER_GID` matching `stat -c '%g' /var/run/docker.sock`. This matches the
   seeded agent id, so bare `/a2a` and the well-known card resolve on a fresh
   deployment; pointing the env at an unknown id would still answer
-  `agent_not_found`. `ARIA_WEB_SEARCH_URL` defaults to the public keyless Scaff
-  Search endpoint, so `web_search` and `web_fetch` both work; an empty value
+  `agent_not_found`. The shipped `.env` template points `ARIA_WEB_SEARCH_URL` at
+  the public keyless Scaff Search endpoint, so `web_search` and `web_fetch` both
+  work there; in code the variable has no default, so an unset (or empty) value
   disables search. Template `AGENT_CLOUD_API_KEY` / `POSTGRES_PASSWORD` are
   still placeholders and must be replaced before the service is exposed.
 * With no `egress_policies` row, `GET /v1/governance/egress-policy` reports the

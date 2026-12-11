@@ -1,5 +1,52 @@
 # 发布说明
 
+## 工具权限预设、dsh 提问改走真实线格式，模板默认带 web search
+
+v1.16.0 新增部署级工具权限预设，修好 dsh 的提问通道（此前把工具名当成 JSON-RPC
+方法名，每个提问都变成 `-32601`），并让发运模板开箱带 web search。预置默认智能体
+改了名字，升级时旧行的历史也会一起迁过来，而不是留在旧 id 下。
+
+### 主要变更
+
+- **一个权限旋钮，boot 期校验** —— `AGENT_PERMISSION_PRESET` 取值
+  `read_only` / `workspace_write`（代码默认）/ `danger_full_access`，只在
+  `app::agent_config` 读一次；拼写不认识就**启动失败**，不会悄悄收窄每一轮。
+  显式预设压过 `DSH_PERMISSION_MODE`，后者只在 `harness=dsh` 时生效。dsh 池里
+  只有 `danger_full_access` 装 `AutoAllow`，其余一律 `DenyAll`。
+- **提问走 `user-question/ask`** —— 之前把工具名 `ask_user_question` 当成方法名，
+  握手又用 snake_case 的 `approval_requests`（被 dsh 静默忽略），于是每个提问都回
+  `-32601`。现在请求是一批
+  `{requestId, sessionId, questions:[{id, question, options?}]}`，回包每问一项
+  `{answers:[{id, selected, custom?}]}`：命中标签进 `selected`，否则进 `custom`。
+- **失败即拒绝，并说明原因** —— 通道不可用时回 JSON-RPC `-32001` / `-32002` 并带
+  原因，**绝不**回落成 allow；空的 `answers` 也不再被当成隐式批准。池桥与 A2A 桥
+  （`PausingHitl`）共用同一份 `approval::*` 请求/回包形状，不会再各写一套。
+- **新 `.env` 就能搜** —— provider 除了裸数组，还接受 Scaff 的 `{results:[…]}` 包装；
+  模板把 `ARIA_WEB_SEARCH_URL` 指向公网免密钥的 Scaff 端点。该变量仍然**没有代码
+  默认值**：未设置时 `web_search` 回 `Unavailable`，`web_fetch` 不受影响。模板里的
+  端点是第三方服务，依赖它的可用性、或把查询发给它之前，请先替换。
+- **默认智能体是 `Agent DSH`** —— 预置 `id: agent-dsh` / `name: Agent DSH`，A2A
+  卡片的 name 与 description 跟随显示名，所以 `A2A_DEFAULT_AGENT=agent-dsh` 对外
+  发布 `Agent DSH (A2A agent)`。库里仍有 `agent-demo`（或更老的
+  `playground-demo`）时，boot 会把该行收敛到 `agent-dsh`：行内容整体复制，
+  `runs` / `agent_sessions` / `session_turns` / `a2a_tasks` 的引用一并跟着走，
+  在一个幂等事务里完成；运营通过 API 设过的名字不会被覆盖。
+- **compose 生产化** —— nginx healthcheck 探 `127.0.0.1`；`proxy` 强制模式下
+  `AGENT_EGRESS_NETWORK` 留空（既不建网络也不起代理）；thinking-filter 中继发布到
+  `8787` 供沙箱访问；模板开启加密凭据库；cloud 镜像构建走 sparse crates 镜像。
+- **文档里的端点现在会被测** —— conventions 新增守卫，把文档里每个 `/v1/...`
+  路径与路由实际注册的路径逐条比对；此前那个并不存在的治理策略端点引用已全部清除。
+
+### 升级
+
+- 请对照自己的 `.env` 复核 `AGENT_PERMISSION_PRESET` 与
+  `AGENT_EGRESS_ENFORCEMENT`。发运模板选的是 `danger_full_access`，而 `proxy`
+  模式不建出网网络，照抄模板等于让沙箱里的工具直连公网。模板里的
+  `AGENT_CREDENTIAL_MASTER_KEY=your-credential-master-key` 仍是占位口令，对外暴露
+  服务前必须替换。
+- 种子迁移在 boot 时自动执行。升级后 `GET /v1/agents` 应只剩一个预置智能体
+  （`agent-dsh`），无需手工 SQL。
+
 ## 治理 create-only 写入返回 409，浏览器目录只剩四个引擎
 
 v14 完整性评估里有两条「文档与测试各说各话」的行为：create-only 的治理写入在内存实现里

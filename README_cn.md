@@ -272,7 +272,7 @@ cp .env.example .env
 | `A2A_PUBLIC_URL` | _(空)_ → `http://127.0.0.1:<port>` | 卡里公布的源站（`url = {A2A_PUBLIC_URL}/a2a`）。卡无法从被代理的请求推断外部地址，所以真实部署必须设；回落 loopback 时启动会打 warn。 |
 | `A2A_CARDS_FILE` | _(空)_ | JSON 文件，覆盖卡的 `description` 与 `skills`（camelCase）。不配置时卡写 `"{name} (A2A agent)"` 并只提供一条中性的 `chat` 技能。文件格式错误会**启动失败**。 |
 | `A2A_PUSH_ALLOW_HOSTS` | _(空)_ → 仅公网目标 | 逗号分隔的 push 目标放行名单，仅用于**非公网**地址：`host`（任意端口）或 `host:port`（IPv6 可写 `::1` 或 `[::1]`）。留空即拒绝 loopback / 私网 / link-local / 云元数据目标，注册时判一次、每次 POST 前再判一次——后一次还会解析域名，指向这些地址的公共域名同样被拒。只有确实要往内网推的部署才填；非空启动会打 warn。 |
-| `ARIA_WEB_SEARCH_URL` | `https://search.scaff.dev/api/search?q={query}&num={limit}` | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title","url","snippet"}` 的 JSON 数组，或把同样的数组放在顶层 `results` 键下（Scaff 即此格式）。留空则 `web_search` 不可用，`web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。 |
+| `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title","url","snippet"}` 的 JSON 数组，或把同样的数组放在顶层 `results` 键下（Scaff 即此格式）。留空则 `web_search` 不可用，`web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。仓库发运的 `.env` 模板把它指向公网免密钥的 Scaff Search（`https://search.scaff.dev/api/search?q={query}&num={limit}`）；实际部署请替换或清空。 |
 | `RUST_LOG` | `info` | Rust 日志级别：`error` \| `warn` \| `info` \| `debug` \| `trace`。 |
 | `CLOUD_PORT` | `3000` | 对 `cloud` 服务**直连**暴露的主机端口（容器内始终监听 3000）。 |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | sandbox 使用的 Docker Engine API 端点（DooD）。可改为远程 / DinD 守护进程。 |
@@ -880,8 +880,10 @@ async for event in streamed.events:
 
 `ensure_schema` 会预置一个默认智能体 —— `id: agent-dsh`、
 `name: Agent DSH` —— 让全新部署（以及 Aria Playground）开箱即可运行。
-已用旧默认值（`playground-demo`）预置过的部署，会在下次启动时被就地重命名；
-既有 `agent-dsh` 行如果仍叫 `Agent Demo`，也会被收敛为 `Agent DSH`。
+旧版本预置过的部署会在下次启动时收敛：`agent-demo`（以及更老的
+`playground-demo`）连同指向它的 `runs` / `agent_sessions` / `session_turns` /
+`a2a_tasks` 行一起并入 `agent-dsh`；既有 `agent-dsh` 行如果仍叫 `Agent Demo`，
+名字也会被收敛为 `Agent DSH`。
 公开的 A2A 卡片跟随 `A2A_DEFAULT_AGENT` 选中的智能体：`name` 取该智能体的
 显示名，description 自动拼成 `{name} (A2A agent)`，因此预置默认值对外发布为
 `Agent DSH` / `Agent DSH (A2A agent)`。用 `GET /v1/agents` 可列出当前密钥

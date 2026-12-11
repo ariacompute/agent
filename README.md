@@ -278,7 +278,7 @@ cp .env.example .env
 | `A2A_PUBLIC_URL` | _(empty)_ → `http://127.0.0.1:<port>` | Origin the card advertises (`url = {A2A_PUBLIC_URL}/a2a`). A card cannot be derived from a proxied request, so a real deployment must set it; the loopback fallback logs a warning at boot. |
 | `A2A_CARDS_FILE` | _(empty)_ | JSON file overriding the card's `description` and `skills` (camelCase). Without it the card says `"{name} (A2A agent)"` and offers one neutral `chat` skill. A malformed file **fails boot**. |
 | `A2A_PUSH_ALLOW_HOSTS` | _(empty)_ → public targets only | Comma-separated push targets that are **not** public, as `host` (any port) or `host:port` (IPv6 `::1` or `[::1]`). Empty refuses loopback / private / link-local / cloud-metadata targets at registration and again before every POST — the second check also resolves the name, so a public name pointing at one of those addresses is refused too. Only for a deployment that really pushes into its own network; a non-empty list is logged at boot. |
-| `ARIA_WEB_SEARCH_URL` | `https://search.scaff.dev/api/search?q={query}&num={limit}` | Search endpoint template containing `{query}` (and optionally `{limit}`); the query is percent-encoded. It must answer a JSON array of `{"title", "url", "snippet"}`, or the same array under a top-level `results` key (as Scaff does). Empty disables `web_search`; `web_fetch` works without it. The endpoint itself must be **publicly reachable**: `web_search` runs the same public-target gate as `web_fetch` (spelling and resolved address), and both still need the governed egress allowlist. |
+| `ARIA_WEB_SEARCH_URL` | _(empty)_ → `web_search` unavailable | Search endpoint template containing `{query}` (and optionally `{limit}`); the query is percent-encoded. It must answer a JSON array of `{"title", "url", "snippet"}`, or the same array under a top-level `results` key (as Scaff does). Empty disables `web_search`; `web_fetch` works without it. The endpoint itself must be **publicly reachable**: `web_search` runs the same public-target gate as `web_fetch` (spelling and resolved address), and both still need the governed egress allowlist. The shipped `.env` template points this at the public keyless Scaff Search endpoint (`https://search.scaff.dev/api/search?q={query}&num={limit}`); replace or clear it per deployment. |
 | `RUST_LOG` | `info` | Rust log filter: `error` \| `warn` \| `info` \| `debug` \| `trace`. |
 | `CLOUD_PORT` | `3000` | Host port published for **direct** access to the `cloud` service (the container always listens on 3000). |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker Engine API endpoint for the sandbox (DooD). Override for a remote / DinD daemon. |
@@ -975,9 +975,11 @@ async for event in streamed.events:
 
 `ensure_schema` seeds a default agent — `id: agent-dsh`,
 `name: Agent DSH` — so a fresh deployment (and the Aria Playground) has
-something to run out of the box. Deployments seeded with the previous default
-(`playground-demo`) are renamed in place on the next boot, and existing
-`agent-dsh` rows still named `Agent Demo` are converged to `Agent DSH`. The
+something to run out of the box. Deployments seeded by an older release are
+converged on the next boot: `agent-demo` (and the older `playground-demo`) is
+folded onto `agent-dsh` together with the `runs` / `agent_sessions` /
+`session_turns` / `a2a_tasks` rows that point at it, and existing `agent-dsh`
+rows still named `Agent Demo` are renamed to `Agent DSH`. The
 public A2A card follows the agent selected by `A2A_DEFAULT_AGENT`: its `name`
 is that agent's display name and its description is `{name} (A2A agent)`, so
 the seeded default publishes as `Agent DSH` / `Agent DSH (A2A agent)`. List the
