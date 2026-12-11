@@ -1018,10 +1018,11 @@ Methods: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
   reuses that dsh session's container and volume, and the conversation also
   appears in the console as an ordinary turn. One live task per context; a second
   is `-32005`.
-- **`tasks/cancel` destroys the container.** The state is CASed first, then the
-  parked decision is released, the run is aborted and `DshPool::evict` shuts the
-  session's runtime down (the sandbox transport destroys the container). The
-  volume survives, so the next prompt in that context resumes dsh's history.
+- **`tasks/cancel` destroys the container.** The state is CASed to `canceled`
+  first, then the parked decision is released, the run is aborted and
+  `DshPool::evict` shuts the session's runtime down (the sandbox transport calls
+  `destroy`). The volume survives, so the next prompt in that context resumes
+  dsh's history.
 - **HITL parks the task.** An approval or question moves it to `input-required`
   and publishes a `final: true` frame; `tasks/resume` answers it (`metadata.decision`,
   then `metadata.answer`, then message text) and returns it to `working`. An

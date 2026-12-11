@@ -368,7 +368,7 @@ docker compose up
 | `BUILD_PROXY` | _(空)_ | 构建期内 `apt`/`cargo`/`git` 使用的 HTTP(S) 代理。留空 ⇒ 直连公网。配合 `--network=host`（或 compose 的 `build.network: host`），使构建容器内 `127.0.0.1` 即宿主机侧代理（如 `127.0.0.1:7897` 的 Clash）。 |
 | `DOCKER_GID` | `998` | 拥有 `/var/run/docker.sock` 的宿主机 `docker` 组 GID；非 root 的 `aria` 用户加入该组后即可访问挂载的 socket。 |
 | `APT_MIRROR` | `mirrors.aliyun.com` | apt 镜像源 *主机名*（如 `mirrors.tuna.tsinghua.edu.cn`、`mirrors.ustc.edu.cn`）。 |
-| `PIP_INDEX_URL` | _(空 → pypi.org)_ | cloud 阶段 `/opt/dsh` 的 pip 源；沙箱阶段默认是 `https://mirrors.aliyun.com/pypi/simple`。pypi.org 慢时显式传镜像地址——pip 自升级用默认 15s 超时，且不读 `BUILD_PROXY`。 |
+| `PIP_INDEX_URL` | _(空 → pypi.org)_ | cloud 阶段 pip 的 PyPI 源；沙箱阶段默认是 `https://mirrors.aliyun.com/pypi/simple`。pypi.org 慢时显式传镜像地址——pip 自升级用默认 15s 超时，且不读 `BUILD_PROXY`。 |
 
 > 发布工作流刻意传 `PIP_INDEX_URL=`，让 GitHub Runner 直连 pypi.org；本地 WSL
 > 构建不要照搬。`BUILD_PROXY` 只配置 apt/cargo/git，不影响 pip。
@@ -664,7 +664,7 @@ turn 循环本身就是 `agent_loop` 接缝，默认提供方是 **DeepSeek Harn
 内置 `deepseek-official` adapter 首轮接受 Anthropic `redacted_thinking` 块并持久化，第二轮回放
 历史时抛 `UNSUPPORTED_CONTENT`；代理在请求体与 JSON/SSE 响应两侧剥离该块（并重排
 content-block 序号），dsh 因此永远看不到它。`thinking` 块**刻意保留**——DeepSeek 的
-Anthropic 兼容层要求 thinking 模式下原样回传，剥离会把该错误换成 400。代价是思考内容
+Anthropic 兼容层要求 thinking 模式下原样回传，剥离会把该错误换成 `400`。代价是思考内容
 仅作展示、从不回放（与 OpenCode 同样的取舍）。只有确认所用 dsh build 的 adapter 能处理
 redacted thinking 时，才应设为 `DSH_THINKING_FILTER=disable`。
 
@@ -929,7 +929,7 @@ push `get`、续看流用 `read`）。
 - **没有哨兵。** 帧同时写 `kind` 与旧 `event` 名，`final: true` 即流结束。token 增量只在
   广播里，不落库，所以断线重连拿到的是状态、工具 span 与终稿 artifact；全文在 `tasks/get`。
 - **方法级错误走 HTTP 200**（非 2xx 会被 agenthub 判成 `resource_unreachable`）：只有信封
-  解析失败是 `400`，鉴权 `401`、作用域不足 `403` `insufficient_scope`、卡 404。错误码
+  解析失败是 `400`，鉴权 `401`、作用域不足 `403` `insufficient_scope`、卡 `404`。错误码
   `-32001`…`-32008` 按 A2A 约定。
 - **推送目标必须是公网地址。** 回环、私网、链路本地与云元数据地址在注册推送配置时即被拒
   （`-32602`），每次 POST 之前还会再校验一次——持 `write` 的调用方不能把云进程指向自己的内网。
