@@ -687,6 +687,20 @@ mod tests {
                 assert!(cfg.resources.is_empty());
             },
         );
+        // The shipped template uses the literal key; the file is the rotation
+        // alternative. A literal key alone must not require a file to exist.
+        with_hub_env(
+            &[
+                ("AGENTHUB_BASE_URL", "http://hub"),
+                ("AGENTHUB_API_KEY", "literal"),
+            ],
+            || {
+                let cfg = HubMcpConfig::from_env().expect("a base URL enables the bridge");
+                assert_eq!(cfg.api_key.as_deref(), Some("literal"));
+                assert_eq!(cfg.api_key_file, None);
+                assert!(cfg.resources.is_empty(), "no allow-list means all bindings");
+            },
+        );
     }
 
     #[test]

@@ -855,6 +855,11 @@ fn the_offline_base_and_the_sandbox_stage_install_the_same_packages() {
 const ENV_PREFIXES: &[&str] = &[
     "A2A_",
     "AGENT_",
+    // The agenthub MCP bridge is `AGENTHUB_`, not `AGENT_`: `AGENT_` requires an
+    // underscore right after `AGENT`, so a prefix walk stopped there and the
+    // whole bridge escaped this contract (the template and both README tables
+    // shipped with none of its knobs).
+    "AGENTHUB_",
     "ARIACOMPUTE_",
     "ARIA_WEB_",
     "ARIA_AGENT_",
@@ -888,10 +893,19 @@ fn is_env_name(candidate: &str) -> bool {
 /// `const SEARCH_ENDPOINT_ENV = "ARIA_WEB_SEARCH_URL"` was invisible. Scanning
 /// every literal would also pick up `env_u64` pricing knobs and test-only
 /// `set_var` calls that were never part of this contract, so the reader stays
-/// on its two established shapes and adds the const declaration form.
+/// on its established shapes and adds the const declaration form.
+///
+/// `nonempty_env("…")` is `hub_mcp`'s own reader: it trims and drops blank
+/// values, so the bridge's four credential/timeout knobs never appear inside an
+/// `env::var("…")` call and were invisible until the shape was added here.
 fn deployment_env_literals(source: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for candidate in literals_after(source, "env::var(\"") {
+        if is_env_name(&candidate) && !names.contains(&candidate) {
+            names.push(candidate);
+        }
+    }
+    for candidate in literals_after(source, "nonempty_env(\"") {
         if is_env_name(&candidate) && !names.contains(&candidate) {
             names.push(candidate);
         }
@@ -977,6 +991,21 @@ fn every_deployment_env_var_is_documented() {
         names.len() > 1,
         "no deployment environment variable was found under crates/; the reader is broken"
     );
+    // The agenthub MCP bridge is why `AGENTHUB_` and `nonempty_env("…")` are in
+    // the readers above. If either shape regresses its knobs vanish from `names`
+    // and the loop below passes vacuously, so name them here.
+    for knob in [
+        "AGENTHUB_BASE_URL",
+        "AGENTHUB_API_KEY",
+        "AGENTHUB_API_KEY_FILE",
+        "AGENTHUB_MCP_RESOURCES",
+        "AGENTHUB_TIMEOUT_MS",
+    ] {
+        assert!(
+            names.iter().any(|name| name == knob),
+            "`{knob}` was not discovered under crates/; the env reader regressed ({names:?})"
+        );
+    }
     for name in &names {
         // An assignment, not merely a mention in a comment: the template's prose
         // already names every knob it explains.
@@ -998,6 +1027,60 @@ fn every_deployment_env_var_is_documented() {
             );
         }
     }
+}
+
+/// A container-side `host.docker.internal` target needs a compose mapping.
+///
+/// `.env.example` points `AGENTHUB_BASE_URL` at the host's agenthub. Docker
+/// Desktop injects that name into every container; a plain Linux engine does
+/// not, and the standalone stack then reports the bridge as unreachable and
+/// registers no tools — with nothing failing at boot. The `cloud` service is the
+/// process that dials it, so the mapping has to live there.
+#[test]
+fn a_container_host_alias_in_the_template_is_mapped_by_compose() {
+    let env = read(".env.example");
+    let compose = read("docker-compose.yml");
+    let targeted: Vec<&str> = env
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| line.contains("://host.docker.internal:"))
+        .collect();
+    if targeted.is_empty() {
+        return;
+    }
+    let cloud = compose_service(&compose, "cloud");
+    assert!(
+        cloud.contains("host.docker.internal:host-gateway"),
+        "`.env.example` targets the host via `{}`; inside a container that name \
+         resolves only when the service maps it. Add\n\
+         \x20   extra_hosts:\n\
+         \x20     - \"host.docker.internal:host-gateway\"\n\
+         to the `cloud` service in docker-compose.yml.",
+        targeted[0]
+    );
+}
+
+/// The body of one compose service (its `  <name>:` header excluded), stopping
+/// at the next top-level key or sibling service.
+fn compose_service(compose: &str, service: &str) -> String {
+    let header = format!("  {service}:");
+    let mut lines = compose.lines();
+    assert!(
+        lines.any(|line| line.trim_end() == header),
+        "docker-compose.yml has no `{service}` service"
+    );
+    let mut body: Vec<&str> = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // Service keys and top-level keys sit at two spaces or less.
+        if line.len() - line.trim_start().len() <= 2 {
+            break;
+        }
+        body.push(line);
+    }
+    body.join("\n")
 }
 
 /// The badge and the ADR index are the only two places that count ADRs. Both had
@@ -1075,6 +1158,7 @@ fn the_env_literal_reader_sees_consts_but_not_templates() {
         pub const SEARCH_ENDPOINT_ENV: &str = "ARIA_WEB_SEARCH_URL";
         std::env::var(SEARCH_ENDPOINT_ENV);
         std::env::var("AGENT_EGRESS_MODE");
+        nonempty_env("AGENTHUB_API_KEY_FILE");
         let key = format!("ARIACOMPUTE_BROWSER_IMAGE_{}", kind);
         std::env::var(&key);
         let note = "a prose string mentioning AGENT_EGRESS_ALLOW";
@@ -1089,12 +1173,16 @@ fn the_env_literal_reader_sees_consts_but_not_templates() {
         "{names:?}"
     );
     assert!(
+        names.contains(&"AGENTHUB_API_KEY_FILE".to_string()),
+        "the bridge's `nonempty_env` reader must be visible: {names:?}"
+    );
+    assert!(
         !names
             .iter()
             .any(|n| n.starts_with("ARIACOMPUTE_BROWSER_IMAGE_")),
         "a format! template is a family, not a knob: {names:?}"
     );
-    assert_eq!(names.len(), 2, "one mention per concrete knob: {names:?}");
+    assert_eq!(names.len(), 3, "one mention per concrete knob: {names:?}");
 }
 
 /// v10 F6: the FFI crate became a thin HTTP client. ADR-0013 and `task.md`
