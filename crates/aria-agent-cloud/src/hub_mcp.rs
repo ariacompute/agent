@@ -131,11 +131,20 @@ pub struct HubMcp {
 
 impl HubMcp {
     pub fn new(cfg: HubMcpConfig) -> Self {
+        Self::build(cfg, |timeout| {
+            reqwest::Client::builder().timeout(timeout).build().ok()
+        })
+    }
+
+    /// Constructor with the client build injected, so the fallback is pinned by
+    /// a test instead of depending on an unprovable TLS/proxy failure. Same seam
+    /// shape as `HttpPushNotifier::build`.
+    fn build(
+        cfg: HubMcpConfig,
+        make_client: impl FnOnce(Duration) -> Option<reqwest::Client>,
+    ) -> Self {
         let timeout = Duration::from_millis(cfg.timeout_ms);
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = make_client(timeout).unwrap_or_default();
         Self {
             cfg,
             http,
@@ -216,7 +225,7 @@ impl HubMcp {
         approvals: Option<Arc<dyn ApprovalBroker>>,
         preset: PermissionPreset,
         session: &str,
-    ) -> Result<(Vec<Tool>, HubMcpHandler), String> {
+    ) -> (Vec<Tool>, HubMcpHandler) {
         let mut resources = self.cfg.resources.clone();
         for id in extra_resources {
             if !resources.iter().any(|s| s == id) {
@@ -264,7 +273,7 @@ impl HubMcp {
                 );
             }
         }
-        Ok((
+        (
             tools,
             HubMcpHandler {
                 hub: self.clone(),
@@ -273,7 +282,7 @@ impl HubMcp {
                 preset,
                 session: session.to_string(),
             },
-        ))
+        )
     }
 
     async fn call(&self, route: &Route, arguments: &Value) -> Result<String, String> {
@@ -429,52 +438,122 @@ fn error_result(call: &ToolCall, reason: &str) -> ToolResult {
     }
 }
 
+/// Loopback agenthub stand-in shared with `app`'s wiring test. It maps the
+/// resource id and `mcpTool` name onto the response shape under test, so no
+/// branch needs a fabricated error injected into production code.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
+    use aria_agent_a2a::{Artifact, TaskStatus};
     use axum::extract::State;
-    use axum::response::Json;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Json, Response};
     use axum::routing::{get, post};
     use axum::Router;
     use tokio::net::TcpListener;
 
-    fn cfg(base: &str) -> HubMcpConfig {
-        HubMcpConfig {
-            base_url: base.to_string(),
-            timeout_ms: 2000,
-            ..HubMcpConfig::default()
+    #[derive(Clone, Default)]
+    pub(crate) struct Fixture {
+        pub(crate) fail_write: bool,
+    }
+
+    fn task(state: TaskState, message: Option<Message>, artifacts: Vec<Artifact>) -> Task {
+        Task {
+            kind: "task".into(),
+            id: "t1".into(),
+            context_id: "ctx".into(),
+            session_id: None,
+            status: TaskStatus {
+                state,
+                message,
+                timestamp: None,
+            },
+            artifacts,
+            history: None,
+            metadata: None,
         }
     }
 
-    #[derive(Clone)]
-    struct Fixture {
-        fail_write: bool,
-    }
-
-    async fn tools(State(_): State<Fixture>) -> Json<Value> {
-        Json(json!({"id":"agentmem", "tools":[
-            {"name":"graph_stats","description":"stats","inputSchema":{"type":"object"}},
-            {"name":"put_knowledge","description":"write","inputSchema":{"type":"object","required":["concept_id"]}}
-        ]}))
-    }
-
-    async fn send(State(fx): State<Fixture>, Json(req): Json<Value>) -> Json<Value> {
-        let params = req.get("params").unwrap();
-        let meta = params.get("metadata").unwrap();
-        let tool = meta.get("mcpTool").and_then(Value::as_str).unwrap_or("");
-        if fx.fail_write && tool == "put_knowledge" {
-            return Json(json!({"result":{"id":"t1","status":{"state":"failed"}}}));
+    async fn tools(State(_): State<Fixture>, uri: axum::http::Uri) -> Response {
+        let resource = uri
+            .path()
+            .strip_prefix("/api/resources/")
+            .and_then(|s| s.strip_suffix("/mcp/tools"))
+            .unwrap_or("");
+        match resource {
+            "garbage" => (StatusCode::OK, "not json").into_response(),
+            "status500" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            "no-tools" => Json(json!({"tools": null})).into_response(),
+            "agentmem" => Json(json!({"tools":[
+                {"name":"graph_stats","description":"stats","inputSchema":{"type":"object"}},
+                {"name":"put_knowledge","description":"write","inputSchema":{"type":"object","required":["concept_id"]}}
+            ]})).into_response(),
+            "odd" => Json(json!({"tools":[
+                {"description":"nameless"},
+                {"name":"generic","description":"no schema"}
+            ]})).into_response(),
+            "many" => Json(json!({"tools": (0..MAX_TOOLS + 2).map(|i| json!({
+                "name": format!("tool_{i}"),
+                "description": "many",
+                "inputSchema": {"type":"object"}
+            })).collect::<Vec<_>>()})).into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
         }
-        Json(json!({"result":{
-            "id":"t1",
-            "status":{"state":"completed"},
-            "artifacts":[{"name":"mcp.call","parts":[{"kind":"data","data":{"tool":tool,"result":{"ok":true,"tool":tool}}}]}]
-        }}))
     }
 
-    async fn spawn(fail_write: bool) -> (String, tokio::task::JoinHandle<()>) {
+    async fn send(State(fx): State<Fixture>, Json(req): Json<Value>) -> Response {
+        let tool = req
+            .get("params")
+            .and_then(|p| p.get("metadata"))
+            .and_then(|m| m.get("mcpTool"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let result = match tool {
+            "status500" => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            "garbage" => return (StatusCode::OK, "not json").into_response(),
+            "rpc_error" => {
+                return Json(json!({"error":{"code":-32000,"message":"boom"}})).into_response()
+            }
+            "no_result" => return Json(json!({})).into_response(),
+            "invalid_task" => return Json(json!({"result":{"id":123}})).into_response(),
+            "failed_note" => task(
+                TaskState::Failed,
+                Some(Message::new(
+                    aria_agent_a2a::Role::Agent,
+                    vec![Part::text("because")],
+                )),
+                vec![],
+            ),
+            "failed_plain" => task(TaskState::Failed, None, vec![]),
+            "other_artifact" => task(
+                TaskState::Completed,
+                None,
+                vec![Artifact {
+                    name: Some("other".into()),
+                    parts: vec![Part::Data(json!({"result":{"skipped":true}}))],
+                    ..Artifact::default()
+                }],
+            ),
+            "no_artifacts" => task(TaskState::Completed, None, vec![]),
+            _ if fx.fail_write && tool == "put_knowledge" => task(TaskState::Failed, None, vec![]),
+            _ => task(
+                TaskState::Completed,
+                None,
+                vec![Artifact {
+                    name: Some("mcp.call".into()),
+                    parts: vec![Part::Data(
+                        json!({"tool": tool, "result": {"ok": true, "tool": tool}}),
+                    )],
+                    ..Artifact::default()
+                }],
+            ),
+        };
+        Json(json!({"result": result})).into_response()
+    }
+
+    pub(crate) async fn spawn(fail_write: bool) -> (String, tokio::task::JoinHandle<()>) {
         let app = Router::new()
-            .route("/api/resources/agentmem/mcp/tools", get(tools))
+            .route("/api/resources/:resource/mcp/tools", get(tools))
             .route("/a2a", post(send))
             .with_state(Fixture { fail_write });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -484,20 +563,368 @@ mod tests {
         });
         (format!("http://{addr}"), handle)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::spawn;
+    use super::*;
+    use agent_core::seams::DenyAll;
+    use std::sync::Mutex;
+
+    fn cfg(base: &str) -> HubMcpConfig {
+        HubMcpConfig {
+            base_url: base.to_string(),
+            timeout_ms: 2000,
+            ..HubMcpConfig::default()
+        }
+    }
+
+    // `from_env` reads process-global variables; serialize the tests that set
+    // them and restore every name afterwards so no sibling test observes a
+    // half-written configuration.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    const HUB_ENV: &[&str] = &[
+        "AGENTHUB_BASE_URL",
+        "AGENTHUB_API_KEY",
+        "AGENTHUB_API_KEY_FILE",
+        "AGENTHUB_MCP_RESOURCES",
+        "AGENTHUB_TIMEOUT_MS",
+    ];
+
+    fn with_hub_env(vars: &[(&str, &str)], f: impl FnOnce()) {
+        let _g = ENV_LOCK.lock().unwrap();
+        let saved: Vec<(&str, Option<String>)> = HUB_ENV
+            .iter()
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
+        for (key, _) in &saved {
+            std::env::remove_var(key);
+        }
+        for (key, value) in vars {
+            std::env::set_var(key, value);
+        }
+        f();
+        for (key, value) in saved {
+            restore_env(key, value);
+        }
+    }
+
+    fn restore_env(key: &str, value: Option<String>) {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    #[test]
+    fn a_present_env_value_is_restored_after_a_test() {
+        with_hub_env(&[], || {
+            restore_env("AGENTHUB_BASE_URL", Some("http://restored".into()));
+            assert_eq!(
+                HubMcpConfig::from_env()
+                    .expect("the restore must be visible")
+                    .base_url,
+                "http://restored"
+            );
+        });
+    }
+
+    #[test]
+    fn config_from_env_is_optional_and_trims_every_field() {
+        with_hub_env(&[], || {
+            assert!(
+                HubMcpConfig::from_env().is_none(),
+                "no base URL disables the bridge"
+            );
+        });
+        with_hub_env(&[("AGENTHUB_BASE_URL", "   ")], || {
+            assert!(
+                HubMcpConfig::from_env().is_none(),
+                "a blank base URL disables it too"
+            );
+        });
+        with_hub_env(
+            &[
+                ("AGENTHUB_BASE_URL", " http://hub:8080/// "),
+                ("AGENTHUB_API_KEY", " secret "),
+                ("AGENTHUB_API_KEY_FILE", " /tmp/key "),
+                ("AGENTHUB_MCP_RESOURCES", " one , , two "),
+                ("AGENTHUB_TIMEOUT_MS", "1500"),
+            ],
+            || {
+                let cfg = HubMcpConfig::from_env().expect("a base URL enables the bridge");
+                assert_eq!(cfg.base_url, "http://hub:8080");
+                assert_eq!(cfg.api_key.as_deref(), Some("secret"));
+                assert_eq!(cfg.api_key_file, Some(PathBuf::from("/tmp/key")));
+                assert_eq!(cfg.resources, vec!["one".to_string(), "two".to_string()]);
+                assert_eq!(cfg.timeout_ms, 1500);
+            },
+        );
+        with_hub_env(
+            &[
+                ("AGENTHUB_BASE_URL", "http://hub"),
+                ("AGENTHUB_API_KEY", "   "),
+                ("AGENTHUB_TIMEOUT_MS", "0"),
+            ],
+            || {
+                let cfg = HubMcpConfig::from_env().expect("a base URL enables the bridge");
+                assert_eq!(cfg.api_key, None, "a blank inline key is absent");
+                assert_eq!(
+                    cfg.timeout_ms, 30_000,
+                    "a zero timeout falls back to the default"
+                );
+            },
+        );
+        with_hub_env(
+            &[
+                ("AGENTHUB_BASE_URL", "http://hub"),
+                ("AGENTHUB_TIMEOUT_MS", "not-a-number"),
+            ],
+            || {
+                let cfg = HubMcpConfig::from_env().expect("a base URL enables the bridge");
+                assert_eq!(cfg.timeout_ms, 30_000, "an invalid timeout falls back");
+                assert!(cfg.resources.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn a_failed_client_build_falls_back_to_the_default_client() {
+        let hub = HubMcp::build(cfg("http://127.0.0.1:1"), |_| None);
+        assert!(hub.cache.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn api_key_prefers_inline_then_reads_the_file_lazily() {
+        let hub = HubMcp::new(HubMcpConfig {
+            api_key: Some(" inline ".into()),
+            ..cfg("http://hub")
+        });
+        assert_eq!(hub.api_key().as_deref(), Some("inline"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("key");
+        std::fs::write(&key_file, " from-file \n").unwrap();
+        let hub = HubMcp::new(HubMcpConfig {
+            api_key: Some("   ".into()),
+            api_key_file: Some(key_file.clone()),
+            ..cfg("http://hub")
+        });
+        assert_eq!(
+            hub.api_key().as_deref(),
+            Some("from-file"),
+            "blank inline falls through"
+        );
+
+        let hub = HubMcp::new(HubMcpConfig {
+            api_key_file: Some(dir.path().join("absent")),
+            ..cfg("http://hub")
+        });
+        assert_eq!(hub.api_key(), None, "a missing file is absent");
+
+        std::fs::write(&key_file, "  \n").unwrap();
+        let hub = HubMcp::new(HubMcpConfig {
+            api_key_file: Some(key_file),
+            ..cfg("http://hub")
+        });
+        assert_eq!(hub.api_key(), None, "a blank file is absent");
+    }
 
     #[test]
     fn resources_from_distribution_metadata() {
         let message = Message::new(aria_agent_a2a::Role::User, vec![Part::text("hello")]);
         assert!(resources_from_message(&message).is_empty());
-        let message = Message::new(aria_agent_a2a::Role::User, vec![Part::text("hello")]);
-        let mut message = message;
+
+        let mut message = Message::new(aria_agent_a2a::Role::User, vec![Part::text("hello")]);
+        message.metadata = Some(json!({"unrelated": true}));
+        assert!(
+            resources_from_message(&message).is_empty(),
+            "no package means no bindings"
+        );
+
+        message.metadata = Some(json!({"agenthub.distribution":{"mcp":"not an array"}}));
+        assert!(
+            resources_from_message(&message).is_empty(),
+            "malformed bindings are ignored"
+        );
+
         message.metadata = Some(json!({"agenthub.distribution":{"mcp":[
-            {"id":"agentmem"},{"id":"other"},{"id":"agentmem"}
+            {"id":"agentmem"},{"id":"other"},{"id":"agentmem"},{"id":"  "}
         ]}}));
         assert_eq!(
             resources_from_message(&message),
             vec!["agentmem".to_string(), "other".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn list_tools_covers_cache_and_discovery_failures() {
+        let (base, server) = spawn(false).await;
+        let hub = HubMcp::new(HubMcpConfig {
+            api_key: Some("k".into()),
+            ..cfg(&base)
+        });
+
+        let first = hub.list_tools("agentmem").await.unwrap();
+        assert_eq!(first.len(), 2);
+        let second = hub.list_tools("agentmem").await.unwrap();
+        assert_eq!(second, first, "a fresh entry is served from the cache");
+
+        assert!(hub
+            .list_tools("no-tools")
+            .await
+            .unwrap_err()
+            .contains("no tools array"));
+        assert!(hub
+            .list_tools("garbage")
+            .await
+            .unwrap_err()
+            .contains("invalid JSON"));
+        assert!(hub
+            .list_tools("status500")
+            .await
+            .unwrap_err()
+            .contains("status 500"));
+
+        let odd = hub.list_tools("odd").await.unwrap();
+        assert_eq!(odd.len(), 1, "a nameless tool is skipped");
+        assert_eq!(
+            odd[0].2,
+            json!({"type":"object"}),
+            "a missing schema gets the default"
+        );
+
+        let dead = HubMcp::new(cfg("http://127.0.0.1:1"));
+        assert!(dead
+            .list_tools("agentmem")
+            .await
+            .unwrap_err()
+            .contains("unreachable"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn specs_skips_dead_bindings_and_enforces_the_table_limits() {
+        let (base, server) = spawn(false).await;
+        let hub = HubMcp::new(cfg(&base));
+
+        let (tools, _) = hub
+            .specs(
+                &["agentmem".into(), "absent".into()],
+                None,
+                PermissionPreset::ReadOnly,
+                "s1",
+            )
+            .await;
+        assert_eq!(
+            tools.len(),
+            1,
+            "an unreachable resource contributes no tools"
+        );
+
+        let (tools, _) = hub
+            .specs(
+                &["agentmem".into()],
+                None,
+                PermissionPreset::WorkspaceWrite,
+                "s1",
+            )
+            .await;
+        assert_eq!(tools.len(), 1, "a write without an approver is not offered");
+
+        let duplicated = HubMcp::new(HubMcpConfig {
+            resources: vec!["agentmem".into(), "agentmem".into()],
+            ..cfg(&base)
+        });
+        let (tools, _) = duplicated
+            .specs(&[], None, PermissionPreset::ReadOnly, "s1")
+            .await;
+        assert_eq!(
+            tools.len(),
+            1,
+            "a repeated tool name is not registered twice"
+        );
+
+        let (tools, _) = hub
+            .specs(&["many".into()], None, PermissionPreset::ReadOnly, "s1")
+            .await;
+        assert_eq!(tools.len(), MAX_TOOLS, "the table is truncated at the cap");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn call_maps_every_hub_response_shape() {
+        let (base, server) = spawn(false).await;
+        let hub = HubMcp::new(HubMcpConfig {
+            api_key: Some("k".into()),
+            ..cfg(&base)
+        });
+        let route = |tool: &str| Route {
+            resource: "agentmem".into(),
+            tool: tool.into(),
+            mutating: false,
+        };
+        let args = json!({});
+
+        assert!(hub
+            .call(&route("graph_stats"), &args)
+            .await
+            .unwrap()
+            .contains("\"ok\":true"));
+        assert!(hub
+            .call(&route("no_artifacts"), &args)
+            .await
+            .unwrap()
+            .contains("completed"));
+        assert!(hub
+            .call(&route("other_artifact"), &args)
+            .await
+            .unwrap()
+            .contains("completed"));
+        assert!(hub
+            .call(&route("failed_note"), &args)
+            .await
+            .unwrap_err()
+            .contains("because"));
+        assert!(hub
+            .call(&route("failed_plain"), &args)
+            .await
+            .unwrap_err()
+            .contains("failed"));
+        assert!(hub
+            .call(&route("rpc_error"), &args)
+            .await
+            .unwrap_err()
+            .contains("A2A error"));
+        assert!(hub
+            .call(&route("no_result"), &args)
+            .await
+            .unwrap_err()
+            .contains("no result"));
+        assert!(hub
+            .call(&route("invalid_task"), &args)
+            .await
+            .unwrap_err()
+            .contains("invalid task"));
+        assert!(hub
+            .call(&route("status500"), &args)
+            .await
+            .unwrap_err()
+            .contains("status 500"));
+        assert!(hub
+            .call(&route("garbage"), &args)
+            .await
+            .unwrap_err()
+            .contains("invalid JSON"));
+
+        let dead = HubMcp::new(cfg("http://127.0.0.1:1"));
+        assert!(dead
+            .call(&route("graph_stats"), &args)
+            .await
+            .unwrap_err()
+            .contains("unreachable"));
+        server.abort();
     }
 
     #[tokio::test]
@@ -511,8 +938,7 @@ mod tests {
                 PermissionPreset::FullAccess,
                 "s1",
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(tools.len(), 2);
         assert!(handler.handles("hub__agentmem__put_knowledge"));
         let call = ToolCall {
@@ -539,8 +965,7 @@ mod tests {
                 PermissionPreset::WorkspaceWrite,
                 "s1",
             )
-            .await
-            .unwrap();
+            .await;
         let ctx: Arc<dyn agent_core::context::ContextStore> =
             agent_core::context::MemoryContextStore::new();
         let call = ToolCall {
@@ -565,8 +990,7 @@ mod tests {
                 PermissionPreset::FullAccess,
                 "s1",
             )
-            .await
-            .unwrap();
+            .await;
         let ctx: Arc<dyn agent_core::context::ContextStore> =
             agent_core::context::MemoryContextStore::new();
         let call = ToolCall {
@@ -586,12 +1010,30 @@ mod tests {
         let hub = HubMcp::new(cfg(&base));
         let (tools, _) = hub
             .specs(&["agentmem".into()], None, PermissionPreset::ReadOnly, "s1")
-            .await
-            .unwrap();
+            .await;
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "hub__agentmem__graph_stats");
         server.abort();
     }
 
-    use agent_core::seams::DenyAll;
+    #[tokio::test]
+    async fn unknown_and_forbidden_tools_are_refused_before_any_call() {
+        let (base, server) = spawn(false).await;
+        let hub = HubMcp::new(cfg(&base));
+        let (_, handler) = hub
+            .specs(&["agentmem".into()], None, PermissionPreset::ReadOnly, "s1")
+            .await;
+        let ctx: Arc<dyn agent_core::context::ContextStore> =
+            agent_core::context::MemoryContextStore::new();
+        for name in ["not_a_hub_tool", "hub__agentmem__put_knowledge"] {
+            let call = ToolCall {
+                id: "c4".into(),
+                name: name.into(),
+                arguments: json!({}),
+            };
+            let result = handler.run(&call, &ctx, "s1").await;
+            assert!(result.is_error, "{name} must be refused");
+        }
+        server.abort();
+    }
 }

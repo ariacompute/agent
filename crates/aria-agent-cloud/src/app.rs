@@ -489,21 +489,18 @@ pub(crate) async fn build_agent_inner_with(
     if let Some(hub) = &state.a2a.hub_mcp {
         let preset =
             agent_core::seams::PermissionPreset::parse(&cfg.permission_preset).unwrap_or_default();
-        match hub
+        // `specs` is infallible: an unreachable resource is warned about and
+        // skipped inside it, so a dead binding never fails the whole build.
+        let (specs, handler) = hub
             .specs(
                 &seams.mcp_resources,
                 seams.approvals.clone(),
                 preset,
                 &cfg.session,
             )
-            .await
-        {
-            Ok((specs, handler)) => {
-                tools.extend(specs);
-                handlers.push(Arc::new(handler));
-            }
-            Err(e) => tracing::warn!(error = %e, "hub_mcp: tool discovery failed"),
-        }
+            .await;
+        tools.extend(specs);
+        handlers.push(Arc::new(handler));
     }
 
     // Turn runtime: an external harness when the config asks for one and the
@@ -1063,6 +1060,40 @@ mod tests {
             matches!(&err, AppError::Core(CoreError::Config(m)) if m == "http client: tls backend"),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_configured_hub_registers_its_tools_on_the_agent() {
+        let mut state = harness().state;
+        let (base, server) = crate::hub_mcp::test_support::spawn(false).await;
+        state.a2a.hub_mcp = Some(Arc::new(crate::hub_mcp::HubMcp::new(
+            crate::hub_mcp::HubMcpConfig {
+                base_url: base,
+                resources: vec!["agentmem".into()],
+                timeout_ms: 2000,
+                ..Default::default()
+            },
+        )));
+        let agent = build_agent_inner_with(
+            &state,
+            agent_config("agent", "", "session-hub"),
+            &principal(),
+            false,
+            RunSeams {
+                mcp_resources: vec!["agentmem".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a configured hub must not fail the agent build");
+        assert!(
+            agent
+                .tools()
+                .iter()
+                .any(|t| t.name == "hub__agentmem__graph_stats"),
+            "hub-discovered tools must be offered by the built agent"
+        );
+        server.abort();
     }
 
     #[cfg(feature = "web")]

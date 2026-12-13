@@ -1160,6 +1160,25 @@ mod tests {
         assert!(err.to_string().contains("timed out"), "{err}");
     }
 
+    /// A dial that fails immediately, injected so the `Ok(Err(..))` arm does
+    /// not depend on whether the runner's kernel refuses or times out a
+    /// connection to an unlistened loopback port.
+    async fn failing_dial(_host: String, _port: u16) -> std::io::Result<TcpStream> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_dial_that_fails_immediately_is_reported() {
+        let err = connect_with("127.0.0.1", 1, Duration::from_millis(20), failing_dial)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SeamError::Io(_)), "{err:?}");
+        assert!(err.to_string().contains("connect 127.0.0.1:1"), "{err}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_reset_peer_is_reported_during_relay() {
