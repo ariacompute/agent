@@ -1,5 +1,66 @@
 # Release notes
 
+## agenthub MCP resources over A2A, and a template that deploys on any engine
+
+v1.18.0 lets an agent invoked through agenthub discover and call agenthub's MCP
+resources, and makes the standalone compose stack deploy the same way on a plain
+Linux engine as it does under Docker Desktop. The deployment is part of the test
+suite now: `tests/e2e_compose.rs` renders the shipped template on every run and
+boots it on request.
+
+### Highlights
+
+- **MCP resources arrive as a binding, not a secret** — when agenthub invokes
+  this agent over A2A it attaches `agenthub.distribution.mcp` to
+  `message.metadata`. The agent lists each resource's tools through agenthub and
+  exposes them as `hub__<resource>__<tool>`; every call goes back through
+  agenthub as an explicit `mcpTool` / `mcpArgs` pair, still checked against that
+  record's `tool_allowlist`. A caller that sends only a prompt keeps the legacy
+  path: the first allow-listed tool with `{"query": prompt}`.
+- **The credential stays in the process environment** — a distribution crosses
+  process boundaries, so the raw agenthub key never enters the binding:
+  agenthub names the variable through `auth_scheme` + `credential_env`, and this
+  side reads `AGENTHUB_API_KEY` or a key file re-read on every call (the literal
+  value wins). The key needs a **grant** on each resource; an ungranted resource
+  answers `404`, so a key without grants discovers no tools at all.
+- **Writes stay behind the approval seam** — `read_only` does not register the
+  write tools at all, stricter presets park the task on `input-required` until a
+  human answers, and only `danger_full_access` approves the escalation itself.
+- **The template works on a plain Linux engine** — `docker-compose.yml` maps
+  `host.docker.internal` to the host gateway. Docker Desktop injects that name;
+  a plain engine does not, and the bridge then reports agenthub as unreachable
+  and registers no tools while boot still succeeds. `AGENTHUB_BASE_URL` is the
+  **container-side** origin (`http://host.docker.internal:3500`), while
+  `A2A_PUBLIC_URL` stays `http://localhost:3000` for callers on the host.
+- **Two stacks can share a host** — the thinking filter's published port is
+  `THINKING_FILTER_PORT` (default 8787). It must match the port in
+  `DSH_THINKING_FILTER_URL`, because a tool container dials the filter through
+  the host, not through the compose network.
+- **The deployment is an E2E scenario** — `tests/e2e_compose.rs` copies
+  `.env.example` to `.env` in a scratch project and asserts what the template
+  renders (bridge target, bootstrap key, A2A origin, database URL, gateway
+  mapping). `ARIA_E2E_COMPOSE=1` — or `just e2e-compose` — boots postgres +
+  cloud from that same copy on free host ports and checks `GET /healthz`, a real
+  `POST /v1/agents` (so the migrations ran), the origin the A2A card advertises,
+  and the container's environment plus `HostConfig.ExtraHosts`. An uncached
+  image skips with a reason; the stack, its volumes and the scratch directory are
+  removed either way, including after a failed assertion.
+- **The env contract covers the bridge** — `AGENTHUB_` was invisible to the
+  documentation guard because the prefix list only carried `AGENT_` (which
+  requires an underscore right after `AGENT`), and four of the five knobs are
+  read through `nonempty_env("…")` rather than `env::var("…")`. Both shapes are
+  covered now, and the template plus both README tables document every knob.
+
+### Upgrading
+
+- The bridge stays off unless `AGENTHUB_BASE_URL` is set, so an existing `.env`
+  behaves exactly as before. Setting the URL without a working key means
+  unauthenticated calls: grant the key on the resources first, or leave the URL
+  unset.
+- If another stack on the host already publishes 8787, set
+  `THINKING_FILTER_PORT` and the same port in `DSH_THINKING_FILTER_URL`, or the
+  sandbox cannot reach the filter.
+
 ## A tool-permission preset, dsh questions on the real wire format, and search shipped in the template
 
 v1.16.0 adds a deployment-level tool-permission preset, fixes the dsh question

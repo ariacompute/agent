@@ -51,7 +51,7 @@ Rust / Swift / Kotlin SDK 都是薄 HTTP 客户端，不在端侧内嵌运行时
 | `aria-agent-governance` | 出站判定、凭据替换、审计、计量、输出投影、空闲检测 |
 | `aria-agent-orchestrator` | 子智能体、团队 DAG、定时任务 |
 | `aria-agent-rsi` | 账本诊断、确定性提案、重放评分、版本手册与技能晋升 |
-| `aria-agent-cloud` | OpenAI beta Agents API、A2A、Postgres + pgvector、SSE |
+| `aria-agent-cloud` | OpenAI beta Agents API、A2A（含 agenthub MCP 桥）、Postgres + pgvector、SSE |
 | SDK / bindings | JS、Python、Rust、Swift、Kotlin 的薄云端客户端 |
 
 ## ✨ 核心特性
@@ -72,6 +72,12 @@ Rust / Swift / Kotlin SDK 都是薄 HTTP 客户端，不在端侧内嵌运行时
   决定裸 `/a2a` 背后的智能体；`contextId` 复用 `agent_sessions.id`，支持 JSON-RPC、
   HITL `input-required` / `tasks/resume`、SSE 重放与 push。卡片不泄露 instructions、
   凭据或沙箱名。
+- 🔗 **agenthub MCP 资源**：agenthub 经 A2A 把 `agenthub.distribution.mcp` 放进
+  `message.metadata`，agent 据此把每个资源的工具挂成 `hub__<资源>__<工具>`，调用一律以
+  显式 `mcpTool` / `mcpArgs` 回投 agenthub，并仍受该资源的 `tool_allowlist` 约束。
+  凭据只留在进程环境（`AGENTHUB_API_KEY` 或每次重读的 key 文件，字面值优先），原始
+  key 从不进入跨进程的分发包；key 必须对每个资源有授权，否则未授权资源回 `404`、
+  agent 发现不到工具。写工具在 `read_only` 下不注册，其余预设仍过审批接缝。
 - 🧠 **递归自我改进**：`SessionEvent` 账本折成带证据的具名病症 → 确定性提案 → 历史重放
   打分 → 人工闸门 → 版本手册 / 共享技能；真实重跑默认关闭，且超时 / 无回执不算通过。
 - 🌍 **浏览器工具族**：obscura / chromium / camoufox / lightpanda 四引擎，浏览器容器
@@ -126,7 +132,11 @@ DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 
 - `~/.ariacompute/skills:/app/.aria/skills`：RSI 晋升的技能落在宿主，容器 / 镜像重建后仍在。
 - `credentials:/app/.aria/credentials`：命名卷承载加密凭据库。
-- `8787:8787`：把思考过滤器暴露给容器可达地址 `http://172.17.0.1:8787`。
+- `${THINKING_FILTER_PORT:-8787}:8787`：把思考过滤器暴露给容器可达地址。端口必须与
+  `DSH_THINKING_FILTER_URL` 里的一致（同一台机器上跑第二个栈时改它），否则沙箱经宿主
+  访问不到过滤器。
+- `host.docker.internal:host-gateway`：`AGENTHUB_BASE_URL` 指向宿主上的 agenthub；
+  Docker Desktop 会注入该名字，纯 Linux Engine 靠这条映射。
 - `/var/run/docker.sock`：DooD，cloud 经 Engine API 拉起 sandbox。
 
 ### 3. 构建与启动
@@ -165,6 +175,7 @@ curl -fsS http://localhost:3000/.well-known/agent-card.json  # url = http://loca
 docker compose exec -T cloud sh -c 'touch /app/.aria/skills/.probe'
 ls -l ~/.ariacompute/skills/.probe  # 宿主可见，容器重启后仍在
 docker compose exec -T cloud rm -f /app/.aria/skills/.probe
+just e2e-compose  # 用 .env.example 渲染整套栈；ARIA_E2E_COMPOSE=1 时真实启动
 ```
 
 ### 5. 两个容易踩的点

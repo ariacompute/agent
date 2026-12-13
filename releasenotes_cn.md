@@ -1,5 +1,50 @@
 # 发布说明
 
+## agenthub MCP 资源走 A2A，以及在任何引擎上都照模板部署
+
+v1.18.0 让经 agenthub 调用的 agent 能发现并调用 agenthub 的 MCP 资源，并让独立
+compose 栈在纯 Linux Engine 上与 Docker Desktop 上部署方式一致。部署本身也进入了
+测试：`tests/e2e_compose.rs` 每次运行都渲染发运模板，按需真实启动。
+
+### 主要变更
+
+- **MCP 资源以绑定形式到达，而不是密钥** —— agenthub 经 A2A 调用本 agent 时，把
+  `agenthub.distribution.mcp` 放进 `message.metadata`。agent 通过 agenthub 列出每个
+  资源的工具，并以 `hub__<资源>__<工具>` 暴露；每次调用都以显式 `mcpTool` /
+  `mcpArgs` 回投 agenthub，且仍受该记录 `tool_allowlist` 的约束。只发 prompt 的调用
+  方保留旧路径：取白名单第一个工具并传 `{"query": prompt}`。
+- **凭据留在进程环境里** —— 分发包要跨进程边界，所以 agenthub 的原始 key 从不进入
+  绑定：agenthub 用 `auth_scheme` + `credential_env` 声明变量名，本侧读取
+  `AGENTHUB_API_KEY` 或每次调用都重读的 key 文件（字面值优先）。key 必须对每个资源
+  **有授权**；未授权的资源返回 `404`，这就是「key 存在但一个工具都发现不到」的原因。
+- **写操作留在审批接缝后面** —— `read_only` 根本不注册写工具，更严格的预设把任务停在
+  `input-required` 等真人回答，只有 `danger_full_access` 自己放行升级请求。
+- **模板在纯 Linux Engine 上可用** —— `docker-compose.yml` 把
+  `host.docker.internal` 映射到宿主网关。Docker Desktop 会注入这个名字，纯 Engine
+  不会；缺了映射时启动依然成功，但桥会把 agenthub 报成不可达、注册不到任何工具。
+  `AGENTHUB_BASE_URL` 是**容器侧**地址（`http://host.docker.internal:3500`），而
+  `A2A_PUBLIC_URL` 对宿主上的调用方保持 `http://localhost:3000`。
+- **两个栈可以共用一台机器** —— 思考过滤器的发布端口改为 `THINKING_FILTER_PORT`
+  （默认 8787）。它必须与 `DSH_THINKING_FILTER_URL` 里的端口一致，因为工具容器是经
+  宿主、而不是经 compose 网络访问过滤器。
+- **部署是一个 E2E 场景** —— `tests/e2e_compose.rs` 在临时工程里把 `.env.example`
+  复制成 `.env`，断言模板渲染出的桥目标、引导密钥、A2A 源站、数据库 URL 与网关映射。
+  `ARIA_E2E_COMPOSE=1`（或 `just e2e-compose`）会用同一份副本在空闲主机端口上启动
+  postgres + cloud，并检查 `GET /healthz`、真实的 `POST /v1/agents`（说明迁移已跑）、
+  A2A 卡公布的源站，以及容器的环境变量与 `HostConfig.ExtraHosts`。镜像未缓存时打印
+  原因跳过；无论成败都会删掉栈、卷与临时目录，断言失败也一样。
+- **环境变量契约覆盖到了这座桥** —— 文档守卫此前看不到 `AGENTHUB_`：前缀表里只有
+  `AGENT_`（要求 `AGENT` 后紧跟下划线），而五个键里有四个是经
+  `nonempty_env("…")` 而不是 `env::var("…")` 读取的。现在两种形状都在契约内，模板与
+  两份 README 的环境变量表也逐项记录。
+
+### 升级
+
+- 不设 `AGENTHUB_BASE_URL` 时桥保持关闭，现有 `.env` 行为完全不变。只设 URL 而没有
+  可用 key 等于发起未认证调用：先给 key 授好权限，或者干脆不设 URL。
+- 若同一台机器上已有别的栈占用 8787，请设置 `THINKING_FILTER_PORT`，并把
+  `DSH_THINKING_FILTER_URL` 里的端口一起改，否则沙箱无法访问过滤器。
+
 ## 工具权限预设、dsh 提问改走真实线格式，模板默认带 web search
 
 v1.16.0 新增部署级工具权限预设，修好 dsh 的提问通道（此前把工具名当成 JSON-RPC
