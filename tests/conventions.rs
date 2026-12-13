@@ -1351,6 +1351,7 @@ fn is_non_route_reference(path: &str) -> bool {
         || head == "/v1/messages" // external model gateway
         || head == "/v1/sessions" // ADR-0009: superseded OpenAI Beta contract
         || head.starts_with("/v1/sessions/")
+        || head == "/v1/publisher/status" // Sonatype Central Portal external API
 }
 
 fn check_reference_lines(label: &str, body: &str, comments_only: bool, routes: &[String]) -> usize {
@@ -1458,5 +1459,6 @@ fn documented_v1_path_reader_handles_placeholders_queries_and_families() {
     assert!(is_non_route_reference("/v1/chat/completions"));
     assert!(is_non_route_reference("/v1/sessions/:id/runs"));
     assert!(is_non_route_reference("/v1/agents/**"));
+    assert!(is_non_route_reference("/v1/publisher/status?id=dep-1"));
     assert!(!is_non_route_reference("/v1/governance/policy"));
 }
