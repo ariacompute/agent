@@ -34,6 +34,7 @@ use serde_json::json;
 
 use crate::app::AppState;
 use crate::auth::Principal;
+use crate::hub_mcp::HubMcp;
 
 use self::card::CardOverrides;
 use self::push::{NoopPush, PushNotifier, PushTargets};
@@ -67,6 +68,9 @@ pub struct A2aState {
     /// `false` when the deployment did not configure A2A at all: the routes
     /// still exist (so a probe gets a clear answer) but nothing can be started.
     pub enabled: bool,
+    /// MCP tools reached through agenthub. `None` keeps every existing
+    /// deployment unchanged: no discovery, no extra tools, no outbound calls.
+    pub hub_mcp: Option<Arc<HubMcp>>,
 }
 
 impl A2aState {
@@ -77,6 +81,7 @@ impl A2aState {
             push: Arc::new(NoopPush),
             config: Arc::new(A2aConfig::default()),
             enabled: false,
+            hub_mcp: None,
         }
     }
 }

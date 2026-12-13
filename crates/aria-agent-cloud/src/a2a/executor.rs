@@ -67,6 +67,7 @@ pub struct StartRequest {
 /// Accept a message: mirror the session, persist the task and spawn the run.
 pub async fn start(state: &AppState, req: StartRequest) -> Result<Started, StartError> {
     let input = req.message.text();
+    let mcp_resources = crate::hub_mcp::resources_from_message(&req.message);
     if input.trim().is_empty() {
         return Err(StartError::Empty);
     }
@@ -188,6 +189,7 @@ pub async fn start(state: &AppState, req: StartRequest) -> Result<Started, Start
         principal,
         cfg,
         input,
+        mcp_resources,
         hitl,
         task_id: task_id.clone(),
         context_id,
@@ -271,6 +273,7 @@ struct RunTask {
     principal: Principal,
     cfg: AgentConfig,
     input: String,
+    mcp_resources: Vec<String>,
     hitl: Arc<PausingHitl>,
     task_id: String,
     context_id: String,
@@ -291,6 +294,7 @@ impl RunTask {
             &self.principal,
             self.hitl.clone(),
             self.hitl.clone(),
+            self.mcp_resources.clone(),
         )
         .await
         {

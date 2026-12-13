@@ -98,3 +98,30 @@ is only caught when the operator leaves it out of the list on purpose.
 * A process restart fails every non-terminal task (`status.message` =
   "process restarted; task cannot continue"). Reconnect and read `tasks/get`
   rather than assuming the stream is still alive.
+
+## Agent → agenthub MCP calls
+
+When agenthub invokes a registered agent it attaches its ability package to
+`message.metadata["agenthub.distribution"]`. The `mcp` array carries `MCPBinding` records
+(`id`, `name`, `transport`, `url`, `tool_allowlist`, `auth_schemes`, `env_keys`) — names of
+variables only, never credentials. `executor::start` reads those ids and
+`build_agent_for_a2a` registers one tool per MCP tool advertised by agenthub:
+
+* discovery: `GET {AGENTHUB_BASE_URL}/api/resources/{id}/mcp/tools`, cached for 60 s;
+* invocation: JSON-RPC `message/send` to `{AGENTHUB_BASE_URL}/a2a` with
+  `params.metadata = {"resourceId": …, "mcpTool": …, "mcpArgs": …}`;
+* the credential is `AGENTHUB_API_KEY` or `AGENTHUB_API_KEY_FILE` (read lazily so the deploy
+  script can rotate it). Without `AGENTHUB_BASE_URL` no tools are registered and the agent
+  behaves exactly as before.
+
+Tool names are `hub__<resource>__<tool>` with non-alphanumerics folded to `_`. The model sees
+the MCP server's own `inputSchema`, so it does not have to guess arguments for a generic
+proxy tool.
+
+Mutating MCP tools follow the same fail-closed approval path as the built-in families:
+`read_only` does not register them, a missing approver denies them, and A2A runs park the
+task on `input-required` until `tasks/resume`. `danger_full_access` auto-approves them.
+
+This is deliberately a *proxy* path: the agent never talks to agentmem and never holds an
+agentmem token. agenthub owns that credential (`credential_env` in the MCP resource) and
+enforces its own `tool_allowlist` on every call.

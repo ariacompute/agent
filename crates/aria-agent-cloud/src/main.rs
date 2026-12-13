@@ -686,6 +686,8 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         push: a2a_push,
         config: Arc::new(a2a_config),
         enabled: true,
+        hub_mcp: aria_agent_cloud::hub_mcp::HubMcpConfig::from_env()
+            .map(|cfg| Arc::new(aria_agent_cloud::hub_mcp::HubMcp::new(cfg))),
     };
 
     let pg = Arc::new(PgStore::new(pool));

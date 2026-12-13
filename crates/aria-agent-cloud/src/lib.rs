@@ -30,6 +30,7 @@ pub mod context;
 pub mod dsh_sandbox;
 pub mod event_envelope;
 pub mod governance;
+pub mod hub_mcp;
 pub mod internal_egress;
 #[cfg(test)]
 pub(crate) mod pg_testkit;

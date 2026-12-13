@@ -262,6 +262,8 @@ fn governed(
 pub(crate) struct RunSeams {
     pub approvals: Option<Arc<dyn agent_core::seams::ApprovalBroker>>,
     pub questions: Option<Arc<dyn agent_core::seams::UserQuestions>>,
+    /// MCP resources attached to this run by agenthub's A2A ability package.
+    pub mcp_resources: Vec<String>,
 }
 
 /// A failure while wiring a built-in tool family is a configuration problem,
@@ -480,6 +482,30 @@ pub(crate) async fn build_agent_inner_with(
     handlers.extend(orchestrator.handlers());
     tools.extend(orchestrator.tools());
 
+    // MCP resources bound to this agent are reached through agenthub, not
+    // through a local MCP client. Tools are registered only when the hub is
+    // reachable and actually advertises them, so a dead binding never puts a
+    // dead tool in front of the model (ADR-0016).
+    if let Some(hub) = &state.a2a.hub_mcp {
+        let preset =
+            agent_core::seams::PermissionPreset::parse(&cfg.permission_preset).unwrap_or_default();
+        match hub
+            .specs(
+                &seams.mcp_resources,
+                seams.approvals.clone(),
+                preset,
+                &cfg.session,
+            )
+            .await
+        {
+            Ok((specs, handler)) => {
+                tools.extend(specs);
+                handlers.push(Arc::new(handler));
+            }
+            Err(e) => tracing::warn!(error = %e, "hub_mcp: tool discovery failed"),
+        }
+    }
+
     // Turn runtime: an external harness when the config asks for one and the
     // deployment installed a factory; otherwise the native loop. A `dsh` config
     // without a factory is a hard error from `with_handlers` (ADR-0019).
@@ -521,6 +547,7 @@ pub async fn build_agent_for_a2a(
     principal: &Principal,
     approvals: Arc<dyn agent_core::seams::ApprovalBroker>,
     questions: Arc<dyn agent_core::seams::UserQuestions>,
+    mcp_resources: Vec<String>,
 ) -> Result<Agent, AppError> {
     build_agent_inner_with(
         state,
@@ -530,6 +557,7 @@ pub async fn build_agent_for_a2a(
         RunSeams {
             approvals: Some(approvals),
             questions: Some(questions),
+            mcp_resources,
         },
     )
     .await
