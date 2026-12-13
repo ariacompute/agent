@@ -150,6 +150,13 @@ services:
       CONTROL_PLANE_URL: ${CONTROL_PLANE_URL:-http://cloud:3000}
       # Generated per boot when empty; never written to disk.
       EGRESS_PROXY_TOKEN: ${EGRESS_PROXY_TOKEN:-}
+    # AGENTHUB_BASE_URL in `.env` is `http://host.docker.internal:3500`, where
+    # agenthub publishes its API on the host. Docker Desktop injects this name
+    # into containers; a plain Linux Engine does not, so map it to the host
+    # gateway explicitly. Remove this block only if agenthub is reached by a
+    # name that already resolves on this compose network.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     # Host Docker socket so the Docker sandbox can run tool containers. Safe only
     # when you trust the composed service. To disable sandboxing, comment this
     # line out (and the `DOCKER_GID` build arg is then unused).
