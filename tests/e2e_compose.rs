@@ -56,8 +56,11 @@ impl Stack {
         let dir = std::env::temp_dir().join(format!("aria-compose-e2e-{tag}-{id}"));
         std::fs::create_dir_all(dir.join("nginx")).expect("create the scratch project");
         let root = repo();
-        std::fs::copy(root.join("docker-compose.yml"), dir.join("docker-compose.yml"))
-            .expect("copy docker-compose.yml");
+        std::fs::copy(
+            root.join("docker-compose.yml"),
+            dir.join("docker-compose.yml"),
+        )
+        .expect("copy docker-compose.yml");
         std::fs::copy(
             root.join("nginx/default.conf"),
             dir.join("nginx/default.conf"),
@@ -98,7 +101,8 @@ impl Stack {
     /// The value the template assigns to `key`, so assertions compare against
     /// the shipped file instead of a literal that can drift.
     fn template_value(&self, key: &str) -> String {
-        let body = std::fs::read_to_string(self.dir.join(".env")).expect("read the copied template");
+        let body =
+            std::fs::read_to_string(self.dir.join(".env")).expect("read the copied template");
         body.lines()
             .filter_map(|line| line.split_once('='))
             .find(|(name, _)| name.trim() == key)
@@ -280,7 +284,10 @@ async fn the_template_boots_a_standalone_stack() {
 
     // What the container process actually received, independent of compose's
     // own view of the file.
-    let container = stack.output(&["ps", "-q", "cloud"], &envs).trim().to_string();
+    let container = stack
+        .output(&["ps", "-q", "cloud"], &envs)
+        .trim()
+        .to_string();
     assert!(!container.is_empty(), "the cloud container is not running");
     let inspect = |format: &str| -> String {
         let out = Command::new("docker")
