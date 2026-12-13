@@ -274,7 +274,7 @@ cp .env.example .env
 | `A2A_PUSH_ALLOW_HOSTS` | _(空)_ → 仅公网目标 | 逗号分隔的 push 目标放行名单，仅用于**非公网**地址：`host`（任意端口）或 `host:port`（IPv6 可写 `::1` 或 `[::1]`）。留空即拒绝 loopback / 私网 / link-local / 云元数据目标，注册时判一次、每次 POST 前再判一次——后一次还会解析域名，指向这些地址的公共域名同样被拒。只有确实要往内网推的部署才填；非空启动会打 warn。 |
 | `AGENTHUB_BASE_URL` | _(空)_ → 桥关闭 | **容器**访问 agenthub 的源站（仓库 compose 用 `http://host.docker.internal:3500`）。留空即完全关闭 MCP 桥。它不是宿主的 `localhost`（那是容器自己），因此 `docker-compose.yml` 用 `extra_hosts` 把该名字映射到宿主网关；纯 Linux Engine 必须要有这条映射。 |
 | `AGENTHUB_API_KEY` / `AGENTHUB_API_KEY_FILE` | _(空)_ | 以 `Authorization: Bearer` 携带的 agenthub 凭据。字面值优先；文件形式每次调用都重读，便于不重启轮换。两种方式下 key 都必须对资源**有授权**：未授权的资源返回 `404`，桥会静默注册不到任何工具。 |
-| `AGENTHUB_MCP_RESOURCES` / `AGENTHUB_TIMEOUT_MS` | _(空)_ / `30000` | 可选的资源 id 逗号白名单（留空表示跟随 `agenthub.distribution` 绑定），以及 `tools/list` 与 `tools/call` 的单次超时（毫秒）。 |
+| `AGENTHUB_MCP_RESOURCES` / `AGENTHUB_TIMEOUT_MS` | _(空)_ / `30000` | 可选的资源 id 逗号白名单（留空表示跟随 `agenthub.distribution` 绑定），以及 `tools/list` 与 `tools/call` 的单次超时（毫秒）。资源 id 只接受 agenthub 自身的形状——`[A-Za-z0-9._-]`、1–64 字符、且不是 `.` 或 `..`——因为它会被拼进 `tools/list` 的 URL；白名单与消息元数据里不合规的绑定都会告警丢弃。 |
 | `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title", "url", "snippet"}` 的 JSON 数组，或把同样的数组放在顶层 `results` 键下（Scaff 即此格式）。留空则 `web_search` 不可用，`web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。仓库发运的 `.env` 模板把它指向公网免密钥的 Scaff Search（`https://search.scaff.dev/api/search?q={query}&num={limit}`）；实际部署请替换或清空。 |
 | `RUST_LOG` | `info` | Rust 日志级别：`error` \| `warn` \| `info` \| `debug` \| `trace`。 |
 | `CLOUD_PORT` | `3000` | 对 `cloud` 服务**直连**暴露的主机端口（容器内始终监听 3000）。 |

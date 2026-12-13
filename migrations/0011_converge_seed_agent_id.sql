@@ -14,21 +14,26 @@
 --
 -- The copy is `CREATE TEMP TABLE ... AS SELECT *` on purpose: a column added to
 -- `agents` later rides along without editing a hand-written column list.
+--
+-- Every reference to the scratch table is schema-qualified with `pg_temp.`,
+-- including the `DROP` that makes a replay safe. Unqualified, that `DROP` would
+-- resolve through `search_path` and, on a database that happens to own a
+-- permanent table of the same name, delete it before the temporary one exists.
 
-DROP TABLE IF EXISTS _legacy_seed;
-CREATE TEMP TABLE _legacy_seed AS
+DROP TABLE IF EXISTS pg_temp._legacy_seed;
+CREATE TEMP TABLE pg_temp._legacy_seed AS
     SELECT * FROM agents WHERE id = 'agent-demo';
 -- `agent-demo` wins when both legacy ids exist (only a hand-edited database can
 -- be in that state); the other row's children still move below and the row is
 -- dropped, so the deployment ends up with exactly one seed.
-INSERT INTO _legacy_seed
+INSERT INTO pg_temp._legacy_seed
     SELECT * FROM agents
      WHERE id = 'playground-demo'
-       AND NOT EXISTS (SELECT 1 FROM _legacy_seed);
+       AND NOT EXISTS (SELECT 1 FROM pg_temp._legacy_seed);
 
 -- Only the seeded display name is rewritten; a name an operator set through the
 -- API survives the rename.
-UPDATE _legacy_seed
+UPDATE pg_temp._legacy_seed
    SET id = 'agent-dsh',
        name = CASE WHEN name = 'Agent Demo' THEN 'Agent DSH' ELSE name END;
 
@@ -38,8 +43,20 @@ UPDATE _legacy_seed
 -- `A2A_DEFAULT_AGENT` points at. The successor's own columns are kept: an
 -- operator may already have configured it.
 INSERT INTO agents
-    SELECT * FROM _legacy_seed
+    SELECT * FROM pg_temp._legacy_seed
      WHERE NOT EXISTS (SELECT 1 FROM agents WHERE id = 'agent-dsh');
+
+-- The skipped copy is where the legacy row's `instructions` used to disappear:
+-- the successor was seeded without them, nothing above reads them, and the
+-- `DELETE` below then removed the only copy. Fold the text into a successor that
+-- has none; a successor an operator already configured keeps its own.
+UPDATE agents
+   SET instructions = (
+           SELECT instructions FROM pg_temp._legacy_seed
+            WHERE instructions IS NOT NULL AND btrim(instructions) <> ''
+       )
+ WHERE id = 'agent-dsh'
+   AND (instructions IS NULL OR btrim(instructions) = '');
 
 UPDATE runs           SET agent_id = 'agent-dsh' WHERE agent_id IN ('agent-demo', 'playground-demo');
 UPDATE agent_sessions SET agent_id = 'agent-dsh' WHERE agent_id IN ('agent-demo', 'playground-demo');
@@ -47,4 +64,4 @@ UPDATE session_turns  SET agent_id = 'agent-dsh' WHERE agent_id IN ('agent-demo'
 UPDATE a2a_tasks      SET agent_id = 'agent-dsh' WHERE agent_id IN ('agent-demo', 'playground-demo');
 
 DELETE FROM agents WHERE id IN ('agent-demo', 'playground-demo');
-DROP TABLE _legacy_seed;
+DROP TABLE pg_temp._legacy_seed;

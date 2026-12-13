@@ -33,20 +33,21 @@ statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
 opt-outs (see below). A run with no opt-outs reads:
 
 ```
-lines measured: 39934/39955 (99.95%)
-closing-delimiter artifacts: 21 (no statement; not counted)
-lines included: 39934/39934 (100.00%)
+lines measured: 40036/40059 (99.94%)
+closing-delimiter artifacts: 23 (no statement; not counted)
+lines included: 40036/40036 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 
 The artifacts are all closing braces whose block did run: each is the end of an
 `if` / `if let` / `match` arm or of a `tokio::spawn` body, and llvm emits the
 empty arm of that branch as a zero-count region at the delimiter. The current
-run reports 21: seven in the new `hub_mcp.rs` (the `let else` early returns in
+run reports 23: nine in the agenthub bridge `hub_mcp.rs` (the early returns in
 `resources_from_message` / `list_tools`, the loop and `if let` bodies in
-`specs` / `call`, and the `tokio::spawn` body in the loopback test fixture),
-five in `a2a/` (the `Done` arm and the `if let` blocks in `fail` and `cancel`,
-plus the push-URL and `metadata.answer` arms in `rpc.rs`), four in `rsi/` (the
+`specs` / `call`, the request-recording hook in the loopback fixture, and that
+fixture's `tokio::spawn` body), five in `a2a/` (the `Done` arm and the `if let`
+blocks in `fail` and `cancel`, plus the push-URL and `metadata.answer` arms in
+`rpc.rs`), four in `rsi/` (the
 two eviction blocks in `ledger.rs` — both entered by a fresh-key and an
 over-window batch — and two `if let` assertions in `validate.rs` whose variant
 is asserted on the line above), two in `governance/proxy.rs` (one
@@ -178,7 +179,7 @@ No test reaches the public internet or a live database:
 | Postgres / pgvector | `store/memory.rs` + `context::MemoryContextStore` for the offline suite; a real `pgvector/pgvector:pg16` behind `DATABASE_URL` for `just pg-test` (one pool per test, schema applied once — the shared `pg_testkit` exists because per-test DDL raced into `23505` on `pg_type`) |
 | `aria-memo` CLI | `cli-interop` feature (off by default) — a plain `cargo test` never silently skips |
 | Cloud HTTP API | `tower::ServiceExt::oneshot` against `build_router(state)` |
-| agenthub MCP bridge | loopback axum fixture in `hub_mcp::test_support` serving `tools/list` and A2A `message/send`; the client build is injected through `HubMcp::build`, the dial/JSON/status shapes are selected by the requested tool name, and `from_env` tests serialize behind a local env lock |
+| agenthub MCP bridge | loopback axum fixture in `hub_mcp::test_support` serving `tools/list` and A2A `message/send`; the client build is injected through `HubMcp::build`, the dial/JSON/status shapes are selected by the requested tool name, and `from_env` tests serialize behind a local env lock. `crates/aria-agent-cloud/tests/hub_mcp_egress.rs` runs in its own process because it sets `HTTP_PROXY`: it points the variable at a second loopback stub and asserts the request reaches the hub stub directly, which is how `no_proxy()` stays pinned |
 | Gateway HTTP (thinking-filter proxy) | one-shot loopback gateway, plus `ProxyListener` / reader / writer seams for the `bind`/`local_addr`/`accept` and short-read/short-write branches a real socket cannot be made to produce |
 
 Tests that genuinely need an external binary or database stay gated and are

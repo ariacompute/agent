@@ -91,9 +91,23 @@ fn nonempty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Resource ids arrive in the A2A message metadata, i.e. from the caller, and
+/// are interpolated into agenthub's path. Only the shape agenthub mints is
+/// accepted: `.` / `..` are refused as a whole id (each would move a path
+/// segment), and `/`, `?`, `#` and `%` are outside the set, so neither a
+/// traversal nor a rewritten query or truncated path can be spelled. A
+/// deployment-configured id takes the same gate, so an operator cannot open the
+/// hole through `AGENTHUB_MCP_RESOURCES` either.
+fn is_valid_resource_id(id: &str) -> bool {
+    let legal = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    (1..=64).contains(&id.len()) && id != "." && id != ".." && id.bytes().all(legal)
+}
+
 /// Extract the MCP resource ids from agenthub's ability package. The key is
 /// `agenthub.distribution` on `message.metadata`; a malformed package simply
-/// registers no tools rather than failing the turn.
+/// registers no tools rather than failing the turn, and an id that fails
+/// [`is_valid_resource_id`] is dropped with a warning instead of being pasted
+/// into a URL the deployment's own agenthub credential authenticates.
 pub fn resources_from_message(message: &Message) -> Vec<String> {
     let Some(meta) = &message.metadata else {
         return Vec::new();
@@ -107,7 +121,11 @@ pub fn resources_from_message(message: &Message) -> Vec<String> {
     let mut out = Vec::new();
     for binding in bindings {
         if let Some(id) = binding.get("id").and_then(Value::as_str) {
-            if !id.trim().is_empty() && !out.iter().any(|s| s == id) {
+            if !is_valid_resource_id(id) {
+                tracing::warn!(resource = %id, "hub_mcp: ignoring an invalid MCP resource id");
+                continue;
+            }
+            if !out.iter().any(|s| s == id) {
                 out.push(id.to_string());
             }
         }
@@ -132,7 +150,17 @@ pub struct HubMcp {
 impl HubMcp {
     pub fn new(cfg: HubMcpConfig) -> Self {
         Self::build(cfg, |timeout| {
-            reqwest::Client::builder().timeout(timeout).build().ok()
+            reqwest::Client::builder()
+                .timeout(timeout)
+                // `no_proxy()` is deliberate, exactly as in `a2a/push.rs` and
+                // the `web` provider: with `HTTP(S)_PROXY` in the environment
+                // the request would go to the proxy, which resolves the name
+                // itself — so an in-cluster agenthub (`host.docker.internal`)
+                // would silently vanish, and the proxy would see the URL and
+                // the MCP arguments it carries.
+                .no_proxy()
+                .build()
+                .ok()
         })
     }
 
@@ -235,6 +263,10 @@ impl HubMcp {
         let mut tools = Vec::new();
         let mut routes = HashMap::new();
         for resource in &resources {
+            if !is_valid_resource_id(resource) {
+                tracing::warn!(resource = %resource, "hub_mcp: skipping an invalid MCP resource id");
+                continue;
+            }
             let listed = match self.list_tools(resource).await {
                 Ok(listed) => listed,
                 Err(err) => {
@@ -455,6 +487,8 @@ pub(crate) mod test_support {
     #[derive(Clone, Default)]
     pub(crate) struct Fixture {
         pub(crate) fail_write: bool,
+        /// Request paths in arrival order, when the caller asked to see them.
+        pub(crate) seen: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     }
 
     fn task(state: TaskState, message: Option<Message>, artifacts: Vec<Artifact>) -> Task {
@@ -474,7 +508,12 @@ pub(crate) mod test_support {
         }
     }
 
-    async fn tools(State(_): State<Fixture>, uri: axum::http::Uri) -> Response {
+    async fn tools(State(fx): State<Fixture>, uri: axum::http::Uri) -> Response {
+        if let Some(seen) = &fx.seen {
+            if let Ok(mut seen) = seen.lock() {
+                seen.push(uri.path().to_string());
+            }
+        }
         let resource = uri
             .path()
             .strip_prefix("/api/resources/")
@@ -552,22 +591,39 @@ pub(crate) mod test_support {
     }
 
     pub(crate) async fn spawn(fail_write: bool) -> (String, tokio::task::JoinHandle<()>) {
+        let (base, handle, _) = spawn_logged(fail_write).await;
+        (base, handle)
+    }
+
+    /// The same fixture, with the request paths it served returned to the
+    /// caller. A rejected binding must never appear here.
+    pub(crate) async fn spawn_logged(
+        fail_write: bool,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let app = Router::new()
             .route("/api/resources/:resource/mcp/tools", get(tools))
             .route("/a2a", post(send))
-            .with_state(Fixture { fail_write });
+            .with_state(Fixture {
+                fail_write,
+                seen: Some(seen.clone()),
+            });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (format!("http://{addr}"), handle)
+        (format!("http://{addr}"), handle, seen)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::spawn;
+    use super::test_support::{spawn, spawn_logged};
     use super::*;
     use agent_core::seams::DenyAll;
     use std::sync::Mutex;
@@ -770,6 +826,74 @@ mod tests {
             resources_from_message(&message),
             vec!["agentmem".to_string(), "other".to_string()]
         );
+
+        message.metadata = Some(json!({"agenthub.distribution":{"mcp":[
+            {"id":"../../admin/keys"},{"id":"agentmem"}
+        ]}}));
+        assert_eq!(
+            resources_from_message(&message),
+            vec!["agentmem".to_string()],
+            "a binding that could move the URL path is dropped"
+        );
+    }
+
+    #[test]
+    fn only_agenthub_shaped_resource_ids_are_accepted() {
+        let longest = "a".repeat(64);
+        let accepted = ["agentmem", "agent.mem", "agent_mem-1", longest.as_str()];
+        for id in accepted {
+            assert!(is_valid_resource_id(id), "`{id}` must be accepted");
+        }
+        let too_long = "a".repeat(65);
+        let refused = [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "x?probe=1",
+            "x#fragment",
+            "x%2e%2e",
+            "agent mem",
+            "агент",
+            too_long.as_str(),
+        ];
+        for id in refused {
+            assert!(!is_valid_resource_id(id), "`{id}` must be refused");
+        }
+    }
+
+    /// The report's probe: a caller-controlled id was pasted into
+    /// `/api/resources/{id}/mcp/tools`, so `../../admin/keys` walked the path and
+    /// `x?probe=1` rewrote the query — with the deployment's agenthub token on
+    /// every request. The id now has to survive [`is_valid_resource_id`] before
+    /// any URL exists, so nothing is sent for it at all.
+    #[tokio::test]
+    async fn a_caller_supplied_resource_id_never_reaches_the_wire() {
+        let (base, server, seen) = spawn_logged(false).await;
+        let hub = HubMcp::new(HubMcpConfig {
+            resources: vec!["../admin".into(), "agentmem".into()],
+            ..cfg(&base)
+        });
+        let (tools, _) = hub
+            .specs(
+                &[
+                    "../../admin/keys".into(),
+                    "x?probe=1".into(),
+                    "x#fragment".into(),
+                    "agentmem".into(),
+                ],
+                None,
+                PermissionPreset::ReadOnly,
+                "s1",
+            )
+            .await;
+        assert_eq!(tools.len(), 1, "only the valid binding contributes tools");
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec!["/api/resources/agentmem/mcp/tools".to_string()],
+            "a refused id must not appear in a request path"
+        );
+        server.abort();
     }
 
     #[tokio::test]

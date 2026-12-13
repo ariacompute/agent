@@ -1081,9 +1081,28 @@ mod tests {
             .execute("DELETE FROM agents WHERE id = 'agent-dsh'")
             .await
             .expect("drop the freshly seeded successor");
+        // A permanent table that happens to share the scratch name must survive
+        // the replay: the migration qualifies its own scratch table with
+        // `pg_temp.`, so its `DROP` cannot reach this one.
+        probe
+            .execute("CREATE TABLE public._legacy_seed (marker TEXT)")
+            .await
+            .expect("stage a permanent namesake");
+        probe
+            .execute("INSERT INTO public._legacy_seed VALUES ('operator data')")
+            .await
+            .expect("fill the permanent namesake");
         stage_legacy_seed(&probe, "agent-demo", "one").await;
 
         ensure_schema(&probe).await.expect("schema applies again");
+        let kept: String = sqlx::query_scalar("SELECT marker FROM public._legacy_seed")
+            .fetch_one(&probe)
+            .await
+            .expect("the permanent namesake must still exist");
+        assert_eq!(
+            kept, "operator data",
+            "the convergence dropped a permanent table that shares the scratch name"
+        );
 
         let legacy: i64 = sqlx::query_scalar("SELECT count(*) FROM agents WHERE id = 'agent-demo'")
             .fetch_one(&probe)
@@ -1113,10 +1132,28 @@ mod tests {
 
         // The v1.16.0 shape: the new id was seeded next to the old row. Its
         // children follow the successor and the duplicate row goes away.
+        //
+        // That seeded successor carries no instructions, so the legacy row's text
+        // is the only copy left when the convergence deletes it: the migration
+        // has to fold it in rather than drop it.
+        probe
+            .execute("UPDATE agents SET instructions = NULL WHERE id = 'agent-dsh'")
+            .await
+            .expect("stage an un-instructed successor");
         stage_legacy_seed(&probe, "agent-demo", "two").await;
         ensure_schema(&probe)
             .await
             .expect("schema applies a third time");
+        let carried: Option<String> =
+            sqlx::query_scalar("SELECT instructions FROM agents WHERE id = 'agent-dsh'")
+                .fetch_one(&probe)
+                .await
+                .expect("the converged successor");
+        assert_eq!(
+            carried.as_deref(),
+            Some("legacy instructions"),
+            "the legacy instructions must survive the v1.16.0 convergence"
+        );
         let seeds: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM agents WHERE id IN ('agent-demo', 'agent-dsh')",
         )
