@@ -35,6 +35,12 @@ test-web:
 e2e:
     cargo test -p agent-tests --test e2e_http
 
+# Standalone `docker compose` deployment from the committed `.env.example`.
+# Always renders the stack; ARIA_E2E_COMPOSE=1 also boots it (needs cached
+# `ariacompute/agent-cloud`, `pgvector/pgvector:pg16` and the sandbox image).
+e2e-compose:
+    cargo test -p agent-tests --test e2e_compose -- --nocapture
+
 # Sandbox image for the dsh runtime (ADR-0027). Built once; the cloud never
 # pulls it, so a missing image fails boot with this command in the message.
 sandbox-image:

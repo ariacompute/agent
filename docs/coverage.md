@@ -195,6 +195,13 @@ containerised `initialize` handshake). Both were run against a real daemon; the
 volume test deletes its own named volume on the way out, because a volume is
 global state that would otherwise collect run after run.
 
+The deployment suite `tests/e2e_compose.rs` follows the same rule. Rendering the
+committed `.env.example` with `docker compose config` needs no daemon and no
+image, so it is not gated; booting that stack is gated behind
+`ARIA_E2E_COMPOSE=1` and skips unless the cloud, pgvector and sandbox images are
+already cached. It removes the stack, its volumes and its scratch directory on
+the way out, including after a failed assertion.
+
 ## Adding new code
 
 1. New logic needs a normal-path **and** an abnormal-path test.

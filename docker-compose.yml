@@ -172,7 +172,9 @@ services:
     ports:
       - "${CLOUD_PORT:-3000}:3000"
       # Container-reachable thinking filter (sandbox dials 172.17.0.1:8787).
-      - "8787:8787"
+      # The host side is a knob so two stacks can share a host; it must match the
+      # port in `DSH_THINKING_FILTER_URL`, which is what a sandbox actually dials.
+      - "${THINKING_FILTER_PORT:-8787}:8787"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:3000/healthz || exit 1"]
       interval: 5s

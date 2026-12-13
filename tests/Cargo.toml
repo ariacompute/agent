@@ -17,6 +17,12 @@ path = "integration.rs"
 name = "e2e_http"
 path = "e2e_http.rs"
 
+# Standalone `docker compose` deployment from the committed `.env.example`.
+# Renders the stack every run; `ARIA_E2E_COMPOSE=1` also boots it.
+[[test]]
+name = "e2e_compose"
+path = "e2e_compose.rs"
+
 # Document/code drift guards (requirements §1/§6, docs/coverage.md).
 [[test]]
 name = "conventions"

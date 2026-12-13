@@ -80,6 +80,11 @@ jobs:
         # configured here, so those optional scenarios skip with a reason.
         run: cargo test -p agent-tests --test e2e_http -- --nocapture
 
+      - name: Standalone compose deployment (template render + boot)
+        # Renders the committed template on every run. The boot half skips here:
+        # this job does not build the three images it would need.
+        run: ARIA_E2E_COMPOSE=1 cargo test -p agent-tests --test e2e_compose -- --nocapture
+
   sdk:
     name: SDK + release gate tests (JS + Python)
     runs-on: ubuntu-latest

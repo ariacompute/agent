@@ -275,7 +275,7 @@ cp .env.example .env
 | `AGENTHUB_BASE_URL` | _(空)_ → 桥关闭 | **容器**访问 agenthub 的源站（仓库 compose 用 `http://host.docker.internal:3500`）。留空即完全关闭 MCP 桥。它不是宿主的 `localhost`（那是容器自己），因此 `docker-compose.yml` 用 `extra_hosts` 把该名字映射到宿主网关；纯 Linux Engine 必须要有这条映射。 |
 | `AGENTHUB_API_KEY` / `AGENTHUB_API_KEY_FILE` | _(空)_ | 以 `Authorization: Bearer` 携带的 agenthub 凭据。字面值优先；文件形式每次调用都重读，便于不重启轮换。两种方式下 key 都必须对资源**有授权**：未授权的资源返回 `404`，桥会静默注册不到任何工具。 |
 | `AGENTHUB_MCP_RESOURCES` / `AGENTHUB_TIMEOUT_MS` | _(空)_ / `30000` | 可选的资源 id 逗号白名单（留空表示跟随 `agenthub.distribution` 绑定），以及 `tools/list` 与 `tools/call` 的单次超时（毫秒）。 |
-| `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title","url","snippet"}` 的 JSON 数组，或把同样的数组放在顶层 `results` 键下（Scaff 即此格式）。留空则 `web_search` 不可用，`web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。仓库发运的 `.env` 模板把它指向公网免密钥的 Scaff Search（`https://search.scaff.dev/api/search?q={query}&num={limit}`）；实际部署请替换或清空。 |
+| `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title", "url", "snippet"}` 的 JSON 数组，或把同样的数组放在顶层 `results` 键下（Scaff 即此格式）。留空则 `web_search` 不可用，`web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。仓库发运的 `.env` 模板把它指向公网免密钥的 Scaff Search（`https://search.scaff.dev/api/search?q={query}&num={limit}`）；实际部署请替换或清空。 |
 | `RUST_LOG` | `info` | Rust 日志级别：`error` \| `warn` \| `info` \| `debug` \| `trace`。 |
 | `CLOUD_PORT` | `3000` | 对 `cloud` 服务**直连**暴露的主机端口（容器内始终监听 3000）。 |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | sandbox 使用的 Docker Engine API 端点（DooD）。可改为远程 / DinD 守护进程。 |
@@ -285,6 +285,7 @@ cp .env.example .env
 | `SANDBOX_MEMORY` | `512m` | 每个工具的 sandbox 内存上限，可读单位（`512m`、`1g` …）。作用于 Docker 与 Kata；Cube 为 best-effort。 |
 | `SANDBOX_PIDS_LIMIT` | `256` | sandbox 内最大进程数（pids cgroup）。作用于 Docker 与 Kata；Cube 为 best-effort。 |
 | `NGINX_PORT` | `80` | `nginx` 反向代理对外暴露的主机端口（转发到 `cloud:3000`）。 |
+| `THINKING_FILTER_PORT` | `8787` | sandbox 思考过滤器发布到主机的端口（容器内始终监听 8787）。它必须与 `DSH_THINKING_FILTER_URL` 里的端口一致——工具容器是经**主机**访问过滤器的，所以两者要一起改；同一台机器上已有别的栈占用 8787 时改这里。 |
 | `ARIACOMPUTE_BROWSER_ENGINE` | `chromium` | 浏览器 run 启动时的引擎（`obscura` \| `chromium` \| `camoufox` \| `lightpanda`）。未识别的值——包括已移除的 `servo` / `gosub`——回落 Chromium，不会让启动失败。 |
 | `ARIACOMPUTE_BROWSER_IMAGE_<KIND>` | _(未设置)_ | 浏览器 sandbox 按引擎的镜像覆盖；`<KIND>` ∈ `OBSCURA` / `CHROMIUM` / `CAMOUFOX` / `LIGHTPANDA`（如 `ARIACOMPUTE_BROWSER_IMAGE_CHROMIUM=my/playwright:latest`）。缺省回退内置默认值。 |
 
@@ -642,10 +643,11 @@ DSH_BIN="$PWD/.venv-dsh/bin/dsh" just --dotenv-path .env dsh-e2e
 若两者都不用，测试会打印 `skip: GATEWAY_API_KEY is not set` 并返回 `ok` ——
 这是跳过，不是通过。
 
-`just e2e` 将生产 axum router 绑定到临时回环端口，用真实 HTTP 客户端驱动 beta Agents API，覆盖 agent/session/turn 生命周期、SSE 帧（含终止 `agent.turn.failed` 帧）、工具调用、租户隔离、记忆、编排、子代理只读面、已识别但未实现的 `501` 资源、RSI 只读面、A2A 面（公开发现卡片、带推送配置的 JSON-RPC send/get/cancel、作用域与租户闸门、SSE 流式与重放，以及跨两条连接取消运行中的任务）与异常路径。推送投递也走完整链路：`HttpPushNotifier` 把已结算任务 POST 到真实回环接收端（仅该用例放行），请求携带 bearer token；接收端返回 `503` 时恰好重试一次，且不会改变任务状态。两个可选场景在缺少依赖时打印跳过原因，不会伪造通过：
+`just e2e` 将生产 axum router 绑定到临时回环端口，用真实 HTTP 客户端驱动 beta Agents API，覆盖 agent/session/turn 生命周期、SSE 帧（含终止 `agent.turn.failed` 帧）、工具调用、租户隔离、记忆、编排、子代理只读面、已识别但未实现的 `501` 资源、RSI 只读面、A2A 面（公开发现卡片、带推送配置的 JSON-RPC send/get/cancel、作用域与租户闸门、SSE 流式与重放，以及跨两条连接取消运行中的任务）与异常路径。推送投递也走完整链路：`HttpPushNotifier` 把已结算任务 POST 到真实回环接收端（仅该用例放行），请求携带 bearer token；接收端返回 `503` 时恰好重试一次，且不会改变任务状态。部署侧由 `just e2e-compose` 覆盖：它在临时目录里把 `.env.example` 复制成 `.env` 并渲染整套栈，需要时才真正启动。可选场景在缺少依赖时打印跳过原因，不会伪造通过：
 
 - `DATABASE_URL` —— 通过两个独立构建的 router 验证 Postgres + pgvector 存储；未设置或不可达时跳过。
 - `ARIA_E2E_DOCKER=1` —— 经流式路由在真实容器中执行 `shell` 工具；需 Docker 守护进程可达且本地已有 `alpine:latest` 镜像，否则跳过。
+- `ARIA_E2E_COMPOSE=1` —— 用提交的模板在空闲主机端口上启动 `postgres` + `cloud`，断言 `GET /healthz`、真实的 `POST /v1/agents`（说明迁移已执行）、A2A 卡公布的正是模板里的 `A2A_PUBLIC_URL`，以及容器确实收到 `AGENTHUB_*` 配置与 `host.docker.internal` 网关映射；需本地已有 cloud、pgvector 与 sandbox 镜像，否则跳过。渲染那一半不需要任何镜像。
 
 <div align="right">
 
