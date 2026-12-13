@@ -1,12 +1,30 @@
 #!/usr/bin/env python3
 """Check a Central Portal deployment and the following Maven Central sync.
 
-The vanniktech Gradle plugin's publishAndReleaseToMavenCentral uploads a bundle
-with publishingType=AUTOMATIC and exits before Portal validation finishes. A
-green Gradle step therefore only proves that the bundle was accepted; repo1 is
-the final CDN, not the deployment report. This gate asks the Portal for the
-deployment state first (and prints its validation errors on FAILED), then waits
-for the four consumable files to appear on repo1.
+The vanniktech Gradle plugin's ``publishAndReleaseToMavenCentral`` stages the
+artifacts in a local directory and uploads the bundle with
+``publishingType=AUTOMATIC`` from a build service when the **build ends**; the
+Portal validates and releases afterwards. A green Gradle step therefore only
+proves that the bundle was accepted, and repo1 is the verdict, not the
+deployment report.
+
+Two Portal facts shape this gate:
+
+* A freshly uploaded deployment carries **no components** until validation has
+  parsed the bundle, while ``GET /deployments`` (not part of Sonatype's published
+  Publisher API) only exposes components. Matching on the component purl/path
+  alone is therefore blind exactly when this gate runs — the 1.18.0 release was
+  reported as "no deployment" while three deployments for it were sitting in
+  PENDING. ``POST /status?id=`` is documented and returns ``purls``, so the
+  newest deployments are confirmed through it as well.
+* Failing to look is not the same as failing to publish. A listing that cannot
+  be read, or that does not show this version yet, is reported as a warning and
+  the repo1 poll below decides — the release is fine as soon as the four files
+  are served.
+
+``POST /status`` still runs first whenever the deployment is identified, so a
+bundle the Portal rejected fails the job immediately with the Portal's own
+validation errors instead of a 30-minute CDN timeout.
 """
 
 from __future__ import annotations
@@ -30,6 +48,10 @@ CENTRAL_ROOT = "https://repo1.maven.org/maven2"
 # found the operator needs to see *what* came back to tell "not published yet"
 # from "the response shape changed".
 MAX_REPORTED_COMPONENTS = 5
+# Deployments whose components are still empty are identified by asking
+# `POST /status` about the newest few; a publishing job uploads exactly one
+# bundle, so its deployment is at the top of the createTimestamp-desc listing.
+MAX_CANDIDATES = 5
 Opener = Callable[..., Any]
 
 
@@ -38,6 +60,23 @@ def summarise(values: list[str]) -> str:
     if not values:
         return "<none>"
     return ", ".join(values[:MAX_REPORTED_COMPONENTS])
+
+
+def normalise_purl(value: str) -> str:
+    """A purl without qualifiers or fragment, so `?type=aar` still matches."""
+    base = value.split("#", 1)[0].split("?", 1)[0].strip()
+    return base.rstrip("/").lower()
+
+
+def normalise_path(value: str) -> str:
+    """A bundle path without `./`, without a leading slash, ending in `/`."""
+    path = value.replace("\\", "/").strip()
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.lstrip("/")
+    if path and not path.endswith("/"):
+        path += "/"
+    return path
 
 
 class GateError(RuntimeError):
@@ -52,10 +91,12 @@ class Settings:
     version: str
     username: str = field(default="", repr=False)
     password: str = field(default="", repr=False)
+    deployment_id: str = ""
     portal_attempts: int = 90
     portal_interval: float = 10.0
-    discovery_attempts: int = 10
+    discovery_attempts: int = 30
     discovery_interval: float = 10.0
+    candidate_count: int = MAX_CANDIDATES
     registry_attempts: int = 60
     registry_interval: float = 30.0
     http_timeout: float = 20.0
@@ -76,6 +117,26 @@ class Settings:
             ("aar", f"{base}/{stem}.aar"),
             ("sources", f"{base}/{stem}-sources.jar"),
             ("javadoc", f"{base}/{stem}-javadoc.jar"),
+        )
+
+
+@dataclass(frozen=True)
+class DeploymentReport:
+    """What `POST /status?id=` says about one deployment."""
+
+    deployment_id: str
+    state: str
+    purls: tuple[str, ...] = ()
+    errors: dict[str, Any] = field(default_factory=dict)
+
+    def carries(self, purl: str) -> bool:
+        wanted = normalise_purl(purl)
+        return any(normalise_purl(candidate) == wanted for candidate in self.purls)
+
+    def describe(self) -> str:
+        return (
+            f"{self.deployment_id} {self.state or '<unknown>'} "
+            f"purls={summarise(list(self.purls))}"
         )
 
 
@@ -136,20 +197,127 @@ class Portal:
             raise GateError("Central Portal deployments response has no deployments list")
         return deployments
 
-    def find_deployment(self, sleep: Callable[[float], None]) -> str:
-        """The deployment id whose components carry this purl (or path).
+    def status(self, deployment_id: str) -> DeploymentReport:
+        query = urllib.parse.urlencode({"id": deployment_id})
+        payload = self._request("POST", f"{PORTAL_ROOT}/status?{query}")
+        raw_purls = payload.get("purls")
+        purls = (
+            tuple(str(purl) for purl in raw_purls if str(purl).strip())
+            if isinstance(raw_purls, list)
+            else ()
+        )
+        errors = payload.get("errors") or {}
+        if not isinstance(errors, dict):
+            errors = {"errors": errors}
+        return DeploymentReport(
+            deployment_id=str(payload.get("deploymentId") or deployment_id),
+            state=str(payload.get("deploymentState") or ""),
+            purls=purls,
+            errors=errors,
+        )
 
-        ``GET /deployments`` is **not** in Sonatype's published Publisher API, so
-        a failure to list and a listing without our purl have to be reported
-        differently: the first means the gate could not look (contract drift,
-        outage, bad credentials for that route), the second means the version is
-        not there yet.
+    def _match_components(
+        self,
+        deployments: list[dict[str, Any]],
+        seen_purls: list[str],
+        seen_paths: list[str],
+        expected_path: str,
+    ) -> str | None:
+        """The deployment id whose components carry this purl (or path)."""
+        for deployment in deployments:
+            deployment_id = deployment.get("deploymentId")
+            components = deployment.get("deploymentComponents") or []
+            if not isinstance(components, list):
+                continue
+            for component in components:
+                if not isinstance(component, dict):
+                    continue
+                purl = component.get("purl")
+                path = component.get("path")
+                if isinstance(purl, str) and purl not in seen_purls:
+                    seen_purls.append(purl)
+                if isinstance(path, str) and path not in seen_paths:
+                    seen_paths.append(path)
+                if not deployment_id:
+                    continue
+                # Report which half matched: a `path` hit on a purl we did not
+                # expect (or the reverse) is what a Portal contract change would
+                # look like.
+                if isinstance(purl, str) and normalise_purl(purl) == normalise_purl(
+                    self.settings.target_purl
+                ):
+                    where = "purl"
+                elif (
+                    expected_path
+                    and isinstance(path, str)
+                    and normalise_path(path).startswith(expected_path)
+                ):
+                    # A directory entry or any file inside the version directory.
+                    where = "path"
+                else:
+                    continue
+                print(
+                    f"Central Portal deployment for {self.settings.target_purl}: "
+                    f"{deployment_id} (matched {where})",
+                    flush=True,
+                )
+                return str(deployment_id)
+        return None
+
+    def _match_status(
+        self,
+        deployments: list[dict[str, Any]],
+        survey: list[str],
+    ) -> str | None:
+        """The id of a deployment that lists our purl in `POST /status`.
+
+        A just-uploaded deployment has no components yet (validation has not
+        parsed the bundle), so the newest ones are asked directly; `status` is a
+        documented endpoint and returns `purls` as soon as the bundle is parsed.
         """
-        expected_path = f"{self.settings.central_dir}/"
+        for deployment in deployments[: self.settings.candidate_count]:
+            deployment_id = deployment.get("deploymentId")
+            state = str(deployment.get("deploymentState") or "")
+            if not deployment_id:
+                continue
+            if state == "PUBLISHED":
+                # A published deployment for this version would have components,
+                # so it was already handled by the component match.
+                continue
+            try:
+                report = self.status(str(deployment_id))
+            except GateError as exc:
+                print(
+                    f"Central Portal deployment {deployment_id} status failed: {exc}",
+                    flush=True,
+                )
+                continue
+            entry = report.describe()
+            if entry not in survey:
+                survey.append(entry)
+            if report.carries(self.settings.target_purl):
+                print(
+                    f"Central Portal deployment for {self.settings.target_purl}: "
+                    f"{report.describe()} (matched status purls)",
+                    flush=True,
+                )
+                return report.deployment_id
+        return None
+
+    def find_deployment(self, sleep: Callable[[float], None]) -> str | None:
+        """The deployment id of this version, or ``None`` when it is not there.
+
+        Returning ``None`` is **not** a failure: the upload may still be
+        validating, the undocumented listing may lag, or it may be unreadable.
+        ``run`` then lets the repo1 poll decide, and the survey printed here is
+        what tells the operator which of those happened.
+        """
+        expected_path = normalise_path(self.settings.central_dir)
         attempts = self.settings.discovery_attempts
         listing_errors: list[str] = []
         seen_purls: list[str] = []
         seen_paths: list[str] = []
+        survey: list[str] = []
         scans = 0
         for attempt in range(1, attempts + 1):
             try:
@@ -163,92 +331,70 @@ class Portal:
                 )
             else:
                 scans += 1
-                for deployment in deployments:
-                    deployment_id = deployment.get("deploymentId")
-                    components = deployment.get("deploymentComponents") or []
-                    if not isinstance(components, list):
-                        continue
-                    for component in components:
-                        if not isinstance(component, dict):
-                            continue
-                        purl = component.get("purl")
-                        path = component.get("path")
-                        if isinstance(purl, str) and purl not in seen_purls:
-                            seen_purls.append(purl)
-                        if isinstance(path, str) and path not in seen_paths:
-                            seen_paths.append(path)
-                        if not deployment_id:
-                            continue
-                        # Report which half matched: a `path` hit on a purl we did
-                        # not expect (or the reverse) is exactly what a Portal
-                        # contract change would look like.
-                        if purl == self.settings.target_purl:
-                            where = "purl"
-                        elif path == expected_path:
-                            where = "path"
-                        else:
-                            continue
-                        print(
-                            f"Central Portal deployment for "
-                            f"{self.settings.target_purl}: {deployment_id} "
-                            f"(matched {where})",
-                            flush=True,
-                        )
-                        return str(deployment_id)
+                matched = self._match_components(
+                    deployments, seen_purls, seen_paths, expected_path
+                )
+                if matched is not None:
+                    return matched
+                matched = self._match_status(deployments, survey)
+                if matched is not None:
+                    return matched
             if attempt < attempts:
                 sleep(self.settings.discovery_interval)
         if scans == 0:
             reason = listing_errors[-1] if listing_errors else "no response"
-            raise GateError(
-                "Central Portal deployment listing is unavailable after "
-                f"{attempts} attempts ({reason}); this is not the same as "
-                "'no deployment for this version' — GET /deployments or its "
-                "response shape may have changed. Check the deployment at "
-                "https://central.sonatype.com/publishing/deployments"
+            print(
+                "::warning::Central Portal deployment listing is unavailable after "
+                f"{attempts} attempts ({reason}); this is not the same as 'no "
+                "deployment for this version' — GET /deployments or its response "
+                "shape may have changed. This is a warning, not a failure: the "
+                "repo1 poll below is the verdict.",
+                flush=True,
             )
-        raise GateError(
-            f"No Central Portal deployment for {self.settings.target_purl} after "
-            f"{attempts} attempts; the listing did not contain it "
-            f"(saw purls: {summarise(seen_purls)}; "
-            f"paths: {summarise(seen_paths)}); see "
-            "https://central.sonatype.com/publishing/deployments"
-        )
-
-    def status(self, deployment_id: str) -> tuple[str, dict[str, Any]]:
-        query = urllib.parse.urlencode({"id": deployment_id})
-        payload = self._request("POST", f"{PORTAL_ROOT}/status?{query}")
-        errors = payload.get("errors") or {}
-        if not isinstance(errors, dict):
-            errors = {"errors": errors}
-        return str(payload.get("deploymentState") or ""), errors
+        else:
+            print(
+                "::warning::Central Portal does not list "
+                f"{self.settings.target_purl} after {attempts} attempts; a fresh "
+                "deployment has no components until validation has parsed the "
+                f"bundle (saw purls: {summarise(seen_purls)}; "
+                f"paths: {summarise(seen_paths)}; newest deployments: "
+                f"{'; '.join(survey) if survey else '<none>'}). The repo1 poll "
+                "below is the verdict; the deployment report is at "
+                "https://central.sonatype.com/publishing/deployments",
+                flush=True,
+            )
+        return None
 
     def wait_until_published(
         self, deployment_id: str, sleep: Callable[[float], None]
     ) -> None:
         last_state = ""
+        report = DeploymentReport(deployment_id=deployment_id, state="")
         for attempt in range(1, self.settings.portal_attempts + 1):
-            state, errors = self.status(deployment_id)
-            if state != last_state:
+            report = self.status(deployment_id)
+            if report.state != last_state:
                 print(
-                    f"Central Portal deployment {deployment_id}: {state or '<unknown>'}",
+                    f"Central Portal deployment {deployment_id}: "
+                    f"{report.state or '<unknown>'}",
                     flush=True,
                 )
-                last_state = state
-            if state == "PUBLISHED":
+                last_state = report.state
+            if report.state == "PUBLISHED":
                 return
-            if state == "FAILED":
-                details = json.dumps(errors, ensure_ascii=False, sort_keys=True)
+            if report.state == "FAILED":
+                details = json.dumps(report.errors, ensure_ascii=False, sort_keys=True)
                 raise GateError(
-                    f"Central Portal deployment {deployment_id} entered {state}: "
-                    f"validation or publishing failed: {details}; see "
-                    f"https://central.sonatype.com/publishing/deployments"
+                    f"Central Portal deployment {deployment_id} entered "
+                    f"{report.state}: validation or publishing failed: {details}; "
+                    f"see https://central.sonatype.com/publishing/deployments"
                 )
             if attempt < self.settings.portal_attempts:
                 sleep(self.settings.portal_interval)
         waited = int(self.settings.portal_attempts * self.settings.portal_interval)
         raise GateError(
-            f"Central Portal deployment {deployment_id} stayed in {last_state or '<unknown>'} "
-            f"after {waited}s; see https://central.sonatype.com/publishing/deployments"
+            f"Central Portal deployment {deployment_id} stayed in "
+            f"{last_state or '<unknown>'} after {waited}s; see "
+            "https://central.sonatype.com/publishing/deployments"
         )
 
 
@@ -287,8 +433,11 @@ def check_registry(
     waited = int(settings.registry_attempts * settings.registry_interval)
     raise GateError(
         f"{base} is still incomplete after {waited}s: {', '.join(missing)}. "
-        "The Portal reported PUBLISHED, so this is CDN sync; check the deployment "
-        "report before re-uploading an immutable version."
+        f"{settings.target_purl} is not consumable: either the Portal rejected "
+        "the bundle (check the deployment report — validation errors name the "
+        "offending file) or it never released. Central versions are immutable, "
+        "so a rejected bundle needs a new patch version, not a re-upload of the "
+        "same one; see https://central.sonatype.com/publishing/deployments"
     )
 
 
@@ -299,8 +448,15 @@ def run(
     registry_opener: Opener | None = None,
 ) -> None:
     gate = portal or Portal(settings)
-    deployment_id = gate.find_deployment(sleep)
-    gate.wait_until_published(deployment_id, sleep)
+    deployment_id = settings.deployment_id or gate.find_deployment(sleep)
+    if deployment_id:
+        gate.wait_until_published(deployment_id, sleep)
+    else:
+        print(
+            "Central Portal: no deployment identified for this version yet; "
+            "continuing to the repo1 poll, which is the verdict.",
+            flush=True,
+        )
     check_registry(settings, opener=registry_opener, sleep=sleep)
 
 
@@ -310,10 +466,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--group", default="com.ariacompute")
     parser.add_argument("--artifact", default="agent")
     parser.add_argument("--namespace", default=None)
+    parser.add_argument(
+        "--deployment-id",
+        default="",
+        help="Skip discovery and watch this Central Portal deployment id.",
+    )
     parser.add_argument("--portal-attempts", type=int, default=90)
     parser.add_argument("--portal-interval", type=float, default=10.0)
-    parser.add_argument("--discovery-attempts", type=int, default=10)
+    parser.add_argument("--discovery-attempts", type=int, default=30)
     parser.add_argument("--discovery-interval", type=float, default=10.0)
+    parser.add_argument("--candidate-count", type=int, default=MAX_CANDIDATES)
     parser.add_argument("--registry-attempts", type=int, default=60)
     parser.add_argument("--registry-interval", type=float, default=30.0)
     parser.add_argument("--http-timeout", type=float, default=20.0)
@@ -335,10 +497,12 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         version=args.version,
         username=username,
         password=password,
+        deployment_id=args.deployment_id,
         portal_attempts=args.portal_attempts,
         portal_interval=args.portal_interval,
         discovery_attempts=args.discovery_attempts,
         discovery_interval=args.discovery_interval,
+        candidate_count=args.candidate_count,
         registry_attempts=args.registry_attempts,
         registry_interval=args.registry_interval,
         http_timeout=args.http_timeout,

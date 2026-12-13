@@ -16,14 +16,23 @@ name: Publish Maven Central (com.ariacompute:agent)
 # re-release.
 #
 # Uploading is NOT publishing. Central Portal (SonatypeHost.CENTRAL_PORTAL with
-# automaticRelease) is two-phase: Gradle only uploads the bundle with
-# publishingType=AUTOMATIC and exits 0; Portal validates/releases afterwards.
-# A validation failure (signature, missing sources/javadoc, POM completeness...)
-# never turns the Gradle step red — that is how 1.11.1..1.13.3 were "published"
-# while repo1 stayed at 1.10.0, and why the 1.14.0 CDN wait timed out with 404s.
-# The last step queries the Portal deployment status first (printing validation
-# errors on FAILED), then waits up to 30 minutes for repo1 sync. That gate,
-# not the Gradle task, decides whether the release really landed.
+# automaticRelease) is two-phase, and the plugin uploads from a build service
+# when the **build ends**: Gradle exit 0 only means the bundle was accepted;
+# Portal validates/releases afterwards. A validation failure (signature, missing
+# sources/javadoc, POM completeness...) never turns the Gradle step red — that is
+# how 1.11.1..1.13.3 were "published" while repo1 stayed at 1.10.0, and why the
+# 1.14.0 CDN wait timed out with 404s.
+#
+# The last step is the gate. A freshly uploaded deployment carries NO components
+# until Portal validation has parsed the bundle, so discovery cannot rely on the
+# component purl/path: the helper also asks `POST /api/v1/publisher/status` about
+# the newest deployments (documented endpoint, returns `purls`) and fails
+# immediately on FAILED, printing the Portal's validation errors. When the
+# deployment still cannot be identified — the undocumented `GET /deployments`
+# lags, or is unavailable — the step warns and lets the repo1 poll below decide:
+# repo1 is the verdict, and "could not look" must never be reported as "not
+# published" (v1.18.0 failed exactly that way: three green uploads, a listing
+# that still showed only 1.17.0 and older, and a red job blaming the version).
 #
 # Secrets required:
 #   SONATYPE_USERNAME / SONATYPE_PASSWORD — central.sonatype.com user token
@@ -98,5 +107,7 @@ jobs:
             --group com.ariacompute \
             --artifact agent \
             --namespace com.ariacompute \
+            --discovery-attempts 30 --discovery-interval 10 \
+            --candidate-count 5 \
             --portal-attempts 90 --portal-interval 10 \
             --registry-attempts 60 --registry-interval 30

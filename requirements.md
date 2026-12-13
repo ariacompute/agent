@@ -241,19 +241,27 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   injection list equal to that closure.
 * `publish-maven.yml` publishes the Kotlin/Android binding to Maven Central
   (`com.ariacompute:agent`) via vanniktech (`secrets.SONATYPE_*`,
-  `secrets.GPG_*`). Uploading is **not** publishing: the Gradle plugin sends the
-  bundle with `publishingType=AUTOMATIC` and exits before validation finishes.
-  The gate (`scripts/check_maven_central.py`) first finds the deployment by
-  namespace + purl through the Portal API and prints its `errors` on `FAILED`;
-  only after Portal reports `PUBLISHED` does it poll
+  `secrets.GPG_*`). Uploading is **not** publishing: the Gradle plugin stages the
+  artifacts locally, uploads the bundle with `publishingType=AUTOMATIC` from a
+  build service when the build ends, and exits before validation finishes.
+  The gate (`scripts/check_maven_central.py`) runs `POST /status` on the
+  deployment it identified and prints the Portal's `errors` on `FAILED`; only
+  after Portal reports `PUBLISHED` does it poll
   `repo1.maven.org/maven2/com/ariacompute/agent/<version>/` for pom/aar/sources/
-  javadoc, for up to 30 minutes (CDN sync). The deployment listing
-  (`GET /deployments`) is **not** in Sonatype's published Publisher API, so the
-  gate separates the two failure modes: a listing that never succeeded is
-  reported as "listing unavailable" (contract drift / outage — the gate could not
-  look), while a successful listing without the purl is "no deployment" and
-  quotes the purls and paths it did see; a purl or path match is named in the
-  log. `publish-pypi.yml` asserts the same
+  javadoc, for up to 30 minutes (CDN sync).
+  Identifying the deployment has two paths, because a freshly uploaded
+  deployment carries **no components** until validation has parsed the bundle
+  while the deployment listing only exposes components: the component purl/path
+  match (purls compared without qualifiers, paths without `./`) and, when that
+  misses, `POST /status?id=` on the newest few deployments whose `purls` carry
+  this version. `--deployment-id` pins a known deployment and skips discovery.
+  The deployment listing (`GET /deployments`) is **not** in Sonatype's published
+  Publisher API, so neither an unreadable listing nor a listing without this
+  version's components is a failure: both print a bounded survey of what came
+  back (`::warning::` with the purls, paths, and newest deployment states) and
+  the repo1 poll decides, since repo1 is what a consumer resolves. Reporting
+  "no deployment for this version" from that listing was the v1.18.0 bug.
+  `publish-pypi.yml` asserts the same
   way (`pypi.org/pypi/ariacompute-agent/<version>/json` must list both a wheel
   and an sdist), and `publish-npm.yml` asserts the tarball contents before it
   publishes.

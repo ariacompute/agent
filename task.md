@@ -1865,6 +1865,43 @@ Verified：`cargo test -p aria-agent-dsh --lib` 149 passed；`cargo test -p aria
 Verified：`docker compose config --quiet` 通过；`docker compose up -d nginx` 后
 `State.Health.Status = healthy`、`FailingStreak = 0`、最近一次探针输出 `ok`。
 
+## M55 — Maven 闸门把「还没解析」当成「没有 deployment」
+
+`v1.18.0` 的 `publish-maven.yml` 三次重跑都是同一句：`No Central Portal deployment for
+pkg:maven/com.ariacompute/agent@1.18.0 after 10 attempts`，而 listing 里能看到的是
+`1.17.0` / `1.16.0` / `1.15.1`。查插件源码（vanniktech 0.30.0 的
+`SonatypeRepositoryBuildService` + `central-portal`）确认了两件事：
+
+1. bundle 的 upload 不在任务里，而在 **build 结束时的 build service** 里（`close()` 执行
+   `Close` + `ReleaseAfterClose`，失败才走 `Drop`），所以 Gradle 绿只代表 bundle 被接收；
+2. 刚上传的 deployment 在 Portal 验证解析 bundle 之前**没有 components**，而
+   `GET /deployments`（不在 Sonatype 公开 Publisher API 里）只暴露 components——
+   闸门按 purl/path 匹配，正好在这段时间里全盲。
+
+于是三次「成功上传」都成了「找不到 deployment」；release 本身是否成功反而没人说清。
+（登记 3 次 attempt、每次 `Publish to Maven Central` 都是 14–17s 绿色，说明 build service 的
+upload 确实发生了；90s 后 listing 里仍只有 `1.17.0` 及以下，即三次上传的 deployment 都还没有
+被解析出 components。）
+修法是给发现加第二条腿并把手里的结论降级：
+
+- `POST /api/v1/publisher/status?id=` 是**文档化**端点，返回 `purls`；发现失败时对新
+  `--candidate-count`（默认 5）个 deployment 逐个问一次，`purls` 里带上本版本即认定为它
+  （purl 比较去掉 `?type=aar` 这类 qualifier，path 比较去掉 `./` 前缀）。
+- **repo1 才是判据**。listing 读不到、或读到了但没有本版本的 components，都只打
+  `::warning::` 并附上看到的 purls / paths / 最近 deployment 的状态，然后继续 repo1 轮询；
+  「`GET /deployments` 没找到」不再等于「没发布」。发现窗口 30×10s（验证要时间），
+  已被 pin 的场景用 `--deployment-id` 直接指定。
+- repo1 超时的报错改成可操作的那种：版本不可消费、看 deployment report 里的验证错误、
+  被拒的 bundle 要发新的 patch 版本（Central 版本不可变）。
+
+Verified：`python3 -m unittest discover -s tests -p 'test_maven_central.py'` **17/17**
+（新增 PENDING deployment 经 status purls 命中、qualifier purl、`./` 前缀 path、
+版本目录里的文件 path、listing 不可达→repo1 成功、无 deployment→repo1 失败、
+FAILED 经候选命中即报错、`--deployment-id` 跳过发现、非对象 `errors`）；同轮
+`-p 'test_offline_bundle.py'` 仍 **18/18**。`v1.18.0` 本身仍不在 Central（`repo1` 404），
+那是发布侧的问题：下一次重跑会在日志里给出 deployment id 与 Portal 的验证错误，
+按它修 bundle 后发新补丁版本。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

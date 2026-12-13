@@ -547,18 +547,26 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   evidence that a consumer can install the package**: Central Portal validates
   and releases asynchronously after the upload, and there is no callback. Both
   `publish-maven.yml` and `publish-pypi.yml` therefore end with a registry
-  assertion. Maven first asks the Portal API for the deployment matching the
-  version (`scripts/check_maven_central.py`), fails immediately on `FAILED`
-  with the Portal's validation errors, then waits up to 30 minutes for the
+  assertion. Maven first identifies the deployment of the version
+  (`scripts/check_maven_central.py`), fails immediately on `FAILED` with the
+  Portal's validation errors, then waits up to 30 minutes for the
   pom/aar/sources/javadoc on `repo1.maven.org`; PyPI polls
   `pypi.org/pypi/...` for a wheel and an sdist. That step is the gate, and
   `publish-npm.yml` asserts the tarball contents before it publishes. A CDN
   timeout after Portal says `PUBLISHED` is sync lag, not a validation failure —
-  do not re-upload an immutable version. The discovery call
+  do not re-upload an immutable version.
+  **The plugin uploads from a build service when the build ends**, and a fresh
+  deployment has no components until validation has parsed the bundle, so
+  discovery has two legs: the component purl/path match and `POST /status?id=`
+  on the newest deployments (documented, returns `purls`). The listing call
   (`GET /deployments`) is outside Sonatype's public API: when it never succeeds
-  the gate says the **listing is unavailable** (contract drift), not "no
-  deployment", and when it succeeds without our purl the message quotes the
-  purls/paths it saw — keep those two apart, they have different fixes.
+  the gate warns that the **listing is unavailable** (contract drift), and when
+  it succeeds without this version's components the warning quotes the
+  purls/paths/deployment states it saw. Neither is a publish failure — the repo1
+  poll decides. Do not turn "the listing did not contain it" back into a hard
+  error: v1.18.0 was reported that way after three green uploads, while the
+  listing still showed only 1.17.0 and older, and the release looked broken when
+  the gate was the broken part.
 * Container images: the same `release.yml` builds `ariacompute/agent-cloud`,
   `ariacompute/agent-dsh-sandbox`, `ariacompute/agent-dsh-sandbox-base` and
   `ariacompute/agent-egress-proxy` for `linux/amd64` + `linux/arm64` on native
