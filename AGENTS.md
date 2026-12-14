@@ -307,7 +307,12 @@ kept as an explicit `native` fallback (ADR-0019).
      (i) one skill catalog only: `shared_skill_catalog()` is the single resolver
      used by the RSI sink, `FilesystemSkills` and `DshConfig::skill_catalog()` —
      never re-add a per-crate `<root>/.aria/skills` derivation. See
-     `docs/adr/0026-recursive-self-improvement.md`.
+     `docs/adr/0026-recursive-self-improvement.md`. The catalog is populated by
+     the `agentskill` repository (`scripts/agenthub-skill-source.sh pull
+     --apply`), which writes `/app/.aria/skills` in the agent container — the
+     host bind `~/.ariacompute/skills`. The four pulled skill directories are
+     read-only and owned by that script: add or promote a skill as a sibling
+     directory, never rewrite a pulled one.
 
      18. **The dsh session runs in a container, and "sandboxed" is never a
      claim.** With `harness = dsh` the harness executes the tools, so a host

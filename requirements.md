@@ -466,6 +466,12 @@ Tracked in `docs/followups/`:
   `$HOME/.ariacompute/skills`) that `FilesystemSkills` scans and dsh links, and are
   offered to the next turn's assembly; playbooks are read per domain. A running
   session's system prompt is never rewritten (the removed Reef design, §7).
+* The catalog's four operational skills are installed and updated by the
+  `agentskill` repository (`scripts/agenthub-skill-source.sh pull --apply`), which
+  writes the container path `/app/.aria/skills` that §14 mounts from
+  `~/.ariacompute/skills`. A pulled skill directory is read-only and owned by that
+  script (its manifest tracks `resource_id` + `sha256`): agent code and RSI
+  promotions add sibling skills and must not edit a pulled directory.
 * Under `harness = "dsh"` the same catalog is mounted into each session workspace,
   because dsh runs its own tools and does not consult aria's skills tool.
 * Endpoints: `GET /v1/rsi/status`, `POST /v1/rsi/sweep`, `GET /v1/rsi/reports[/{id}]`,
@@ -702,7 +708,9 @@ The committed compose file is the production example, not just a dev scaffold:
 * The RSI skill catalog is the host directory `~/.ariacompute/skills`, bind
   mounted at `/app/.aria/skills` and pinned by `AGENT_RSI_SKILLS_DIR`. The host
   directory must be owned by uid 10001 (the container's `aria` user), so skills
-  survive container and image rebuilds. The encrypted credential store uses
+  survive container and image rebuilds. The four skill directories inside it are
+  written by the `agentskill` pull (§11) and are read-only for the agent; a
+  promoted skill is a new sibling directory. The encrypted credential store uses
   the `credentials` named volume at `/app/.aria/credentials` and needs a real
   `AGENT_CREDENTIAL_MASTER_KEY` (no plaintext fallback).
 * The deployment `.env` uses `AGENT_EGRESS_MODE=denylist` (web tools registered),
