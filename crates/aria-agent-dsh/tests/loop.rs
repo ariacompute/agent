@@ -215,6 +215,28 @@ async fn a_completed_turn_maps_to_the_native_event_vocabulary() {
 }
 
 #[tokio::test]
+async fn a_committed_repeat_does_not_duplicate_the_answer() {
+    let loop_ = harness(vec![
+        frame("assistant/message", json!({"content": "hello"})),
+        frame("assistant/message/committed", json!({"content": "hello"})),
+        frame("turn/end", json!({"reason": {"kind": "completed"}})),
+    ]);
+    let events = collect(&loop_, context("s-dup"), "hi").await;
+    let tokens: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Ok(AgentEvent::Token { text }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tokens, vec!["hello"]);
+    assert!(matches!(
+        events.last(),
+        Some(Ok(AgentEvent::Done { text })) if text == "hello"
+    ));
+}
+
+#[tokio::test]
 async fn a_failed_turn_and_a_silent_runtime_both_fail_the_turn() {
     let failed = harness(vec![frame(
         "turn/end",

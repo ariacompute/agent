@@ -165,6 +165,13 @@ impl AgentLoop for DshAgentLoop {
                             });
                         }
                         Mapped::Token { text: delta } => {
+                            // dsh can report the same committed message as both
+                            // `assistant/message` and `assistant/message/committed`.
+                            // A byte-identical repeat is that acknowledgement,
+                            // not a second chunk of the answer.
+                            if delta.is_empty() || delta == text {
+                                continue;
+                            }
                             text = delta.clone();
                             yield Ok(AgentEvent::Token { text: delta.clone() });
                             recorder.lock().await.push(SessionEvent::TextDone { text: delta });
