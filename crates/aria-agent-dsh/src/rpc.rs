@@ -47,6 +47,14 @@ pub const DEFAULT_NOTIFICATION_CAPACITY: usize = 64;
 #[async_trait]
 pub trait ServerRequestHandler: Send + Sync {
     async fn handle(&self, method: &str, params: &Value) -> Result<Value, (i64, String)>;
+
+    /// Whether this handler can answer `user-question/ask`. The handshake uses
+    /// this to decide whether to advertise `capabilities.userQuestions`; the
+    /// default is conservative (no), so a headless bridge never makes dsh ask a
+    /// question nobody can answer (v19 F8).
+    fn supports_user_questions(&self) -> bool {
+        false
+    }
 }
 
 /// Default handler: refuses every request (fail-closed).

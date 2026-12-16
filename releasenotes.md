@@ -51,6 +51,47 @@ boots it on request.
   read through `nonempty_env("…")` rather than `env::var("…")`. Both shapes are
   covered now, and the template plus both README tables document every knob.
 
+### Hardening in this release
+
+- **Resource ids are checked before a URL exists** — ids bound in an A2A
+  message and ids in the deployment's `AGENTHUB_MCP_RESOURCES` allow-list both
+  go through `is_valid_resource_id()` (1–64 bytes of `[A-Za-z0-9._-]`, with
+  `.` and `..` rejected) before any request is built. A caller can no longer
+  make the bridge send the deployment's agenthub Bearer token to an arbitrary
+  path. The resource prefix in `hub__<resource>__<tool>` now escapes `_`, `-`
+  and `.` distinctly, so resources whose names differ only by punctuation no
+  longer collide into one silently-skipped tool.
+- **The bridge ignores `HTTP_PROXY`** — the MCP client uses `no_proxy()`. An
+  in-cluster agenthub stays reachable and the environment proxy never sees the
+  MCP arguments. If your deployment relied on `HTTP_PROXY` to reach agenthub,
+  remove that assumption: bridge traffic goes direct.
+- **The seed migration leaves same-named permanent tables alone** — every
+  temporary-table reference is prefixed with `pg_temp.` (including the first
+  `DROP`), and a legacy row's instructions are folded into its successor only
+  when that successor's instructions are empty. Operator-configured text is
+  never overwritten.
+- **Published template keys are no longer credentials** — `AGENTHUB_API_KEY`,
+  `AGENT_CLOUD_API_KEY` and `AGENT_CREDENTIAL_MASTER_KEY` are empty in
+  `.env.example`, and code refuses the well-known example values even if
+  copied into a local `.env`. A public `AGENT_CLOUD_API_KEY` could previously
+  make any caller a bootstrap Admin (including on `/a2a`). The credential
+  store now creates its file with mode `0600`, rejects master keys shorter
+  than 16 bytes and rejects published placeholders. **An empty
+  `AGENT_CLOUD_API_KEY` runs the service OPEN as the `default` tenant** — set a
+  real secret in the local, git-ignored `.env` to turn authentication on.
+- **`enforcement=proxy` now says what it does** — it only injects
+  `HTTP_PROXY`/`HTTPS_PROXY` from an already-running `AGENT_EGRESS_PROXY_URL`;
+  it creates no network and starts no proxy, and boot warns when no URL is
+  set. `network` is the only mode that enforces egress end to end.
+- **The thinking-filter relay is no longer published on every host interface**
+  — compose binds it to the host's Docker bridge gateway
+  (`THINKING_FILTER_HOST`, default `172.17.0.1`). It is **unauthenticated** by
+  design; keep it off the LAN and never expose that port publicly.
+- **dsh questions are advertised only when answerable** — the `initialize`
+  handshake sends `capabilities.userQuestions` only when the installed handler
+  can answer `user-question/ask`. Headless runs stay silent instead of making
+  the runtime wait for an answer nobody can give.
+
 ### Upgrading
 
 - The bridge stays off unless `AGENTHUB_BASE_URL` is set, so an existing `.env`

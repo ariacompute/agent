@@ -2104,6 +2104,13 @@ async fn the_runtime_allows_one_live_task_per_context_and_releases_it() {
 
     // HITL routing table.
     let parked = parked_hitl("task_1", "sess_1").await;
+    {
+        use aria_agent_dsh::rpc::ServerRequestHandler;
+        assert!(
+            ServerRequestHandler::supports_user_questions(&*parked.hitl),
+            "a parked A2A task can reach a human"
+        );
+    }
     runtime.attach_hitl("sess_1", parked.hitl.clone()).await;
     assert!(runtime.hitl_for("sess_1").await.is_some());
     assert!(runtime.hitl_for("sess_2").await.is_none());
@@ -2652,6 +2659,10 @@ async fn the_routing_bridge_prefers_a_parked_task_and_falls_back() {
 
     let runtime = Arc::new(A2aRuntime::new());
     let bridge = RoutingBridge::new(runtime.clone(), Arc::new(Echo));
+    assert!(
+        bridge.supports_user_questions(),
+        "the routing bridge can reach a parked task's human answerer"
+    );
 
     // No session in the request: the fallback answers.
     let answer = bridge

@@ -38,6 +38,35 @@ compose 栈在纯 Linux Engine 上与 Docker Desktop 上部署方式一致。部
   `nonempty_env("…")` 而不是 `env::var("…")` 读取的。现在两种形状都在契约内，模板与
   两份 README 的环境变量表也逐项记录。
 
+### 本次安全加固
+
+- **资源 id 在 URL 生成之前就被校验** —— A2A 消息里的绑定 id 和部署侧
+  `AGENTHUB_MCP_RESOURCES` 白名单里的 id，都要先过 `is_valid_resource_id()`
+  （1–64 字节、仅 `[A-Za-z0-9._-]`、显式拒绝 `.` 和 `..`）才会拼请求。调用方再也不能
+  让桥带着部署级 agenthub Bearer 打到任意路径。`hub__<资源>__<工具>` 里的资源前缀
+  现在会区分地转义 `_`、`-`、`.`，仅靠标点区分的两个资源不会再撞成同一个工具并被静默跳过。
+- **桥不遵守 `HTTP_PROXY`** —— MCP 客户端使用 `no_proxy()`。集群内 agenthub 保持可达，
+  环境代理也看不到 MCP 参数。原来依赖 `HTTP_PROXY` 访问 agenthub 的部署需要改掉这个假设：
+  桥的流量直连。
+- **种子迁移不再碰同名永久表** —— 所有临时表引用（含第一句 `DROP`）都加了 `pg_temp.`
+  前缀；旧行的 instructions 只在继任者自己的 instructions 为空时才折入，operator
+  配置过的文本不会被覆盖。
+- **模板里的示例 key 不再是凭据** —— `.env.example` 中 `AGENTHUB_API_KEY`、
+  `AGENT_CLOUD_API_KEY`、`AGENT_CREDENTIAL_MASTER_KEY` 均为空；代码也会拒绝被照抄进
+  本地 `.env` 的已知示例值。此前公开的 `AGENT_CLOUD_API_KEY` 能让任何调用方成为
+  bootstrap Admin（包括访问 `/a2a`）。凭据库现在以 `0600` 权限创建文件，拒绝短于
+  16 字节的主密钥和已知占位符。注意：**`AGENT_CLOUD_API_KEY` 为空时服务以 OPEN 模式
+  运行（`default` 租户）** —— 要在本地 git-ignored 的 `.env` 里设置真实密钥才会开启认证。
+- **`enforcement=proxy` 说清了它做什么** —— 它只从已在运行的 `AGENT_EGRESS_PROXY_URL`
+  注入 `HTTP_PROXY`/`HTTPS_PROXY`；既不建网络也不起代理，未设置 URL 时启动会告警。
+  只有 `network` 模式才是端到端的强制出网管控。
+- **思考过滤中继不再发布到所有宿主网卡** —— compose 现在只把它绑定到宿主的
+  Docker 桥网关（`THINKING_FILTER_HOST`，默认 `172.17.0.1`）。它按设计**无认证**；
+  不要把它暴露到局域网或公网。
+- **dsh 只在真能回答时广告提问能力** —— `initialize` 握手只在已安装的处理器确实能
+  处理 `user-question/ask` 时发送 `capabilities.userQuestions`；无头运行保持静默，
+  不会让运行时等待一个没人能给出的答案。
+
 ### 升级
 
 - 不设 `AGENTHUB_BASE_URL` 时桥保持关闭，现有 `.env` 行为完全不变。只设 URL 而没有

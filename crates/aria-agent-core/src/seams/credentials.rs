@@ -15,6 +15,35 @@ use std::fmt;
 /// The one and only credential placeholder.
 pub const CREDENTIAL_PLACEHOLDER: &str = "${credential}";
 
+/// Values a shipped template has used as example secrets. Any of these is
+/// public by definition, so it must never authenticate a caller, unlock a
+/// credential store or be sent to an upstream as a real key (v19 F3/F5/F9).
+const PLACEHOLDER_SECRETS: &[&str] = &[
+    "your-api-key",
+    "your-agenthub-key",
+    "your-credential-master-key",
+    "changeme",
+    "change-me",
+    "password",
+    "secret",
+    "placeholder",
+    "example",
+    "test",
+];
+
+/// Is `value` a blank or publicly-known example secret?
+///
+/// This is deliberately a small, explicit list rather than a heuristic: the
+/// point is to catch the values that ship in `.env.example` (and the usual
+/// one-word placeholders people copy into a local `.env`), not to judge what a
+/// real key looks like.
+pub fn is_placeholder_secret(value: &str) -> bool {
+    let lowered = value.trim().to_ascii_lowercase();
+    lowered.is_empty()
+        || lowered.starts_with("your-")
+        || PLACEHOLDER_SECRETS.contains(&lowered.as_str())
+}
+
 /// A secret value that refuses to leak through `Debug` or `Display`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretValue(String);
@@ -451,6 +480,31 @@ mod tests {
         let mut bad = stub("api.openai.com", None, "openai");
         bad.value_template = "nope".into();
         assert!(store.put_stub(bad).await.is_err());
+    }
+
+    #[test]
+    fn template_secrets_are_recognised_without_rejecting_real_keys() {
+        for value in [
+            "",
+            "  ",
+            "your-api-key",
+            " YOUR-AGENTHUB-KEY ",
+            "your-credential-master-key",
+            "ChangeMe",
+            "PASSWORD",
+            "placeholder",
+            "example",
+            "test",
+        ] {
+            assert!(is_placeholder_secret(value), "`{value}` must be refused");
+        }
+        for value in [
+            "ahk_0123456789abcdef",
+            "sk-real-key",
+            "WGuYpKXJTg3bb1SflOfha",
+        ] {
+            assert!(!is_placeholder_secret(value), "`{value}` is a real key");
+        }
     }
 
     #[tokio::test]

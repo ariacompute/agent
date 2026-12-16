@@ -357,6 +357,10 @@ impl UserQuestions for PausingHitl {
 
 #[async_trait]
 impl ServerRequestHandler for PausingHitl {
+    fn supports_user_questions(&self) -> bool {
+        true
+    }
+
     async fn handle(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         match method {
             METHOD_APPROVAL_REQUEST => {
@@ -398,6 +402,12 @@ impl RoutingBridge {
 
 #[async_trait]
 impl ServerRequestHandler for RoutingBridge {
+    fn supports_user_questions(&self) -> bool {
+        // A parked A2A task routes its question to `PausingHitl`, which can
+        // reach a human; the fallback stays fail-closed when none is parked.
+        true
+    }
+
     async fn handle(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         if let Some(session) = params.get("sessionId").and_then(Value::as_str) {
             if let Some(hitl) = self.runtime.hitl_for(session).await {

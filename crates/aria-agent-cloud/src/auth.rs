@@ -16,6 +16,8 @@ use axum::middleware::Next;
 use axum::response::Response;
 use sha2::{Digest, Sha256};
 
+use agent_core::seams::is_placeholder_secret;
+
 use crate::app::AppState;
 use crate::store::ResolvedKey;
 
@@ -250,9 +252,13 @@ pub async fn resolve_principal(
     state: &AppState,
     token: Option<String>,
 ) -> Result<Principal, StatusCode> {
+    // A key that ships in `.env.example` is public. Treating it as the
+    // bootstrap admin would let anyone with the template call `/v1/api-keys`
+    // and `/a2a` (v19 F9), so it is no better than an unset key here.
     let env_key = std::env::var("AGENT_CLOUD_API_KEY")
         .ok()
-        .filter(|k| !k.is_empty());
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty() && !is_placeholder_secret(key));
     match token {
         // Bootstrap admin: matches the legacy single key.
         Some(t) if env_key.as_deref() == Some(t.as_str()) => Ok(Principal::admin()),

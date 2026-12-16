@@ -250,10 +250,17 @@ async fn the_template_boots_a_standalone_stack() {
 
     // A real write proves the container ran its migrations against Postgres —
     // `/healthz` deliberately does not touch the database.
-    let admin = stack.template_value("AGENT_CLOUD_API_KEY");
+    // The committed template deliberately ships no bootstrap key: a value in
+    // a public file would make every caller that repeats it an Admin. The
+    // stack therefore runs open as the `default` tenant, which has read/write
+    // scopes, and a real write still proves the container ran its migrations.
+    assert_eq!(
+        stack.template_value("AGENT_CLOUD_API_KEY"),
+        "",
+        "the template must not ship a usable bootstrap key"
+    );
     let created = client
         .post(format!("{base}/v1/agents"))
-        .bearer_auth(&admin)
         .json(&serde_json::json!({"name": "compose-e2e"}))
         .send()
         .await
@@ -261,7 +268,7 @@ async fn the_template_boots_a_standalone_stack() {
     assert_eq!(
         created.status(),
         reqwest::StatusCode::OK,
-        "the template's bootstrap key must create an agent; body: {}",
+        "an open-mode write must create an agent; body: {}",
         created.text().await.unwrap_or_default()
     );
 

@@ -249,6 +249,10 @@ impl SeamApprovalBridge {
 
 #[async_trait]
 impl ServerRequestHandler for SeamApprovalBridge {
+    fn supports_user_questions(&self) -> bool {
+        self.questions.supports_user_questions()
+    }
+
     async fn handle(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         match method {
             crate::rpc::METHOD_APPROVAL_REQUEST => {
@@ -400,6 +404,12 @@ mod tests {
             "s1",
             PermissionPreset::WorkspaceWrite,
         )
+    }
+
+    #[test]
+    fn a_bridge_advertises_questions_only_when_it_can_answer_them() {
+        assert!(question_bridge(Arc::new(Answering)).supports_user_questions());
+        assert!(!question_bridge(Arc::new(NoQuestions)).supports_user_questions());
     }
 
     #[tokio::test]

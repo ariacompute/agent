@@ -23,19 +23,30 @@ compiled but absent from the report (v9 F3). Selecting the whole workspace keeps
 the owning package in `lcov-web.info`; selecting only `aria-agent-core` instead
 would run too few tests to reach the gate, which is why it is not a third pass.
 
-The toolchain is pinned by `rust-toolchain.toml` (`channel = "stable"`), and the
-script refuses to run with `cargo-llvm-cov < 0.9.0`: Rust 1.100 moved build
-artifacts out of `target/debug/deps`, and older releases fail at report time with
+The toolchain used for the numbers below is pinned **exactly**:
+`rustc 1.100.1 (20ddd0171 2026-11-25)` and `cargo-llvm-cov 0.9.4`. These are
+the versions to reproduce with; `rust-toolchain.toml` tracks `stable` and the
+script only enforces `cargo-llvm-cov >= 0.9.0`, because Rust 1.100 moved build
+artifacts out of `target/debug/deps` and older releases fail at report time with
 `No filenames specified!` after the tests already passed.
+
+Pinning the exact pair matters beyond that lower bound: the *artifact* count is
+toolchain-dependent. On the pre-hardening HEAD, `cargo-llvm-cov 0.9.2` reported
+`40037/40059` measured with **22** artifacts, while `0.9.4` reported
+`40036/40059` with **23** on the very same, byte-identical tree. The one-line
+difference is a closing-delimiter region in `crates/aria-agent-dsh/src/sandbox.rs`
+(the `});` after the single `tokio::spawn`). The coverage *gate* is unaffected —
+both runs end at 100.00% of included lines — but a document that quotes only the
+numbers and not the toolchain cannot be reproduced (v19 N3).
 
 "Included" = every measured source line minus the two categories that carry no
 statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
 opt-outs (see below). A run with no opt-outs reads:
 
 ```
-lines measured: 40036/40059 (99.94%)
+lines measured: 40235/40258 (99.94%)
 closing-delimiter artifacts: 23 (no statement; not counted)
-lines included: 40036/40036 (100.00%)
+lines included: 40235/40235 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 

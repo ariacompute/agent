@@ -516,6 +516,20 @@ async fn bootstrap_key_resolves_to_admin_and_wrong_keys_are_rejected() {
 }
 
 #[tokio::test]
+async fn a_published_template_key_cannot_become_bootstrap_admin() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var("AGENT_CLOUD_API_KEY", "your-api-key");
+    let h = harness();
+    let (status, _) = send(&h.app, "GET", "/v1/agents", Some("your-api-key"), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a key from the shipped template must never grant Admin"
+    );
+    std::env::remove_var("AGENT_CLOUD_API_KEY");
+}
+
+#[tokio::test]
 async fn api_key_from_the_store_authenticates_and_is_cached() {
     let _env = env_admin().await;
     let h = harness();

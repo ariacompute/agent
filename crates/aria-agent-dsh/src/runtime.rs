@@ -82,20 +82,24 @@ fn prompt_params(session: &str, input: &str) -> Value {
 
 /// `initialize` handshake payload.
 ///
-/// camelCase throughout, and both answerers are advertised. dsh's SDK sends
-/// `approvalRequests` (the snake_case spelling is silently ignored) and adds
-/// `capabilities.userQuestions` when the host can answer a question; without
-/// the capability the runtime keeps its own answerers and reports a question as
-/// "no user-questions answerer accepted the request" without ever sending
-/// `user-question/ask`.
-fn initialize_params(cfg: &DshConfig) -> Value {
-    json!({
+/// camelCase throughout. dsh's SDK sends `approvalRequests` (the snake_case
+/// spelling is silently ignored) and only adds `capabilities.userQuestions`
+/// when the host can actually answer a question. Without the capability the
+/// runtime keeps its own answerers and reports a question as "no
+/// user-questions answerer accepted the request" without ever sending
+/// `user-question/ask` — advertising it unconditionally made headless runs
+/// wait for an answer nobody could give (v19 F8).
+fn initialize_params(cfg: &DshConfig, handler: &dyn ServerRequestHandler) -> Value {
+    let mut params = json!({
         "cwd": cfg.cwd.to_string_lossy(),
         "provider": cfg.provider,
         "model": cfg.model,
         "approvalRequests": true,
-        "capabilities": {"userQuestions": true},
-    })
+    });
+    if handler.supports_user_questions() {
+        params["capabilities"] = json!({"userQuestions": true});
+    }
+    params
 }
 
 /// Everything needed to start one harness runtime.
@@ -479,9 +483,13 @@ impl DshRuntime {
     ) -> Result<Self, CoreError> {
         let client = RpcClient::new(transport);
         let arc = Arc::new(client.clone());
-        arc.start_reader(handler);
+        arc.start_reader(Arc::clone(&handler));
         let init = client
-            .call(METHOD_INITIALIZE, initialize_params(&cfg), cfg.init_timeout)
+            .call(
+                METHOD_INITIALIZE,
+                initialize_params(&cfg, handler.as_ref()),
+                cfg.init_timeout,
+            )
             .await;
         if let Err(e) = init {
             // A container whose handshake failed must not keep billing.
@@ -584,6 +592,10 @@ struct SessionTag {
 
 #[async_trait]
 impl ServerRequestHandler for SessionTag {
+    fn supports_user_questions(&self) -> bool {
+        self.inner.supports_user_questions()
+    }
+
     async fn handle(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         let tagged = tag_session(params, &self.session);
         self.inner.handle(method, &tagged).await
@@ -970,16 +982,46 @@ mod tests {
         assert!(params.get("blocks").is_none());
     }
 
-    #[test]
-    fn the_handshake_advertises_both_answerers() {
+    /// Handler that can answer questions, for the handshake test.
+    struct QuestionCapable;
+
+    #[async_trait]
+    impl ServerRequestHandler for QuestionCapable {
+        fn supports_user_questions(&self) -> bool {
+            true
+        }
+
+        async fn handle(&self, _method: &str, _params: &Value) -> Result<Value, (i64, String)> {
+            Ok(json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_handshake_advertises_both_answerers() {
         let cfg = DshConfig::for_session(Path::new("/srv"), "s1", "m");
-        let params = initialize_params(&cfg);
+        let handler = QuestionCapable;
+        let params = initialize_params(&cfg, &handler);
         assert_eq!(params["approvalRequests"], true);
         // Without this dsh never sends `user-question/ask` at all.
         assert_eq!(params["capabilities"]["userQuestions"], true);
         // The snake_case spellings are ignored by the runtime; never send them.
         assert!(params.get("approval_requests").is_none());
         assert!(params["capabilities"].get("user_questions").is_none());
+        assert_eq!(
+            handler
+                .handle(crate::rpc::METHOD_USER_QUESTION, &json!({}))
+                .await
+                .unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn a_headless_handler_is_not_advertised_as_able_to_answer_questions() {
+        let cfg = DshConfig::for_session(Path::new("/srv"), "s1", "m");
+        let params = initialize_params(&cfg, &UnsupportedRequests);
+        assert_eq!(params["approvalRequests"], true);
+        assert!(params.get("capabilities").is_none());
     }
 
     #[test]

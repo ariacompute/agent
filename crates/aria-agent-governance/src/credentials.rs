@@ -12,7 +12,8 @@
 //!   `SecretValue`'s `Debug` is redacted.
 
 use agent_core::seams::{
-    now_ms, CredentialsSeam, SeamError, SeamResult, SecretMeta, SecretStub, SecretValue,
+    is_placeholder_secret, now_ms, CredentialsSeam, SeamError, SeamResult, SecretMeta, SecretStub,
+    SecretValue,
 };
 use async_trait::async_trait;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
@@ -24,6 +25,8 @@ use std::sync::Mutex;
 
 const STORE_FILE: &str = "credentials.json";
 const STORE_VERSION: u32 = 1;
+/// A master key smaller than this is a typo or a copied example, not a secret.
+const MIN_MASTER_KEY_LEN: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSecret {
@@ -89,9 +92,16 @@ impl FileCredentialStore {
                  write secrets without one"
             ))
         })?;
-        if master.trim().is_empty() {
+        if is_placeholder_secret(&master) {
             return Err(SeamError::Unavailable(format!(
-                "${master_key_env} is empty; refusing to write secrets without a key"
+                "${master_key_env} is empty or a published placeholder; refusing to \
+                 write secrets under a publicly known passphrase"
+            )));
+        }
+        if master.trim().len() < MIN_MASTER_KEY_LEN {
+            return Err(SeamError::Unavailable(format!(
+                "${master_key_env} is shorter than {MIN_MASTER_KEY_LEN} bytes; refusing to \
+                 write secrets under a weak passphrase"
             )));
         }
         let key = derive_key(&master)?;
@@ -156,6 +166,19 @@ impl FileCredentialStore {
         // `StoreFile` is plain data: serialising it cannot fail.
         let body =
             serde_json::to_vec_pretty(state).expect("the credential store is a plain struct");
+        // Create the temp file owner-only from the first byte: a 0644 window
+        // before the rename would expose ciphertext to every local user even
+        // though the final file is restricted (v19 F5). Remove a leftover from
+        // an older build first, so a loose mode cannot survive the rename.
+        let _ = std::fs::remove_file(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let _ = options.open(&tmp);
         std::fs::write(&tmp, body)
             .map_err(|e| SeamError::Io(format!("write {}: {e}", tmp.display())))?;
         std::fs::rename(&tmp, &path)
@@ -383,6 +406,37 @@ mod tests {
             header: "authorization".into(),
             value_template: "Bearer ${credential}".into(),
             credential: "openai".into(),
+        }
+    }
+
+    #[test]
+    fn a_placeholder_or_short_master_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for weak in ["your-credential-master-key", "short", "CHANGE-ME", "  "] {
+            std::env::set_var("TEST_CRED_WEAK", weak);
+            let err = FileCredentialStore::open(dir.path(), "TEST_CRED_WEAK", 0).unwrap_err();
+            assert!(matches!(err, SeamError::Unavailable(_)), "{weak}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_store_file_is_owner_only() {
+        let _guard = env_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), 0);
+        store.rotate("k", SecretValue::new("v")).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "credential store must not be world-readable"
+            );
         }
     }
 

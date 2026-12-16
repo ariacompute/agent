@@ -11,6 +11,14 @@ use async_trait::async_trait;
 pub trait UserQuestions: Send + Sync {
     /// Ask `question`, optionally offering `options` (empty = free-form).
     async fn ask(&self, question: &str, options: &[String]) -> SeamResult<String>;
+
+    /// Whether this provider can actually reach a human. The dsh handshake
+    /// advertises `capabilities.userQuestions` only when this is true: an
+    /// installed-but-headless provider must not make the runtime wait for an
+    /// answer that can never arrive (v19 F8).
+    fn supports_user_questions(&self) -> bool {
+        true
+    }
 }
 
 /// Default provider: no interactive channel.
@@ -23,6 +31,10 @@ impl UserQuestions for NoQuestions {
         Err(SeamError::Unavailable(
             "no user-question provider is configured (headless run)".into(),
         ))
+    }
+
+    fn supports_user_questions(&self) -> bool {
+        false
     }
 }
 
@@ -39,5 +51,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, SeamError::Unavailable(_)));
         assert_eq!(err.code(), "unavailable");
+        assert!(
+            !q.supports_user_questions(),
+            "headless runs must not advertise it"
+        );
     }
 }

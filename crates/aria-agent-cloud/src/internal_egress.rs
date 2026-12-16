@@ -214,6 +214,14 @@ async fn bootstrap_with(
     backend: &dyn BootBackend,
 ) -> Result<Option<crate::governance::ProxyInfo>, SandboxError> {
     if enforcement.trim() != "network" {
+        let missing = |value: Option<String>| value.map(|v| v.trim().is_empty()).unwrap_or(true);
+        if enforcement.trim() == "proxy" && missing(env.get("AGENT_EGRESS_PROXY_URL")) {
+            // Say it out loud: this mode neither creates a network nor starts a
+            // proxy, so "enforcement=proxy" with no URL is not enforcement at
+            // all (v19 F6). The operator must set an external proxy URL or use
+            // `network`.
+            tracing::warn!("AGENT_EGRESS_ENFORCEMENT=proxy has no AGENT_EGRESS_PROXY_URL: no network is created and no proxy is started; sandboxes go direct");
+        }
         return Ok(None);
     }
     let missing = |value: Option<String>| value.map(|v| v.trim().is_empty()).unwrap_or(true);
@@ -981,10 +989,23 @@ mod tests {
 
     #[tokio::test]
     async fn boot_is_a_noop_unless_the_mode_is_network() {
-        let env = FakeEnv::new(&[]);
         let backend = FakeBackend::ok();
-        let info = bootstrap_with("proxy", &env, &backend).await.unwrap();
-        assert!(info.is_none());
+        // `proxy` with no URL is a no-op but says so at boot.
+        let env = FakeEnv::new(&[]);
+        assert!(bootstrap_with("proxy", &env, &backend)
+            .await
+            .unwrap()
+            .is_none());
+        // An external proxy URL keeps the mode quiet: we still start nothing.
+        let env = FakeEnv::new(&[("AGENT_EGRESS_PROXY_URL", "http://proxy:3128")]);
+        assert!(bootstrap_with("proxy", &env, &backend)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(bootstrap_with("off", &env, &backend)
+            .await
+            .unwrap()
+            .is_none());
         // `bootstrap` itself, in the default (proxy) mode.
         assert!(bootstrap().await.unwrap().is_none());
     }

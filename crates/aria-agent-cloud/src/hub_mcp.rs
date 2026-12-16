@@ -15,7 +15,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use agent_core::seams::{ApprovalBroker, ApprovalDecision, ApprovalRequest, PermissionPreset};
+use agent_core::seams::{
+    is_placeholder_secret, ApprovalBroker, ApprovalDecision, ApprovalRequest, PermissionPreset,
+};
 use agent_core::{Tool, ToolCall, ToolHandler, ToolResult};
 use aria_agent_a2a::{Message, Part, Task, TaskState};
 use async_trait::async_trait;
@@ -59,7 +61,9 @@ impl HubMcpConfig {
         if base_url.is_empty() {
             return None;
         }
-        let api_key = nonempty_env("AGENTHUB_API_KEY");
+        // A template example key is public; carrying it would send a Bearer
+        // credential nobody should trust to a resource list (v19 F3).
+        let api_key = nonempty_env("AGENTHUB_API_KEY").filter(|key| !is_placeholder_secret(key));
         let api_key_file = nonempty_env("AGENTHUB_API_KEY_FILE").map(PathBuf::from);
         let resources = nonempty_env("AGENTHUB_MCP_RESOURCES")
             .map(|raw| {
@@ -184,7 +188,7 @@ impl HubMcp {
     /// deploy script can rotate the key without restarting the container.
     fn api_key(&self) -> Option<String> {
         if let Some(key) = &self.cfg.api_key {
-            if !key.trim().is_empty() {
+            if !key.trim().is_empty() && !is_placeholder_secret(key) {
                 return Some(key.trim().to_string());
             }
         }
@@ -192,7 +196,7 @@ impl HubMcp {
         std::fs::read_to_string(path)
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !is_placeholder_secret(s))
     }
 
     async fn list_tools(&self, resource: &str) -> Result<Vec<ToolSpec>, String> {
@@ -398,13 +402,26 @@ fn new_id() -> String {
     format!("hub-mcp-{nanos:x}")
 }
 
+/// Escape the resource id into the tool-name prefix without losing any of its
+/// characters. `is_valid_resource_id` allows `.`, `-` and `_`; folding all
+/// three to `_` made `a-b` and `a_b` collide, and the `routes` guard then
+/// silently dropped the second resource's tools (v19 N2). Each punctuation
+/// character becomes `_<tag>`, which is injective over the allowed alphabet
+/// and leaves the common alphanumeric ids (e.g. `agentmem`) unchanged.
+fn resource_prefix(resource: &str) -> String {
+    resource
+        .replace('_', "_u")
+        .replace('-', "_d")
+        .replace('.', "_p")
+}
+
 fn tool_name(resource: &str, tool: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect()
     };
-    format!("hub__{}__{}", clean(resource), clean(tool))
+    format!("hub__{}__{}", resource_prefix(resource), clean(tool))
 }
 
 #[derive(Clone)]
@@ -703,7 +720,7 @@ mod tests {
         with_hub_env(
             &[
                 ("AGENTHUB_BASE_URL", " http://hub:8080/// "),
-                ("AGENTHUB_API_KEY", " secret "),
+                ("AGENTHUB_API_KEY", " real-secret-123 "),
                 ("AGENTHUB_API_KEY_FILE", " /tmp/key "),
                 ("AGENTHUB_MCP_RESOURCES", " one , , two "),
                 ("AGENTHUB_TIMEOUT_MS", "1500"),
@@ -711,7 +728,7 @@ mod tests {
             || {
                 let cfg = HubMcpConfig::from_env().expect("a base URL enables the bridge");
                 assert_eq!(cfg.base_url, "http://hub:8080");
-                assert_eq!(cfg.api_key.as_deref(), Some("secret"));
+                assert_eq!(cfg.api_key.as_deref(), Some("real-secret-123"));
                 assert_eq!(cfg.api_key_file, Some(PathBuf::from("/tmp/key")));
                 assert_eq!(cfg.resources, vec!["one".to_string(), "two".to_string()]);
                 assert_eq!(cfg.timeout_ms, 1500);
@@ -802,6 +819,35 @@ mod tests {
     }
 
     #[test]
+    fn a_template_agenthub_key_is_not_sent_as_a_bearer_credential() {
+        with_hub_env(
+            &[
+                ("AGENTHUB_BASE_URL", "http://hub"),
+                ("AGENTHUB_API_KEY", "your-agenthub-key"),
+            ],
+            || {
+                let cfg = HubMcpConfig::from_env().expect("a base URL enables the bridge");
+                assert_eq!(
+                    cfg.api_key, None,
+                    "a public example key is not a credential"
+                );
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("key");
+        std::fs::write(&key_file, "your-agenthub-key\n").unwrap();
+        let hub = HubMcp::new(HubMcpConfig {
+            api_key_file: Some(key_file),
+            ..cfg("http://hub")
+        });
+        assert_eq!(
+            hub.api_key(),
+            None,
+            "a placeholder in the key file is refused too"
+        );
+    }
+
+    #[test]
     fn resources_from_distribution_metadata() {
         let message = Message::new(aria_agent_a2a::Role::User, vec![Part::text("hello")]);
         assert!(resources_from_message(&message).is_empty());
@@ -834,6 +880,24 @@ mod tests {
             resources_from_message(&message),
             vec!["agentmem".to_string()],
             "a binding that could move the URL path is dropped"
+        );
+    }
+
+    #[test]
+    fn distinct_resource_ids_never_produce_the_same_tool_name() {
+        // Every character allowed by `is_valid_resource_id` survives the
+        // escaping, so the `routes` guard cannot swallow a second resource.
+        let ids = ["a-b", "a_b", "a.b", "ab", "a--b", "a_u", "a-du", "agentmem"];
+        let mut names = std::collections::HashSet::new();
+        for id in ids {
+            assert!(is_valid_resource_id(id), "`{id}` must be a legal id");
+            let name = tool_name(id, "graph_stats");
+            assert!(names.insert(name.clone()), "collision on `{id}`: {name}");
+        }
+        // The common case keeps its historical name.
+        assert_eq!(
+            tool_name("agentmem", "graph_stats"),
+            "hub__agentmem__graph_stats"
         );
     }
 

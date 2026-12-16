@@ -37,8 +37,8 @@ pub use agent_loop::{AgentLoop, LoopContext};
 pub use approvals::{ApprovalBroker, ApprovalDecision, ApprovalRequest, AutoAllow, DenyAll};
 pub use audit::{now_ms, AuditEvent, AuditKind, AuditSink, NoAudit, NoAuditConfigured};
 pub use credentials::{
-    CredentialsSeam, NoCredentials, SecretMeta, SecretStub, SecretValue, SubstitutionReport,
-    CREDENTIAL_PLACEHOLDER,
+    is_placeholder_secret, CredentialsSeam, NoCredentials, SecretMeta, SecretStub, SecretValue,
+    SubstitutionReport, CREDENTIAL_PLACEHOLDER,
 };
 pub use egress::{
     DenyAllEgress, EgressDecision, EgressMode, EgressPolicy, EgressSeam, HostPattern,
