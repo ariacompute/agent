@@ -1902,6 +1902,36 @@ FAILED 经候选命中即报错、`--deployment-id` 跳过发现、非对象 `er
 那是发布侧的问题：下一次重跑会在日志里给出 deployment id 与 Portal 的验证错误，
 按它修 bundle 后发新补丁版本。
 
+## M56 — Maven 闸门丢掉了 FAILED deployment 的验证错误
+
+`v1.19.0` 的 `publish-maven.yml`：`Publish to Maven Central` 14s 绿色，闸门先打
+`::warning::Central Portal does not list ...@1.19.0 after 30 attempts`，并附上
+`newest deployments: f6471df7-... FAILED purls=<none>; efc31942-... FAILED
+purls=<none>; ...`（五个全是 FAILED），随后照旧进入 repo1 轮询，pom/aar/sources/
+javadoc 全 404。也就是说 M55 加的 `POST /status` 候选调查**问到了** FAILED 状态和
+errors，却只存进 survey 的 `describe()`（只有 id / state / purls），errors 被丢掉；
+因为 rejected bundle 在验证解析前没有 purls，`report.carries(target_purl)` 为假，
+`find_deployment` 返回 None，`wait_until_published`（唯一会把 FAILED + errors 变成
+`::error::` 的地方）根本没被调用。于是 Portal 明确说「拒了」的部署被当成「找不到」，
+又白等 30 分钟才报一句泛泛的 404。
+
+修法：
+
+- `DeploymentReport.describes_target()`：purl 命中，或 `errors` 的 JSON 里出现
+  `agent-1.19.0` / `com/ariacompute/agent/1.19.0/`（Portal 的验证错误按 bundle
+  文件路径/stem 命名），就算认定本版本。
+- `is_our_rejection()`：FAILED 且上面命中，或**是 listing 第一条**且没有 purls
+  （一个发布任务只上传一个 bundle，listing 按 createTimestamp 倒序，所以第一条就是
+  本次上传；验证解析前的拒绝两者皆空）。命中后返回 deployment id 给
+  `wait_until_published`，立刻用 Portal 自己的 errors 失败。
+- 旧的、别的版本的 FAILED 只在 survey 里带显示（错误也一并打印，不再丢），不会
+  被算到当前版本头上；listing 读不到 / 没列出本版本仍然只告警、仍由 repo1 判定。
+
+Verified：`python3 -m unittest discover -s tests -p 'test_maven_central.py'` **19/19**
+（新增：newest FAILED + `purls=<none>` + 版本化 errors → 立刻 `GateError` 且不查
+repo1；stale FAILED 不误伤新版本、错误仍进 survey）。`v1.19.0` 仍是发布侧被拒，
+闸门现在会把 Portal 的验证错误直接打进 CI 日志，按错误修 bundle 后发新补丁版本。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

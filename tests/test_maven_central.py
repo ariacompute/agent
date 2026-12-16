@@ -425,6 +425,107 @@ class MavenCentralGateTest(unittest.TestCase):
         self.assertIn("missing signature", message)
         self.assertIn("dep-1", message)
 
+    def test_a_rejected_newest_deployment_without_purls_fails_fast(self) -> None:
+        """v1.19.0: five newest deployments FAILED with purls=<none>.
+
+        Validation rejects the bundle before parsing it, so neither components
+        nor purls identify it. The newest deployment is still this job's upload;
+        its Portal errors must be printed instead of a 30-minute repo1 timeout.
+        """
+        gate_settings = settings(version="1.19.0")
+        listing = {
+            "deployments": [
+                {
+                    "deploymentId": "dep-rejected",
+                    "deploymentState": "FAILED",
+                    "deploymentComponents": [],
+                }
+            ]
+        }
+        errors = {
+            "com/ariacompute/agent/1.19.0/agent-1.19.0.pom": [
+                "Missing required POM metadata: developers"
+            ]
+        }
+
+        def portal_handler(request: urllib.request.Request, *, timeout: float):
+            if request.method == "GET":
+                return json_response(listing)
+            return json_response(
+                {
+                    "deploymentId": "dep-rejected",
+                    "deploymentState": "FAILED",
+                    "purls": [],
+                    "errors": errors,
+                }
+            )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(central_gate.GateError) as caught:
+                central_gate.run(
+                    gate_settings,
+                    portal=central_gate.Portal(gate_settings, FakeOpener(portal_handler)),
+                    sleep=no_sleep,
+                    registry_opener=FakeOpener(
+                        lambda request, *, timeout: self.fail("registry must not be queried")
+                    ),
+                )
+        message = str(caught.exception)
+        self.assertIn("FAILED", message)
+        self.assertIn("dep-rejected", message)
+        self.assertIn("Missing required POM metadata", message)
+
+    def test_a_stale_failed_deployment_does_not_fail_a_new_version(self) -> None:
+        """An older rejection is visible in the survey but must not be blamed
+        on the version being published now."""
+        gate_settings = settings(version="1.19.0")
+        listing = {
+            "deployments": [
+                {
+                    "deploymentId": "dep-new",
+                    "deploymentState": "PENDING",
+                    "deploymentComponents": [],
+                },
+                {
+                    "deploymentId": "dep-old",
+                    "deploymentState": "FAILED",
+                    "deploymentComponents": [],
+                },
+            ]
+        }
+
+        def portal_handler(request: urllib.request.Request, *, timeout: float):
+            if request.method == "GET":
+                return json_response(listing)
+            if query(request).get("id") == ["dep-old"]:
+                return json_response(
+                    {
+                        "deploymentId": "dep-old",
+                        "deploymentState": "FAILED",
+                        "purls": [],
+                        "errors": {
+                            "com/ariacompute/agent/1.18.0/agent-1.18.0.aar": [
+                                "stale rejection"
+                            ]
+                        },
+                    }
+                )
+            return json_response(
+                {"deploymentId": "dep-new", "deploymentState": "PENDING", "purls": []}
+            )
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            central_gate.run(
+                gate_settings,
+                portal=central_gate.Portal(gate_settings, FakeOpener(portal_handler)),
+                sleep=no_sleep,
+                registry_opener=FakeOpener(lambda request, *, timeout: FakeResponse()),
+            )
+        printed = output.getvalue()
+        self.assertIn("stale rejection", printed)  # errors are not discarded
+        self.assertIn("does not list", printed)
+        self.assertIn("carries the pom", printed)
+
     def test_a_pinned_deployment_id_skips_discovery(self) -> None:
         gate_settings = settings(deployment_id="dep-pinned")
 

@@ -567,11 +567,18 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   (`GET /deployments`) is outside Sonatype's public API: when it never succeeds
   the gate warns that the **listing is unavailable** (contract drift), and when
   it succeeds without this version's components the warning quotes the
-  purls/paths/deployment states it saw. Neither is a publish failure — the repo1
-  poll decides. Do not turn "the listing did not contain it" back into a hard
-  error: v1.18.0 was reported that way after three green uploads, while the
-  listing still showed only 1.17.0 and older, and the release looked broken when
-  the gate was the broken part.
+  purls/paths/deployment states **and validation errors** it saw. Neither is a
+  publish failure — the repo1 poll decides. Do not turn "the listing did not
+  contain it" back into a hard error: v1.18.0 was reported that way after three
+  green uploads, while the listing still showed only 1.17.0 and older, and the
+  release looked broken when the gate was the broken part. A deployment actually
+  marked `FAILED` is different: validation can reject a bundle before parsing
+  it, leaving no purls, so the newest deployment (one upload per job, list
+  sorted by createTimestamp) is treated as this job's upload and its Portal
+  errors are surfaced immediately. v1.19.0 showed five `FAILED` deployments with
+  `purls=<none>` whose errors the gate discarded before a 30-minute repo1
+  timeout; a stale (non-newest, other-version) rejection is only quoted in the
+  survey, never blamed on the current release.
 * Container images: the same `release.yml` builds `ariacompute/agent-cloud`,
   `ariacompute/agent-dsh-sandbox`, `ariacompute/agent-dsh-sandbox-base` and
   `ariacompute/agent-egress-proxy` for `linux/amd64` + `linux/arm64` on native

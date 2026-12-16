@@ -21,10 +21,16 @@ Two Portal facts shape this gate:
   be read, or that does not show this version yet, is reported as a warning and
   the repo1 poll below decides — the release is fine as soon as the four files
   are served.
+* A deployment that really is FAILED is different. The Portal rejects a bundle
+  before validation parses it, so it has neither components nor purls; the
+  newest deployment is still the one this job uploaded (one bundle per job,
+  listing sorted by createTimestamp). It is identified through `POST /status`
+  and its errors are surfaced immediately (1.19.0 reported five FAILED
+  deployments with empty purls and no errors in the log).
 
-``POST /status`` still runs first whenever the deployment is identified, so a
-bundle the Portal rejected fails the job immediately with the Portal's own
-validation errors instead of a 30-minute CDN timeout.
+``POST /status`` runs first whenever the deployment is identified, so a bundle
+the Portal rejected fails the job immediately with the Portal's own validation
+errors instead of a 30-minute CDN timeout.
 """
 
 from __future__ import annotations
@@ -52,6 +58,9 @@ MAX_REPORTED_COMPONENTS = 5
 # `POST /status` about the newest few; a publishing job uploads exactly one
 # bundle, so its deployment is at the top of the createTimestamp-desc listing.
 MAX_CANDIDATES = 5
+# Validation errors are keyed by bundle file paths and can be long; keep the
+# bounded survey in the warning readable (the hard failure prints them in full).
+MAX_ERROR_CHARS = 600
 Opener = Callable[..., Any]
 
 
@@ -60,6 +69,14 @@ def summarise(values: list[str]) -> str:
     if not values:
         return "<none>"
     return ", ".join(values[:MAX_REPORTED_COMPONENTS])
+
+
+def summarise_errors(errors: dict[str, Any]) -> str:
+    """A bounded rendering of Portal validation errors for a survey line."""
+    text = json.dumps(errors, ensure_ascii=False, sort_keys=True)
+    if len(text) > MAX_ERROR_CHARS:
+        return text[:MAX_ERROR_CHARS] + "..."
+    return text
 
 
 def normalise_purl(value: str) -> str:
@@ -133,11 +150,45 @@ class DeploymentReport:
         wanted = normalise_purl(purl)
         return any(normalise_purl(candidate) == wanted for candidate in self.purls)
 
+    def describes_target(self, settings: Settings) -> bool:
+        """Whether this report can be tied to the version being published.
+
+        A bundle rejected by validation has no purls yet, but Portal errors are
+        keyed by the bundle's file paths (``com/ariacompute/agent/1.19.0/...``)
+        or file stems (``agent-1.19.0.pom``), so they identify the version too.
+        """
+        if self.carries(settings.target_purl):
+            return True
+        stem = f"{settings.artifact}-{settings.version}"
+        directory = f"{settings.central_dir}/"
+        blob = json.dumps(self.errors, ensure_ascii=False)
+        return stem in blob or directory in blob
+
+    def is_our_rejection(self, settings: Settings, newest: bool) -> bool:
+        """Whether a FAILED report belongs to the upload this job just made.
+
+        Besides an explicit purl/error match, the newest non-PUBLISHED candidate
+        is the one this job uploaded: the listing is sorted by createTimestamp
+        descending and a publishing job uploads exactly one bundle. A validation
+        failure before parsing leaves both purls and components empty, so without
+        this fallback a rejected bundle looks like "no deployment" and the job waits
+        for repo1 in vain (v1.19.0: five newest deployments FAILED, all with
+        purls=<none>, their errors never printed).
+        """
+        if self.state != "FAILED":
+            return False
+        if self.describes_target(settings):
+            return True
+        return newest and not self.purls
+
     def describe(self) -> str:
-        return (
+        description = (
             f"{self.deployment_id} {self.state or '<unknown>'} "
             f"purls={summarise(list(self.purls))}"
         )
+        if self.state == "FAILED" and self.errors:
+            description += f" errors={summarise_errors(self.errors)}"
+        return description
 
 
 class Portal:
@@ -274,8 +325,14 @@ class Portal:
         A just-uploaded deployment has no components yet (validation has not
         parsed the bundle), so the newest ones are asked directly; `status` is a
         documented endpoint and returns `purls` as soon as the bundle is parsed.
+        A FAILED deployment is returned as well, so `wait_until_published` can
+        surface the Portal's validation errors instead of a repo1 timeout — a
+        rejected bundle has no purls to match, so it needs the newest-deployment
+        fallback in `is_our_rejection`.
         """
-        for deployment in deployments[: self.settings.candidate_count]:
+        candidates = deployments[: self.settings.candidate_count]
+        first_candidate = True
+        for deployment in candidates:
             deployment_id = deployment.get("deploymentId")
             state = str(deployment.get("deploymentState") or "")
             if not deployment_id:
@@ -295,6 +352,13 @@ class Portal:
             entry = report.describe()
             if entry not in survey:
                 survey.append(entry)
+            if report.is_our_rejection(self.settings, newest=first_candidate):
+                print(
+                    f"Central Portal deployment {report.deployment_id} is FAILED; "
+                    "reporting the Portal's validation errors",
+                    flush=True,
+                )
+                return report.deployment_id
             if report.carries(self.settings.target_purl):
                 print(
                     f"Central Portal deployment for {self.settings.target_purl}: "
@@ -302,6 +366,7 @@ class Portal:
                     flush=True,
                 )
                 return report.deployment_id
+            first_candidate = False
         return None
 
     def find_deployment(self, sleep: Callable[[float], None]) -> str | None:
@@ -310,7 +375,9 @@ class Portal:
         Returning ``None`` is **not** a failure: the upload may still be
         validating, the undocumented listing may lag, or it may be unreadable.
         ``run`` then lets the repo1 poll decide, and the survey printed here is
-        what tells the operator which of those happened.
+        what tells the operator which of those happened. A deployment the Portal
+        already marked FAILED is returned (not treated as "not there"), so its
+        validation errors are surfaced rather than waiting for repo1 in vain.
         """
         expected_path = normalise_path(self.settings.central_dir)
         attempts = self.settings.discovery_attempts

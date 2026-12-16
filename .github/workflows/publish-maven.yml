@@ -27,9 +27,14 @@ name: Publish Maven Central (com.ariacompute:agent)
 # until Portal validation has parsed the bundle, so discovery cannot rely on the
 # component purl/path: the helper also asks `POST /api/v1/publisher/status` about
 # the newest deployments (documented endpoint, returns `purls`) and fails
-# immediately on FAILED, printing the Portal's validation errors. When the
-# deployment still cannot be identified — the undocumented `GET /deployments`
-# lags, or is unavailable — the step warns and lets the repo1 poll below decide:
+# immediately on FAILED, printing the Portal's validation errors. A bundle
+# rejected before validation parsed it has NO purls either, so the newest
+# deployment (one upload per job, listing sorted by createTimestamp) is taken as
+# this job's upload and its errors are reported at once (v1.19.0: five newest
+# deployments FAILED with purls=<none>, errors dropped, 30-minute CDN timeout).
+# When the deployment still cannot be identified — the undocumented
+# `GET /deployments` lags, or is unavailable — the step warns and lets the repo1
+# poll below decide:
 # repo1 is the verdict, and "could not look" must never be reported as "not
 # published" (v1.18.0 failed exactly that way: three green uploads, a listing
 # that still showed only 1.17.0 and older, and a red job blaming the version).

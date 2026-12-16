@@ -254,13 +254,21 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   while the deployment listing only exposes components: the component purl/path
   match (purls compared without qualifiers, paths without `./`) and, when that
   misses, `POST /status?id=` on the newest few deployments whose `purls` carry
-  this version. `--deployment-id` pins a known deployment and skips discovery.
+  this version. A deployment the Portal marked `FAILED` is identified the same
+  way even without purls: validation can reject the bundle before parsing it,
+  so the newest deployment (one upload per job, listing sorted by
+  createTimestamp) is taken as this job's upload and `wait_until_published`
+  surfaces its validation errors immediately. An older rejection for another
+  version is only quoted in the survey. `--deployment-id` pins a known
+  deployment and skips discovery.
   The deployment listing (`GET /deployments`) is **not** in Sonatype's published
   Publisher API, so neither an unreadable listing nor a listing without this
   version's components is a failure: both print a bounded survey of what came
-  back (`::warning::` with the purls, paths, and newest deployment states) and
-  the repo1 poll decides, since repo1 is what a consumer resolves. Reporting
-  "no deployment for this version" from that listing was the v1.18.0 bug.
+  back (`::warning::` with the purls, paths, newest deployment states and their
+  validation errors) and the repo1 poll decides, since repo1 is what a consumer
+  resolves. Reporting "no deployment for this version" from that listing was
+  the v1.18.0 bug; discarding the errors of five `FAILED` deployments with
+  `purls=<none>` and waiting 30 minutes for repo1 was the v1.19.0 bug.
   `publish-pypi.yml` asserts the same
   way (`pypi.org/pypi/ariacompute-agent/<version>/json` must list both a wheel
   and an sdist), and `publish-npm.yml` asserts the tarball contents before it
