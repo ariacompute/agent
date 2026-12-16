@@ -140,6 +140,11 @@ fn map_event(method: &str, data: &Value) -> Vec<Mapped> {
 
 /// Extract prompt text from a payload shaped as a string, a list of content
 /// blocks, or an object holding either under `text`/`content`.
+///
+/// Assistant messages carry reasoning as a sibling content block
+/// (`{"type":"reasoning","text":"..."}`) next to the visible answer
+/// (`{"type":"text","text":"..."}`). Only `text` blocks are answer text; a
+/// layout without a `type` keeps the older shape accepted.
 pub fn text_of(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -149,11 +154,18 @@ pub fn text_of(value: &Value) -> String {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(""),
-        Value::Object(map) => ["text", "content", "message"]
-            .iter()
-            .map(|key| map.get(*key).map(text_of).unwrap_or_default())
-            .find(|s| !s.is_empty())
-            .unwrap_or_default(),
+        Value::Object(map) => {
+            if let Some(kind) = map.get("type").and_then(Value::as_str) {
+                if kind != "text" {
+                    return String::new();
+                }
+            }
+            ["text", "content", "message"]
+                .iter()
+                .map(|key| map.get(*key).map(text_of).unwrap_or_default())
+                .find(|s| !s.is_empty())
+                .unwrap_or_default()
+        }
         _ => String::new(),
     }
 }
@@ -354,6 +366,35 @@ mod tests {
         assert_eq!(
             mapped("assistant/message", json!({"content": []})),
             vec![Mapped::Ignore]
+        );
+    }
+
+    #[test]
+    fn reasoning_blocks_are_not_answer_text() {
+        let out = mapped(
+            "assistant/message",
+            json!({
+                "turn": 1,
+                "step": 1,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "reasoning", "text": "The user said hello. Just answer briefly."},
+                        {"type": "text", "text": "Hello! I'm ready to help."}
+                    ]
+                }
+            }),
+        );
+        assert_eq!(
+            out,
+            vec![Mapped::Token {
+                text: "Hello! I'm ready to help.".into()
+            }]
+        );
+        assert_eq!(text_of(&json!({"type": "reasoning", "text": "secret"})), "");
+        assert_eq!(
+            text_of(&json!({"type": "text", "text": "visible"})),
+            "visible"
         );
     }
 
