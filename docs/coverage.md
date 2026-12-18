@@ -44,16 +44,16 @@ statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
 opt-outs (see below). A run with no opt-outs reads:
 
 ```
-lines measured: 40235/40258 (99.94%)
-closing-delimiter artifacts: 23 (no statement; not counted)
-lines included: 40235/40235 (100.00%)
+lines measured: 43266/43301 (99.92%)
+closing-delimiter artifacts: 35 (no statement; not counted)
+lines included: 43266/43266 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 
 The artifacts are all closing braces whose block did run: each is the end of an
 `if` / `if let` / `match` arm or of a `tokio::spawn` body, and llvm emits the
 empty arm of that branch as a zero-count region at the delimiter. The current
-run reports 23: nine in the agenthub bridge `hub_mcp.rs` (the early returns in
+run reports 35: nine in the agenthub bridge `hub_mcp.rs` (the early returns in
 `resources_from_message` / `list_tools`, the loop and `if let` bodies in
 `specs` / `call`, the request-recording hook in the loopback fixture, and that
 fixture's `tokio::spawn` body), five in `a2a/` (the `Done` arm and the `if let`
@@ -61,9 +61,13 @@ blocks in `fail` and `cancel`, plus the push-URL and `metadata.answer` arms in
 `rpc.rs`), four in `rsi/` (the
 two eviction blocks in `ledger.rs` — both entered by a fresh-key and an
 over-window batch — and two `if let` assertions in `validate.rs` whose variant
-is asserted on the line above), two in `governance/proxy.rs` (one
-`tokio::spawn` body and the never-returning `pending_dial` helper), two in
-`dsh/sandbox.rs` (spawn bodies in the test doubles), and one in
+is asserted on the line above), four in `dsh/sandbox.rs` (the two `if let` label
+arms, a `map_err` body and a `tokio::spawn` body), four in the DSH pool
+`runtime.rs` (`if let Ok` lock arms and pool-trim loop arms), four in
+`cloud/dsh_pool_sizing.rs` (the CPU-count `if` arms and a test helper's
+`if let`), two in `cloud/dsh_reclaim.rs` (the `if let` volume-label arms in the
+orphan scan), two in `governance/proxy.rs` (one
+`tokio::spawn` body and the never-returning `pending_dial` helper), and one in
 `core/seams/tools.rs` (the same `if let` assertion shape).
 
 The set is not fixed: extending the E2E suite to cancel a live run made
@@ -113,6 +117,7 @@ needs a reason that does not depend on "it was hard":
 | `crates/aria-agent-cloud/src/pg_testkit.rs` | the fixture those tests share (one pool per test, schema applied once behind a process-wide lock). Its skip arms only run without a database, so it travels with the group above |
 | `crates/aria-agent-cloud/src/a2a/pg.rs` | Postgres A2A task store: the SQL needs `DATABASE_URL`, so it joins the group above rather than the offline gate. It is **not** unpinned: the module has DB-gated tests for the column round-trip, the CAS transition, the per-task event sequence, tenant scoping, push config/receipt and `fail_orphans`, and `MemoryA2aTasks` pins the same contract offline |
 | `crates/aria-agent-cloud/src/store/governance.rs` | Postgres half of the governance store (policy revisions, audit sink, usage); same category as `store/pg.rs`, exercised by the real-database suite |
+| `crates/aria-agent-cloud/src/dsh_reclaim_pg.rs` | Postgres half of dsh sandbox reclaim: the `sqlx` transaction/SQL chains need `DATABASE_URL` and join the `just pg-test` suite. The reclaim policy stays inside the gate in `dsh_reclaim.rs`, measured offline through an injected `ReclaimStore` |
 | `crates/aria-agent-egress-proxy/src/main.rs` | bin entry point of the ADR-0024 sidecar (clap wiring, `listen`), same category as the cloud `main.rs` |
 | `crates/aria-agent-tools/src/terminal.rs` (`pty`) | optional `pty` provider needs a real terminal device; `scripts/coverage.sh` excludes this file so enabling the feature cannot make the gate depend on a TTY. The default build keeps `pty` off. |
 | `crates/aria-agent-dsh/src/transport.rs` | child-process plumbing: piped stdio "unavailable" is unreachable with `Stdio::piped`, and write/flush/read `EIO` plus `start_kill`/`try_wait` failures cannot be produced hermetically. Exercised end-to-end by `just dsh-smoke` (scripted child) and `just dsh-e2e` (real dsh). |
@@ -223,7 +228,9 @@ the way out, including after a failed assertion.
    socket-write and relay failures live in `send_bytes` / `relay`.
    `ThinkingFilterProxy` uses `config_err` / `model_err` the same way, and keeps
    its logging on one line so `rustfmt` cannot split a `tracing::debug!` into
-   regions that only run with a subscriber. A fallible constructor follows the
+   regions that only run with a subscriber. Put `#[rustfmt::skip]` on that same
+   line when the event would otherwise be wrapped: an attribute on a line of
+   its own gets a zero-count `DA:` record even though the event runs. A fallible constructor follows the
    same rule: `HttpPushNotifier::build` takes the closure that builds the client,
    so the error mapping is one exercised line instead of an opt-out. `HttpWeb`
    does both: `new` / `for_tests` hand the builder to `HttpWeb::build` and map

@@ -2218,6 +2218,14 @@ mod tests {
         UploadArchive,
         /// `GET /images/{name}/json` (the `has_image` preflight).
         InspectImage,
+        /// `POST /volumes/create`.
+        CreateVolume,
+        /// `GET /containers/json`.
+        ListContainers,
+        /// `GET /volumes`.
+        ListVolumes,
+        /// `DELETE /volumes/{name}`.
+        RemoveVolume,
         Other,
     }
 
@@ -2231,6 +2239,18 @@ mod tests {
         }
         if method == "GET" && path.contains("/images/") && path.ends_with("/json") {
             return Route::InspectImage;
+        }
+        if method == "POST" && path.ends_with("/volumes/create") {
+            return Route::CreateVolume;
+        }
+        if method == "GET" && path.ends_with("/containers/json") {
+            return Route::ListContainers;
+        }
+        if method == "GET" && path.ends_with("/volumes") {
+            return Route::ListVolumes;
+        }
+        if method == "DELETE" && path.contains("/volumes/") {
+            return Route::RemoveVolume;
         }
         if path.ends_with("/containers/create") {
             return Route::CreateContainer;
@@ -2409,6 +2429,22 @@ mod tests {
             | Route::UnpauseContainer
             | Route::StopContainer => no_content(stream),
             Route::UploadArchive => no_content(stream),
+            Route::CreateVolume => json(
+                stream,
+                "201 Created",
+                r#"{"Name":"volume-1","Driver":"local","Mountpoint":"/var/lib/docker/volumes/volume-1","Labels":{},"Scope":"local","Options":{}}"#,
+            ),
+            Route::ListContainers => json(
+                stream,
+                "200 OK",
+                r#"[{"Id":"cid-1","Labels":{"aria.tenant_id":"t"}},{"Labels":{}}]"#,
+            ),
+            Route::ListVolumes => json(
+                stream,
+                "200 OK",
+                r#"{"Volumes":[{"Name":"volume-1","Driver":"local","Mountpoint":"/var/lib/docker/volumes/volume-1","Labels":{"aria.managed":"1"},"Scope":"local","Options":{}}],"Warnings":[]}"#,
+            ),
+            Route::RemoveVolume => no_content(stream),
             Route::InspectImage => json(stream, "200 OK", r#"{"Id":"sha256:present"}"#),
             Route::InspectContainer => {
                 let state = states
@@ -2641,6 +2677,24 @@ mod tests {
             minimal
                 .has_image("ariacompute/agent-dsh-sandbox:latest")
                 .await,
+            Err(SandboxError::Unsupported(_))
+        ));
+        assert!(matches!(
+            minimal
+                .create_volume("v", &[("aria.managed".into(), "1".into())])
+                .await,
+            Err(SandboxError::Unsupported(_))
+        ));
+        assert!(matches!(
+            minimal.list_containers(&[]).await,
+            Err(SandboxError::Unsupported(_))
+        ));
+        assert!(matches!(
+            minimal.list_volumes(&[]).await,
+            Err(SandboxError::Unsupported(_))
+        ));
+        assert!(matches!(
+            minimal.remove_volume("v").await,
             Err(SandboxError::Unsupported(_))
         ));
     }
@@ -3199,5 +3253,66 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SandboxError::Exec(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn docker_manages_labelled_containers_and_volumes() {
+        let stub = EngineStub::start();
+        let sandbox = stub.sandbox();
+        sandbox
+            .create_volume("volume-1", &[("aria.managed".into(), "1".into())])
+            .await
+            .expect("create volume");
+        let containers = sandbox
+            .list_containers(&[("aria.tenant_id".into(), "t".into())])
+            .await
+            .expect("list containers");
+        assert_eq!(containers.len(), 1);
+        assert_eq!(containers[0].id, "cid-1");
+        assert_eq!(
+            containers[0]
+                .labels
+                .get("aria.tenant_id")
+                .map(String::as_str),
+            Some("t")
+        );
+        let volumes = sandbox
+            .list_volumes(&[("aria.managed".into(), "1".into())])
+            .await
+            .expect("list volumes");
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].name, "volume-1");
+        assert_eq!(
+            volumes[0].labels.get("aria.managed").map(String::as_str),
+            Some("1")
+        );
+        sandbox
+            .remove_volume("volume-1")
+            .await
+            .expect("remove volume");
+    }
+
+    #[tokio::test]
+    async fn docker_volume_api_errors_are_surfaced() {
+        for route in [
+            Route::CreateVolume,
+            Route::ListContainers,
+            Route::ListVolumes,
+            Route::RemoveVolume,
+        ] {
+            let stub = EngineStub::start_failing(route);
+            let sandbox = stub.sandbox();
+            let result = match route {
+                Route::CreateVolume => sandbox.create_volume("v", &[]).await,
+                Route::ListContainers => sandbox.list_containers(&[]).await.map(|_| ()),
+                Route::ListVolumes => sandbox.list_volumes(&[]).await.map(|_| ()),
+                Route::RemoveVolume => sandbox.remove_volume("v").await,
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(result, Err(SandboxError::Exec(_))),
+                "{route:?}: {result:?}"
+            );
+        }
     }
 }

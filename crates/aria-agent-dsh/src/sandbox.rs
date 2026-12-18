@@ -205,8 +205,9 @@ impl DshSandbox {
 fn now_unix() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs().to_string())
-        .unwrap_or_else(|_| "0".to_string())
+        .unwrap_or_default()
+        .as_secs()
+        .to_string()
 }
 
 fn without_labels(labels: &[(String, String)], drop: &[&str]) -> Vec<(String, String)> {
@@ -605,6 +606,7 @@ mod tests {
         copy_fail: bool,
         attach_fail: bool,
         destroy_fail: bool,
+        volume_fail: bool,
         answer_initialize: bool,
     }
 
@@ -669,6 +671,9 @@ mod tests {
             name: &str,
             labels: &[(String, String)],
         ) -> Result<(), SandboxError> {
+            if self.volume_fail {
+                return Err(SandboxError::Exec("cannot create volume".into()));
+            }
             self.recording()
                 .volumes
                 .push((name.to_string(), labels.to_vec()));
@@ -913,6 +918,39 @@ mod tests {
         assert!(mount.source.starts_with("aria-dsh-"), "{}", mount.source);
         // Same session, same volume: a resumed runtime finds its state.
         assert_eq!(mount.source, sandbox.mount_for(&cfg).unwrap().source);
+    }
+
+    #[tokio::test]
+    async fn bind_mode_does_not_create_a_named_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let stub = Arc::new(StubSandbox::default());
+        let mut cfg = sandbox_cfg(stub.clone(), temp.path());
+        cfg.sandbox.as_mut().unwrap().mount = SandboxMount::Bind;
+        let sandbox = cfg.sandbox.clone().unwrap();
+        sandbox
+            .ensure_volumes(&cfg)
+            .await
+            .expect("bind mode is a no-op");
+        assert!(stub.snapshot().volumes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_volume_creation_is_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let stub = Arc::new(StubSandbox {
+            volume_fail: true,
+            ..Default::default()
+        });
+        let cfg = sandbox_cfg(stub, temp.path());
+        let sandbox = cfg.sandbox.clone().unwrap();
+        let err = sandbox
+            .ensure_volumes(&cfg)
+            .await
+            .expect_err("volume creation refused");
+        assert!(
+            err.to_string().contains("cannot create dsh session volume"),
+            "{err}"
+        );
     }
 
     #[test]

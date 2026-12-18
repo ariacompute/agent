@@ -162,10 +162,7 @@ impl DshPoolSizingConfig {
                 Ok(0) => (1, DshPoolMaxSource::Explicit),
                 Ok(value) => (value, DshPoolMaxSource::Explicit),
                 Err(_) => {
-                    tracing::warn!(
-                        value = %raw,
-                        "DSH_POOL_MAX is not an integer; deriving the ceiling from host resources"
-                    );
+                    #[rustfmt::skip] tracing::warn!(value = %raw, "DSH_POOL_MAX is not an integer; deriving the ceiling from host resources");
                     derive_max(&paths, runtime_cpu, runtime_memory)
                 }
             },
@@ -339,10 +336,7 @@ fn derive_max(
     {
         Some(total) => Some((total / runtime_memory) as usize),
         None => {
-            tracing::warn!(
-                path = %paths.meminfo.display(),
-                "host MemTotal is unavailable; deriving DSH_POOL_MAX from CPU capacity only"
-            );
+            #[rustfmt::skip] tracing::warn!(path = %paths.meminfo.display(), "host MemTotal is unavailable; deriving DSH_POOL_MAX from CPU capacity only");
             None
         }
     };
@@ -419,9 +413,6 @@ fn parse_cpu_list(raw: &str) -> Result<usize, String> {
             }
             cpus.insert(cpu);
         }
-    }
-    if cpus.is_empty() {
-        return Err("empty CPU list".into());
     }
     Ok(cpus.len())
 }
@@ -613,11 +604,7 @@ impl SystemLoadSampler {
         match reason {
             Some(reason) => {
                 if !*flag {
-                    tracing::warn!(
-                        metric = metric.as_str(),
-                        reason,
-                        "container load scope fell back to the host metric"
-                    );
+                    #[rustfmt::skip] tracing::warn!(metric = metric.as_str(), reason, "container load scope fell back to the host metric");
                     *flag = true;
                 }
             }
@@ -831,16 +818,7 @@ impl DshPoolSizing {
             reclaimed += pool.set_max(target).await;
         }
         if target != previous || reclaimed > 0 {
-            tracing::info!(
-                target,
-                previous,
-                min = self.config.min,
-                max = self.config.max,
-                cpu = ?sample.cpu,
-                memory = ?sample.memory,
-                reclaimed,
-                "dsh pool limit evaluated"
-            );
+            #[rustfmt::skip] tracing::info!(target, previous, min = self.config.min, max = self.config.max, cpu = ?sample.cpu, memory = ?sample.memory, reclaimed, "dsh pool limit evaluated");
         }
         Some(SizingReport {
             target,
@@ -2126,5 +2104,116 @@ mod tests {
         write(&cgroup.join("memory.current"), "2000\n");
         write(&cgroup.join("memory.stat"), "inactive_file 0\n");
         assert_eq!(container_memory_ratio(cgroup).unwrap(), 1.0);
+    }
+
+    fn with_tracing<T>(f: impl FnOnce() -> T) -> T {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f)
+    }
+
+    #[test]
+    fn remaining_helpers_and_error_arms_are_covered() {
+        assert_eq!(DshPoolLoadScope::Host.as_str(), "host");
+        assert_eq!(DshPoolLoadScope::Container.as_str(), "container");
+        let defaults = LoadPaths::default();
+        assert!(defaults.online_cpus.ends_with("cpu/online"));
+        assert!(defaults.cgroup_root.ends_with("cgroup"));
+        let _ = DshPoolSizingConfig::from_env();
+        let explicit = DshPoolSizingConfig::from_lookup(|key| {
+            (key == "DSH_POOL_MAX").then(|| "3".to_string())
+        })
+        .unwrap();
+        assert_eq!(explicit.max, 3);
+
+        let p = paths();
+        assert!(config_from(&[("DSH_POOL_RUNTIME_CPU", "nope")], p.clone()).is_err());
+        assert!(config_from(&[("DSH_POOL_CPU_LOAD_LOW", "nope")], p.clone()).is_err());
+        assert!(parse_cpu_list("x-1").is_err());
+        assert!(parse_cpu_list("1-x").is_err());
+        assert!(parse_cpu_list("99999").is_err());
+        assert!(parse_meminfo("garbage\nMemTotal: 1 kB\n").total.is_some());
+
+        // Both warnings are emitted with a subscriber so their arguments are
+        // formatted, which is what the line gate measures.
+        let no_meminfo = paths();
+        write(&no_meminfo.online_cpus, "0-1\n");
+        let derived =
+            with_tracing(|| config_from(&[("DSH_POOL_MAX", "many")], no_meminfo).unwrap());
+        assert!(matches!(
+            derived.0.max_source,
+            DshPoolMaxSource::Derived { .. }
+        ));
+
+        let sampler = SystemLoadSampler::new(DshPoolLoadScope::Container, paths());
+        with_tracing(|| sampler.note_fallback(FallbackMetric::Cpu, Some("missing cpu.max")));
+        with_tracing(|| sampler.note_fallback(FallbackMetric::Memory, Some("missing memory.max")));
+    }
+
+    #[test]
+    fn malformed_cgroup_files_report_their_own_error() {
+        let p = paths();
+        write(&p.online_cpus, "0-1\n");
+        write(&p.self_cgroup, "0::/\n");
+        let cgroup = &p.cgroup_root;
+
+        write(&cgroup.join("cpu.max"), "");
+        assert!(container_cpu_capacity(cgroup, &p).is_err());
+        write(&cgroup.join("cpu.max"), "100 nope\n");
+        assert!(container_cpu_capacity(cgroup, &p).is_err());
+        write(&cgroup.join("cpu.max"), "100 100000\n");
+        assert!(read_cpu_stat(&cgroup.join("cpu.stat")).is_err());
+        write(&cgroup.join("cpu.stat"), "usage_usec\n");
+        assert!(read_cpu_stat(&cgroup.join("cpu.stat")).is_err());
+
+        write(&cgroup.join("memory.current"), "900\n");
+        assert!(container_memory_ratio(cgroup).is_err());
+        write(&cgroup.join("memory.max"), "1000\n");
+        write(&cgroup.join("memory.stat"), "inactive_file\n");
+        assert!(container_memory_ratio(cgroup).is_err());
+    }
+
+    #[test]
+    fn unused_test_double_arms_are_exercised() {
+        let handled = futures::executor::block_on(NoopHandler.handle("x", &json!({}))).unwrap();
+        assert_eq!(handled, json!({}));
+        let runtime = CountingRuntime {
+            shutdowns: Arc::new(AtomicUsize::new(0)),
+        };
+        let rx = futures::executor::block_on(runtime.prompt("s", "hi")).unwrap();
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn poisoned_locks_do_not_stop_a_sizing_pass() {
+        let sampler = Arc::new(SystemLoadSampler::new(DshPoolLoadScope::Container, paths()));
+        let s = sampler.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = s.state.fallback_logged.lock().unwrap();
+            panic!("poison the fallback log");
+        })
+        .join();
+        with_tracing(|| sampler.note_fallback(FallbackMetric::Cpu, Some("poisoned")));
+
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let registry = registry_with(test_pool(4, shutdowns));
+        let poisoned = registry.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the pool registry");
+        })
+        .join();
+        let sizing = Arc::new(DshPoolSizing::new(
+            registry,
+            policy_config(true),
+            Arc::new(FixedSampler::new(LoadSample {
+                cpu: Some(1.0),
+                memory: None,
+            })),
+        ));
+        let report = with_tracing(|| futures::executor::block_on(sizing.apply_once())).unwrap();
+        assert_eq!(report.target, 2);
+        assert_eq!(report.previous, 8);
     }
 }

@@ -29,6 +29,7 @@ pub mod context;
 /// (ADR-0027).
 pub mod dsh_pool_sizing;
 pub mod dsh_reclaim;
+pub(crate) mod dsh_reclaim_pg;
 pub mod dsh_sandbox;
 pub mod event_envelope;
 pub mod governance;

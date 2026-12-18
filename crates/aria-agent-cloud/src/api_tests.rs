@@ -23,7 +23,9 @@ use crate::app::{
     build_router, AppState, MakeContext, MakeModel, MakeSandbox, RsiState, HEALTH_PATH,
 };
 use crate::auth::{ApiKeyScopes, KeyCache, Principal, PrincipalKind};
+use crate::dsh_reclaim::{DshReclaimConfig, DshReclaimer};
 use crate::store::MemoryStore;
+use sqlx::postgres::PgPoolOptions;
 
 pub const ADMIN_KEY: &str = "test-admin-key";
 
@@ -669,6 +671,33 @@ async fn dsh_reclaim_requires_admin_and_configured_reclaimer() {
     )
     .await;
     assert_eq!(unavailable, StatusCode::SERVICE_UNAVAILABLE);
+
+    // A configured reclaimer takes the success path. The lazy pool never
+    // connects, so the orphan scan reports a failure in the body instead of
+    // needing a live database; the HTTP contract is still exercised.
+    let pg = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(1))
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/none")
+        .unwrap();
+    let reclaimer = Arc::new(DshReclaimer::new(
+        Arc::new(StubSandbox),
+        Arc::new(Mutex::new(HashMap::new())),
+        pg,
+        DshReclaimConfig::default(),
+    ));
+    let mut state = h.state.clone();
+    state.dsh_reclaimer = Some(reclaimer);
+    let app = build_router(state);
+    let (ok, body) = send(
+        &app,
+        "POST",
+        "/v1/admin/dsh-sandboxes/reclaim",
+        Some(ADMIN_KEY),
+        None,
+    )
+    .await;
+    assert_eq!(ok, StatusCode::OK, "{body}");
+    assert_eq!(body["failures"], 1, "{body}");
 }
 
 #[tokio::test]

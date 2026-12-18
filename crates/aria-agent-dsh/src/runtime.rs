@@ -970,6 +970,7 @@ pub fn no_bridge() -> Arc<dyn ServerRequestHandler> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_sandbox::Sandbox;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -1898,5 +1899,152 @@ mod tests {
             .collect();
         assert_eq!(shutdowns.iter().filter(|count| **count == 1).count(), 1);
         assert_eq!(shutdowns.iter().filter(|count| **count == 0).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_lease_on_one_runtime_counts_both_holders() {
+        let connector = Arc::new(CountingConnector {
+            calls: AtomicUsize::new(0),
+            homes: Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let pool = pool(connector.clone(), 2, Duration::from_secs(60));
+        let first = pool.acquire_lease("s1").await.expect("runtime");
+        let second = pool.acquire_lease("s1").await.expect("runtime");
+        assert_eq!(connector.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.len().await, 1);
+        drop((first, second));
+        assert_eq!(pool.set_max(1).await, 0);
+    }
+
+    #[tokio::test]
+    async fn waiters_share_one_inflight_connect() {
+        let connector = Arc::new(GatedConnector::new("same"));
+        let pool = gated_pool(connector.clone(), 4);
+        let first = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.acquire("same").await }
+        });
+        connector.wait_entered().await;
+        let second = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.acquire("same").await }
+        });
+        // Give the waiter a chance to observe `connecting` and wait on the gate.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        connector.release(1);
+        assert!(first.await.expect("task").is_ok());
+        assert!(second.await.expect("task").is_ok());
+        assert_eq!(connector.runtimes.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fencing_during_connect_shuts_the_new_runtime_down() {
+        let connector = Arc::new(GatedConnector::new("slow"));
+        let pool = gated_pool(connector.clone(), 2);
+        let task = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.acquire("slow").await }
+        });
+        connector.wait_entered().await;
+        pool.set_accepting(false);
+        connector.release(1);
+        let err = task.await.expect("task").err().expect("fenced mid-connect");
+        assert!(err.to_string().contains("not accepting"), "{err}");
+        assert_eq!(
+            connector.runtimes.lock().await[0]
+                .shutdowns
+                .load(Ordering::SeqCst),
+            1
+        );
+        assert!(pool.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_timestamp_does_not_block_trimming() {
+        let connector = Arc::new(CountingConnector {
+            calls: AtomicUsize::new(0),
+            homes: Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let pool = pool(connector, 2, Duration::from_secs(60));
+        pool.acquire("s1").await.expect("runtime");
+        pool.acquire("s2").await.expect("runtime");
+        let poisoned = {
+            let state = pool.state.lock().await;
+            state.entries.get("s1").unwrap().last_used.clone()
+        };
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the last-used timestamp");
+        })
+        .join();
+        assert_eq!(pool.set_max(1).await, 1);
+        assert!(pool.contains("s1").await);
+        assert!(!pool.contains("s2").await);
+    }
+
+    #[tokio::test]
+    async fn removing_a_volume_requires_an_idle_session() {
+        struct VolumeSandbox {
+            removed: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl agent_sandbox::Sandbox for VolumeSandbox {
+            async fn spawn(
+                &self,
+                _spec: &agent_sandbox::ExecSpec,
+            ) -> Result<agent_sandbox::SandboxHandle, agent_sandbox::SandboxError> {
+                Err(agent_sandbox::SandboxError::Unsupported("fake".into()))
+            }
+
+            async fn exec(
+                &self,
+                _handle: &agent_sandbox::SandboxHandle,
+                _cmd: &[String],
+            ) -> Result<agent_sandbox::ExecOutput, agent_sandbox::SandboxError> {
+                Err(agent_sandbox::SandboxError::Unsupported("fake".into()))
+            }
+
+            async fn destroy(
+                &self,
+                _handle: agent_sandbox::SandboxHandle,
+            ) -> Result<(), agent_sandbox::SandboxError> {
+                Ok(())
+            }
+
+            async fn remove_volume(&self, _name: &str) -> Result<(), agent_sandbox::SandboxError> {
+                self.removed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let connector = Arc::new(CountingConnector {
+            calls: AtomicUsize::new(0),
+            homes: Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let pool = pool(connector, 2, Duration::from_secs(60));
+        let sandbox = VolumeSandbox {
+            removed: AtomicUsize::new(0),
+        };
+        let spec = agent_sandbox::ExecSpec::command(vec!["true".into()]);
+        assert!(sandbox.spawn(&spec).await.is_err());
+        let handle = agent_sandbox::SandboxHandle { id: "v".into() };
+        assert!(sandbox.exec(&handle, &["true".into()]).await.is_err());
+        sandbox.destroy(handle).await.unwrap();
+
+        pool.acquire_lease("live").await.expect("runtime");
+        assert!(!pool
+            .remove_volume_if_idle("live", &sandbox, "v")
+            .await
+            .unwrap());
+        assert_eq!(sandbox.removed.load(Ordering::SeqCst), 0);
+        assert!(pool
+            .remove_volume_if_idle("idle", &sandbox, "v")
+            .await
+            .unwrap());
+        assert_eq!(sandbox.removed.load(Ordering::SeqCst), 1);
     }
 }

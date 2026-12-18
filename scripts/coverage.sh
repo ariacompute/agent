@@ -78,6 +78,9 @@ PY
 # `store/governance.rs` is the Postgres half of the governance store: same
 # category as `store/pg.rs` (DB-gated integration behaviour, exercised only when
 # DATABASE_URL is set), so it is excluded from the line gate for the same reason.
+# `dsh_reclaim_pg.rs` holds the Postgres half of dsh sandbox reclaim: the
+# `sqlx` transaction and SQL chains are exercised by `just pg-test`, while the
+# policy in `dsh_reclaim.rs` is measured offline against an injected store.
 # `aria-agent-egress-proxy/src/main.rs` is the bin entry point (same category as
 # `aria-agent-cloud/src/main.rs`).
 #
@@ -91,7 +94,7 @@ PY
 #     real request/response path without a daemon.
 # `tools/terminal.rs` stays: the `pty` feature (off by default) needs a real
 # terminal device.
-IGNORE='crates/aria-agent-ffigen/|crates/aria-agent-cloud/src/main\.rs|crates/aria-agent-cloud/src/store/pg\.rs|crates/aria-agent-cloud/src/store/pg_orchestration\.rs|crates/aria-agent-cloud/src/store/pg_rsi\.rs|crates/aria-agent-cloud/src/store/governance\.rs|crates/aria-agent-cloud/src/pg_testkit\.rs|crates/aria-agent-cloud/src/context/pg\.rs|crates/aria-agent-cloud/src/a2a/pg\.rs|crates/aria-agent-tools/src/terminal\.rs|crates/aria-agent-dsh/src/transport\.rs|crates/aria-agent-egress-proxy/src/main\.rs'
+IGNORE='crates/aria-agent-ffigen/|crates/aria-agent-cloud/src/main\.rs|crates/aria-agent-cloud/src/store/pg\.rs|crates/aria-agent-cloud/src/store/pg_orchestration\.rs|crates/aria-agent-cloud/src/store/pg_rsi\.rs|crates/aria-agent-cloud/src/store/governance\.rs|crates/aria-agent-cloud/src/pg_testkit\.rs|crates/aria-agent-cloud/src/context/pg\.rs|crates/aria-agent-cloud/src/a2a/pg\.rs|crates/aria-agent-cloud/src/dsh_reclaim_pg\.rs|crates/aria-agent-tools/src/terminal\.rs|crates/aria-agent-dsh/src/transport\.rs|crates/aria-agent-egress-proxy/src/main\.rs'
 
 # Hermetic environment: the sandbox socket probes and the Docker client
 # constructor are environment-dependent. Give both a stable, local target so
