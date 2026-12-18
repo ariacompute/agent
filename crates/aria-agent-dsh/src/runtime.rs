@@ -1729,4 +1729,174 @@ mod tests {
         assert!(pool.acquire("s3").await.is_ok());
         drop(second);
     }
+
+    struct GatedConnector {
+        gate_prefix: &'static str,
+        entered: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+        runtimes: Mutex<Vec<Arc<FakeRuntime>>>,
+    }
+
+    impl GatedConnector {
+        fn new(gate_prefix: &'static str) -> Self {
+            Self {
+                gate_prefix,
+                entered: tokio::sync::Semaphore::new(0),
+                release: tokio::sync::Semaphore::new(0),
+                runtimes: Mutex::new(Vec::new()),
+            }
+        }
+
+        async fn wait_entered(&self) {
+            self.entered
+                .acquire()
+                .await
+                .expect("entered semaphore stays open")
+                .forget();
+        }
+
+        fn release(&self, permits: usize) {
+            self.release.add_permits(permits);
+        }
+    }
+
+    #[async_trait]
+    impl RuntimeConnector for GatedConnector {
+        async fn connect(
+            &self,
+            cfg: DshConfig,
+            _handler: Arc<dyn ServerRequestHandler>,
+        ) -> Result<Arc<dyn HarnessRuntime>, CoreError> {
+            if cfg.session.starts_with(self.gate_prefix) {
+                self.entered.add_permits(1);
+                self.release
+                    .acquire()
+                    .await
+                    .expect("release semaphore stays open")
+                    .forget();
+            }
+            let runtime = Arc::new(FakeRuntime {
+                prompts: AtomicUsize::new(0),
+                shutdowns: AtomicUsize::new(0),
+            });
+            self.runtimes.lock().await.push(runtime.clone());
+            Ok(runtime)
+        }
+    }
+
+    fn gated_pool(connector: Arc<GatedConnector>, max: usize) -> Arc<DshPool> {
+        Arc::new(DshPool::with_connector(
+            DshConfig::for_session(Path::new("/srv"), "seed", "m"),
+            max,
+            Duration::from_secs(60),
+            no_bridge(),
+            connector,
+        ))
+    }
+
+    #[tokio::test]
+    async fn set_max_keeps_inflight_connections_and_accounts_for_them_in_capacity() {
+        let connector = Arc::new(GatedConnector::new("slow"));
+        let pool = gated_pool(connector.clone(), 3);
+        pool.acquire("idle-old").await.expect("runtime");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        pool.acquire("idle-new").await.expect("runtime");
+
+        let connecting = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire("slow").await })
+        };
+        connector.wait_entered().await;
+
+        // Shrinking counts the in-flight connection, so it trims an idle runtime.
+        assert_eq!(pool.set_max(2).await, 1);
+        assert_eq!(pool.max().await, 2);
+        assert!(!pool.contains("idle-old").await);
+        assert!(pool.contains("idle-new").await);
+        let err = pool
+            .acquire("blocked")
+            .await
+            .err()
+            .expect("the connecting slot is taken");
+        assert!(
+            err.to_string().contains("pool is full (2 runtimes)"),
+            "{err}"
+        );
+        {
+            let runtimes = connector.runtimes.lock().await;
+            assert_eq!(runtimes.len(), 2);
+            assert_eq!(runtimes[0].shutdowns.load(Ordering::SeqCst), 1);
+            assert_eq!(runtimes[1].shutdowns.load(Ordering::SeqCst), 0);
+        }
+
+        connector.release(1);
+        let slow = connecting.await.expect("task").expect("connect completes");
+        assert!(pool.contains("slow").await);
+        assert_eq!(pool.len().await, 2);
+        let _ = slow;
+        {
+            let runtimes = connector.runtimes.lock().await;
+            assert_eq!(runtimes.len(), 3);
+            assert_eq!(runtimes[2].shutdowns.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn set_max_never_cancels_inflight_connections_even_when_over_limit() {
+        let connector = Arc::new(GatedConnector::new("s"));
+        let pool = gated_pool(connector.clone(), 2);
+        let first = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire("s1").await })
+        };
+        connector.wait_entered().await;
+        let second = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire("s2").await })
+        };
+        connector.wait_entered().await;
+
+        // Both in-flight connections survive a shrink even though the pool is
+        // then over its new ceiling: cancelling either would fail a live user.
+        assert_eq!(pool.set_max(1).await, 0);
+        assert_eq!(pool.max().await, 1);
+        assert!(pool.is_empty().await);
+        let err = pool
+            .acquire("s3")
+            .await
+            .err()
+            .expect("pool must refuse while over the ceiling");
+        assert!(
+            err.to_string().contains("pool is full (1 runtimes)"),
+            "{err}"
+        );
+
+        connector.release(2);
+        let first = first.await.expect("task").expect("first connects");
+        let second = second.await.expect("task").expect("second connects");
+        assert_eq!(pool.len().await, 2);
+        assert!(pool.contains("s1").await);
+        assert!(pool.contains("s2").await);
+        assert_eq!(
+            connector.runtimes.lock().await[0]
+                .shutdowns
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        // Both connections are idle now: a later refresh trims one runtime
+        // down to the new ceiling without touching the other.
+        let _ = (first, second);
+        assert_eq!(pool.set_max(1).await, 1);
+        assert_eq!(pool.len().await, 1);
+        let shutdowns: Vec<usize> = connector
+            .runtimes
+            .lock()
+            .await
+            .iter()
+            .map(|runtime| runtime.shutdowns.load(Ordering::SeqCst))
+            .collect();
+        assert_eq!(shutdowns.iter().filter(|count| **count == 1).count(), 1);
+        assert_eq!(shutdowns.iter().filter(|count| **count == 0).count(), 1);
+    }
 }

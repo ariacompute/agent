@@ -23,6 +23,11 @@ path = "e2e_http.rs"
 name = "e2e_compose"
 path = "e2e_compose.rs"
 
+# Dynamic dsh pool sizing through the real HTTP router and DshPool.
+[[test]]
+name = "e2e_dsh_pool"
+path = "e2e_dsh_pool.rs"
+
 # Document/code drift guards (requirements §1/§6, docs/coverage.md).
 [[test]]
 name = "conventions"
@@ -35,6 +40,8 @@ aria-agent-core.workspace = true
 aria-agent-orchestrator.workspace = true
 aria-agent-browser.workspace = true
 aria-agent-cloud = { path = "../crates/aria-agent-cloud" }
+aria-agent-dsh = { path = "../crates/aria-agent-dsh" }
+tempfile = "3"
 uuid.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

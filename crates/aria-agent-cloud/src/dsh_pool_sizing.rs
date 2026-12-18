@@ -865,7 +865,7 @@ mod tests {
     use aria_agent_dsh::{DshConfig, HarnessRuntime, RuntimeConnector, ServerRequestHandler};
     use serde_json::{json, Value};
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
     fn paths() -> LoadPaths {
@@ -1548,5 +1548,583 @@ mod tests {
                 memory: Some(1.0),
             }
         }
+    }
+
+    struct CountingSampler {
+        calls: AtomicUsize,
+        sample: Mutex<LoadSample>,
+    }
+
+    impl CountingSampler {
+        fn new(sample: LoadSample) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                sample: Mutex::new(sample),
+            }
+        }
+
+        fn set(&self, sample: LoadSample) {
+            *self.sample.lock().unwrap() = sample;
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LoadSampler for CountingSampler {
+        async fn sample(&self) -> LoadSample {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.sample.lock().unwrap()
+        }
+    }
+
+    #[test]
+    fn blank_values_use_defaults_and_boolean_aliases_parse() {
+        let p = paths();
+        write(&p.online_cpus, "0-1\n");
+        write(&p.meminfo, &meminfo(1024 * 1024, 1024 * 1024));
+        let blank = [
+            ("DSH_POOL_MIN", " "),
+            ("DSH_POOL_RUNTIME_CPU", ""),
+            ("DSH_POOL_RUNTIME_MEMORY", "   "),
+            ("DSH_POOL_DYNAMIC", ""),
+            ("DSH_POOL_SAMPLE_INTERVAL_SEC", " "),
+            ("DSH_POOL_CPU_LOAD_LOW", ""),
+            ("DSH_POOL_CPU_LOAD_HIGH", " "),
+            ("DSH_POOL_MEMORY_LOW", ""),
+            ("DSH_POOL_MEMORY_HIGH", " "),
+            ("DSH_POOL_LOAD_SCOPE", ""),
+        ];
+        let (cfg, _) = config_from(&blank, p.clone()).unwrap();
+        assert_eq!(cfg.min, 1);
+        assert_eq!(cfg.max, 2);
+        assert!(cfg.dynamic);
+        assert_eq!(cfg.sample_interval, DEFAULT_SAMPLE_INTERVAL);
+        assert_eq!(cfg.cpu_low, DEFAULT_CPU_LOW);
+        assert_eq!(cfg.cpu_high, DEFAULT_CPU_HIGH);
+        assert_eq!(cfg.memory_low, DEFAULT_MEMORY_LOW);
+        assert_eq!(cfg.memory_high, DEFAULT_MEMORY_HIGH);
+        assert_eq!(cfg.load_scope, DshPoolLoadScope::Host);
+
+        for (raw, expected) in [
+            ("0", false),
+            ("false", false),
+            ("NO", false),
+            ("off", false),
+            ("1", true),
+            ("TRUE", true),
+            ("yes", true),
+            ("On", true),
+        ] {
+            let (cfg, _) = config_from(&[("DSH_POOL_DYNAMIC", raw)], p.clone()).unwrap();
+            assert_eq!(cfg.dynamic, expected, "{raw}");
+        }
+
+        let (cfg, _) = config_from(
+            &[
+                ("DSH_POOL_LOAD_SCOPE", " Container "),
+                ("DSH_POOL_SAMPLE_INTERVAL_SEC", "7"),
+                ("DSH_POOL_RUNTIME_CPU", "0.5"),
+                ("DSH_POOL_RUNTIME_MEMORY", "1g"),
+                ("DSH_POOL_CPU_LOAD_LOW", "0"),
+                ("DSH_POOL_CPU_LOAD_HIGH", "2"),
+                ("DSH_POOL_MEMORY_LOW", "0.1"),
+                ("DSH_POOL_MEMORY_HIGH", "1.0"),
+            ],
+            p,
+        )
+        .unwrap();
+        assert_eq!(cfg.load_scope, DshPoolLoadScope::Container);
+        assert_eq!(cfg.sample_interval, Duration::from_secs(7));
+        assert_eq!(cfg.cpu_low, 0.0);
+        assert_eq!(cfg.cpu_high, 2.0);
+        assert_eq!(cfg.memory_low, 0.1);
+        assert_eq!(cfg.memory_high, 1.0);
+    }
+
+    #[test]
+    fn validation_rejects_bad_bounds_and_thresholds() {
+        fn assert_bad(change: impl FnOnce(&mut DshPoolSizingConfig)) {
+            let mut cfg = policy_config(true);
+            change(&mut cfg);
+            assert!(cfg.validate().is_err(), "{cfg:?}");
+        }
+        assert!(policy_config(true).validate().is_ok());
+        assert_bad(|c| c.min = 0);
+        assert_bad(|c| c.max = 0);
+        assert_bad(|c| {
+            c.min = 9;
+            c.max = 8;
+        });
+        assert_bad(|c| c.sample_interval = Duration::ZERO);
+        assert_bad(|c| c.cpu_low = -0.1);
+        assert_bad(|c| c.cpu_high = c.cpu_low);
+        assert_bad(|c| c.cpu_low = f64::NAN);
+        assert_bad(|c| c.cpu_high = f64::INFINITY);
+        assert_bad(|c| c.memory_low = 0.0);
+        assert_bad(|c| c.memory_low = c.memory_high);
+        assert_bad(|c| c.memory_high = 1.1);
+        assert_bad(|c| c.memory_low = f64::NAN);
+        assert_bad(|c| c.memory_high = f64::INFINITY);
+
+        let mut edge = policy_config(true);
+        edge.cpu_low = 0.0;
+        edge.cpu_high = 1.0;
+        edge.memory_low = 0.0001;
+        edge.memory_high = 1.0;
+        assert!(edge.validate().is_ok());
+    }
+
+    #[test]
+    fn additional_invalid_configuration_is_rejected() {
+        let p = paths();
+        write(&p.online_cpus, "0-7\n");
+        write(&p.meminfo, &meminfo(8 * 1024 * 1024, 8 * 1024 * 1024));
+        for (pairs, needle) in [
+            (
+                vec![("DSH_POOL_RUNTIME_MEMORY", "0")],
+                "DSH_POOL_RUNTIME_MEMORY",
+            ),
+            (
+                vec![("DSH_POOL_CPU_LOAD_LOW", "-0.1")],
+                "CPU load thresholds",
+            ),
+            (
+                vec![("DSH_POOL_CPU_LOAD_HIGH", "nan")],
+                "DSH_POOL_CPU_LOAD_HIGH",
+            ),
+            (vec![("DSH_POOL_MEMORY_LOW", "nan")], "DSH_POOL_MEMORY_LOW"),
+            (
+                vec![("DSH_POOL_MEMORY_HIGH", "inf")],
+                "DSH_POOL_MEMORY_HIGH",
+            ),
+            (vec![("DSH_POOL_MEMORY_LOW", "0.95")], "memory thresholds"),
+            (
+                vec![("DSH_POOL_SAMPLE_INTERVAL_SEC", "abc")],
+                "DSH_POOL_SAMPLE_INTERVAL_SEC",
+            ),
+        ] {
+            let err = config_from(&pairs, p.clone()).unwrap_err();
+            assert!(err.contains(needle), "{pairs:?}: {err}");
+        }
+
+        // An unparsable explicit ceiling falls back to derivation, never fails.
+        let (cfg, _) = config_from(&[("DSH_POOL_MAX", "-1")], p).unwrap();
+        assert_eq!(cfg.max, 8);
+        assert!(matches!(cfg.max_source, DshPoolMaxSource::Derived { .. }));
+    }
+
+    #[tokio::test]
+    async fn apply_once_resizes_every_tenant_pool_and_reports_totals() {
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let pool_a = test_pool(4, shutdowns.clone());
+        for session in ["a1", "a2", "a3", "a4"] {
+            pool_a.acquire(session).await.unwrap();
+        }
+        let pool_b = test_pool(4, shutdowns.clone());
+        for session in ["b1", "b2"] {
+            pool_b.acquire(session).await.unwrap();
+        }
+        let registry: DshPoolRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        {
+            let mut guard = registry.lock().unwrap();
+            guard.insert("tenant-a".to_string(), pool_a.clone());
+            guard.insert("tenant-b".to_string(), pool_b.clone());
+        }
+        let sampler = Arc::new(FixedSampler::new(LoadSample {
+            cpu: Some(1.0),
+            memory: None,
+        }));
+        let sizing = DshPoolSizing::new(
+            registry,
+            DshPoolSizingConfig {
+                max: 4,
+                min: 1,
+                ..policy_config(true)
+            },
+            sampler.clone(),
+        );
+        assert_eq!(sizing.config().max, 4);
+        assert_eq!(sizing.current_limit(), 4);
+
+        let report = sizing.apply_once().await.unwrap();
+        assert_eq!(
+            report,
+            SizingReport {
+                target: 1,
+                previous: 4,
+                reclaimed: 4
+            }
+        );
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 4);
+        assert_eq!(pool_a.max().await, 1);
+        assert_eq!(pool_b.max().await, 1);
+        assert_eq!(pool_a.len().await, 1);
+        assert_eq!(pool_b.len().await, 1);
+        assert_eq!(sizing.current_limit(), 1);
+
+        // Same target again: still a report, but nothing further is reclaimed.
+        let report = sizing.apply_once().await.unwrap();
+        assert_eq!(
+            report,
+            SizingReport {
+                target: 1,
+                previous: 1,
+                reclaimed: 0
+            }
+        );
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 4);
+
+        sampler.set(LoadSample {
+            cpu: Some(0.0),
+            memory: Some(0.0),
+        });
+        let report = sizing.apply_once().await.unwrap();
+        assert_eq!(
+            report,
+            SizingReport {
+                target: 4,
+                previous: 1,
+                reclaimed: 0
+            }
+        );
+        assert_eq!(pool_a.max().await, 4);
+        assert_eq!(pool_b.max().await, 4);
+        assert!(pool_b.acquire("b3").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn static_mode_keeps_the_ceiling_under_pressure() {
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let pool = test_pool(4, shutdowns);
+        for session in ["s1", "s2", "s3", "s4"] {
+            pool.acquire(session).await.unwrap();
+        }
+        let registry = registry_with(pool.clone());
+        let sizing = DshPoolSizing::new(
+            registry,
+            DshPoolSizingConfig {
+                max: 4,
+                min: 1,
+                dynamic: false,
+                ..policy_config(true)
+            },
+            Arc::new(FixedSampler::new(LoadSample {
+                cpu: Some(1.0),
+                memory: Some(1.0),
+            })),
+        );
+        let report = sizing.apply_once().await.unwrap();
+        assert_eq!(
+            report,
+            SizingReport {
+                target: 4,
+                previous: 4,
+                reclaimed: 0
+            }
+        );
+        assert_eq!(pool.max().await, 4);
+        assert_eq!(pool.len().await, 4);
+        assert_eq!(sizing.current_limit(), 4);
+    }
+
+    #[tokio::test]
+    async fn apply_once_reclaims_over_limit_runtime_after_lease_release() {
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let pool = test_pool(2, shutdowns);
+        let first = pool.acquire_lease("s1").await.unwrap();
+        let second = pool.acquire_lease("s2").await.unwrap();
+        let registry = registry_with(pool.clone());
+        let sizing = DshPoolSizing::new(
+            registry,
+            DshPoolSizingConfig {
+                max: 2,
+                min: 1,
+                ..policy_config(true)
+            },
+            Arc::new(FixedSampler::new(LoadSample {
+                cpu: Some(1.0),
+                memory: None,
+            })),
+        );
+
+        let report = sizing.apply_once().await.unwrap();
+        assert_eq!(
+            report,
+            SizingReport {
+                target: 1,
+                previous: 2,
+                reclaimed: 0
+            }
+        );
+        assert_eq!(pool.len().await, 2);
+        assert_eq!(pool.max().await, 1);
+        let err = pool
+            .acquire("s3")
+            .await
+            .err()
+            .expect("active leases keep the pool over its ceiling");
+        assert!(
+            err.to_string().contains("pool is full (1 runtimes)"),
+            "{err}"
+        );
+
+        drop(first);
+        let report = sizing.apply_once().await.unwrap();
+        assert_eq!(
+            report,
+            SizingReport {
+                target: 1,
+                previous: 1,
+                reclaimed: 1
+            }
+        );
+        assert_eq!(pool.len().await, 1);
+        assert!(!pool.contains("s1").await);
+        assert!(pool.contains("s2").await);
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn run_loop_applies_sampling_refreshes_until_aborted() {
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let pool = test_pool(4, shutdowns);
+        for session in ["s1", "s2", "s3", "s4"] {
+            pool.acquire(session).await.unwrap();
+        }
+        let registry = registry_with(pool.clone());
+        let sampler = Arc::new(CountingSampler::new(LoadSample {
+            cpu: Some(1.0),
+            memory: None,
+        }));
+        let sizing = Arc::new(DshPoolSizing::new(
+            registry,
+            DshPoolSizingConfig {
+                max: 4,
+                min: 1,
+                sample_interval: Duration::from_millis(5),
+                ..policy_config(true)
+            },
+            sampler.clone(),
+        ));
+        let task = tokio::spawn(sizing.clone().run_loop());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sizing.current_limit() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first refresh shrinks the pool");
+        assert_eq!(pool.len().await, 1);
+        assert_eq!(pool.max().await, 1);
+
+        sampler.set(LoadSample {
+            cpu: Some(0.0),
+            memory: Some(0.0),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sizing.current_limit() != 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("later refresh restores the ceiling");
+        assert_eq!(pool.max().await, 4);
+        assert!(sampler.calls() >= 2);
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[test]
+    fn host_metrics_tolerate_bad_values_and_clamp() {
+        let p = paths();
+        write(&p.online_cpus, "0-3\n");
+        write(&p.loadavg, "2.00 99 99 1/100 42\n");
+        write(&p.meminfo, &meminfo(8 * 1024 * 1024, 16 * 1024 * 1024));
+        let sample = host_sample(&p);
+        assert!((sample.cpu.unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(sample.memory, Some(0.0));
+
+        write(&p.loadavg, "-1.0 0 0\n");
+        write(&p.meminfo, "MemTotal: 8388608 kB\n");
+        let sample = host_sample(&p);
+        assert_eq!(sample.cpu, None);
+        assert_eq!(sample.memory, None);
+
+        write(&p.loadavg, "NaN 0 0\n");
+        write(&p.meminfo, "MemTotal: 1 MB\nMemAvailable: 1 MB\n");
+        assert_eq!(host_sample(&p), LoadSample::default());
+
+        let parsed = parse_meminfo("MemTotal: 1024 B\nMemAvailable: 1 KB\nOther: 9\n");
+        assert_eq!(parsed.total, Some(1024));
+        assert_eq!(parsed.available, Some(1024));
+        let ignored = parse_meminfo("MemTotal: 1 GB\nMemAvailable: 1 kB extra\n");
+        assert_eq!(ignored.total, None);
+        assert_eq!(ignored.available, Some(1024));
+
+        // With neither topology source the CPU count falls back to the process
+        // parallelism, never zero.
+        let p = paths();
+        assert_eq!(
+            host_online_cpus(&p),
+            std::thread::available_parallelism()
+                .map(|value| value.get())
+                .unwrap_or(1)
+                .max(1)
+        );
+
+        // A memory budget larger than host RAM never drops the ceiling below 1.
+        let p = paths();
+        write(&p.online_cpus, "0-1\n");
+        write(&p.meminfo, &meminfo(100, 100));
+        let (cfg, _) = config_from(&[], p).unwrap();
+        assert_eq!(cfg.max, 1);
+        assert_eq!(
+            cfg.max_source,
+            DshPoolMaxSource::Derived {
+                online_cpus: 2,
+                cpu_slots: 2,
+                memory_slots: Some(0),
+            }
+        );
+    }
+
+    #[test]
+    fn container_scope_rejects_unsafe_cgroup_and_falls_back_to_host() {
+        let p = paths();
+        write(&p.online_cpus, "0-3\n");
+        write(&p.loadavg, "2.00 0 0\n");
+        write(&p.meminfo, &meminfo(4 * 1024 * 1024, 3 * 1024 * 1024));
+        for cgroup in [
+            "0::/../../escape\n",
+            "1:name=systemd:/legacy\n",
+            "",
+            "0::/\n1:name=systemd:/legacy\n",
+        ] {
+            write(&p.self_cgroup, cgroup);
+            let sampler = SystemLoadSampler::new(DshPoolLoadScope::Container, p.clone());
+            let sample = futures::executor::block_on(sampler.sample());
+            assert!(
+                (sample.cpu.unwrap() - 0.5).abs() < 1e-9,
+                "cgroup `{cgroup}` should fall back CPU: {sample:?}"
+            );
+            assert!(
+                (sample.memory.unwrap() - 0.25).abs() < 1e-9,
+                "cgroup `{cgroup}` should fall back memory: {sample:?}"
+            );
+        }
+
+        write(&p.self_cgroup, "0::workload.slice/agent.scope\n");
+        assert_eq!(
+            resolve_self_cgroup(&p).unwrap(),
+            p.cgroup_root.join("workload.slice/agent.scope")
+        );
+        write(&p.self_cgroup, "0::\n");
+        assert_eq!(resolve_self_cgroup(&p).unwrap(), p.cgroup_root);
+    }
+
+    #[test]
+    fn container_scope_rejects_malformed_metrics_and_falls_back_per_metric() {
+        let p = paths();
+        write(&p.online_cpus, "0-3\n");
+        write(&p.loadavg, "2.00 0 0\n");
+        write(&p.meminfo, &meminfo(4 * 1024 * 1024, 3 * 1024 * 1024));
+        write(&p.self_cgroup, "0::/\n");
+        let cgroup = &p.cgroup_root;
+        write(&cgroup.join("cpu.max"), "1000 100000\n");
+        write(&cgroup.join("cpu.stat"), "usage_usec 1000\n");
+        write(&cgroup.join("memory.current"), "800\n");
+        write(&cgroup.join("memory.max"), "1000\n");
+        write(&cgroup.join("memory.stat"), "inactive_file 0\n");
+
+        // Invalid CPU files fall back to host CPU while cgroup memory is kept.
+        for (name, body) in [
+            ("cpu.max", "1000\n"),
+            ("cpu.max", "abc 100000\n"),
+            ("cpu.max", "1000 0\n"),
+            ("cpu.max", "0 100000\n"),
+            ("cpu.stat", "other 1\n"),
+            ("cpu.stat", "usage_usec nope\n"),
+        ] {
+            write(&cgroup.join("cpu.max"), "1000 100000\n");
+            write(&cgroup.join("cpu.stat"), "usage_usec 1000\n");
+            write(&cgroup.join(name), body);
+            let sampler = SystemLoadSampler::new(DshPoolLoadScope::Container, p.clone());
+            let sample = futures::executor::block_on(sampler.sample());
+            assert_eq!(sample.cpu, Some(0.5), "{name}={body}");
+            assert_eq!(sample.memory, Some(0.8), "{name}={body}");
+        }
+
+        // Valid CPU files now take effect; invalid memory files fall back only memory.
+        write(&cgroup.join("cpu.max"), "1000 100000\n");
+        write(&cgroup.join("cpu.stat"), "usage_usec 1000\n");
+        for (name, body) in [
+            ("memory.current", "nope\n"),
+            ("memory.max", "max\n"),
+            ("memory.max", "0\n"),
+            ("memory.max", "nope\n"),
+            ("memory.stat", "cache 1\n"),
+            ("memory.stat", "inactive_file nope\n"),
+        ] {
+            write(&cgroup.join("memory.current"), "800\n");
+            write(&cgroup.join("memory.max"), "1000\n");
+            write(&cgroup.join("memory.stat"), "inactive_file 0\n");
+            write(&cgroup.join(name), body);
+            let sampler = SystemLoadSampler::new(DshPoolLoadScope::Container, p.clone());
+            let sample = futures::executor::block_on(sampler.sample());
+            assert_eq!(sample.cpu, None, "first CPU sample establishes baseline");
+            assert_eq!(sample.memory, Some(0.25), "{name}={body}");
+        }
+
+        // `max` quota with no cpuset uses online CPUs for capacity.
+        write(&cgroup.join("cpu.max"), "max 100000\n");
+        write(&cgroup.join("cpu.stat"), "usage_usec 1000\n");
+        write(&cgroup.join("memory.current"), "800\n");
+        write(&cgroup.join("memory.max"), "1000\n");
+        write(&cgroup.join("memory.stat"), "inactive_file 0\n");
+        let _ = std::fs::remove_file(cgroup.join("cpuset.cpus.effective"));
+        let sampler = SystemLoadSampler::new(DshPoolLoadScope::Container, p.clone());
+        let t0 = Instant::now();
+        assert!(futures::executor::block_on(sampler.sample_at(t0))
+            .cpu
+            .is_none());
+        write(&cgroup.join("cpu.stat"), "usage_usec 3001000\n");
+        let sample = futures::executor::block_on(sampler.sample_at(t0 + Duration::from_secs(1)));
+        // 3 CPU-seconds over 1 second on 4 online CPUs = 0.75.
+        assert!((sample.cpu.unwrap() - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn container_working_set_and_utilization_edge_cases() {
+        let p = paths();
+        write(&p.self_cgroup, "0::/\n");
+        let cgroup = &p.cgroup_root;
+        write(&cgroup.join("cpu.max"), "200000 100000\n");
+        write(&cgroup.join("cpu.stat"), "usage_usec 5000000\n");
+        let sampler = SystemLoadSampler::new(DshPoolLoadScope::Container, p.clone());
+        let t0 = Instant::now();
+        assert!(futures::executor::block_on(sampler.sample_at(t0))
+            .cpu
+            .is_none());
+        // Same instant: no elapsed time means no measurable CPU ratio yet.
+        assert!(futures::executor::block_on(sampler.sample_at(t0))
+            .cpu
+            .is_none());
+        // Non-increasing counter yields zero utilization, not an error.
+        write(&cgroup.join("cpu.stat"), "usage_usec 4000000\n");
+        let sample = futures::executor::block_on(sampler.sample_at(t0 + Duration::from_secs(1)));
+        assert_eq!(sample.cpu, Some(0.0));
+
+        // Working set saturates at zero when inactive file exceeds current.
+        write(&cgroup.join("memory.current"), "100\n");
+        write(&cgroup.join("memory.max"), "1000\n");
+        write(&cgroup.join("memory.stat"), "inactive_file 500\n");
+        assert_eq!(container_memory_ratio(cgroup).unwrap(), 0.0);
+        // Over-limit current use clamps to 1.0 rather than exceeding the ratio.
+        write(&cgroup.join("memory.current"), "2000\n");
+        write(&cgroup.join("memory.stat"), "inactive_file 0\n");
+        assert_eq!(container_memory_ratio(cgroup).unwrap(), 1.0);
     }
 }

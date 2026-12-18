@@ -226,3 +226,71 @@ async fn the_pool_starts_and_reuses_a_real_runtime() {
     assert_eq!(pool.sweep().await, 1);
     assert!(pool.is_empty().await);
 }
+
+async fn finish_real_turn(runtime: &dyn HarnessRuntime, session: &str, input: &str) {
+    let mut rx = runtime.prompt(session, input).await.expect("prompt queued");
+    let mut methods = Vec::new();
+    for _ in 0..3 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("turn frame arrives")
+            .expect("stream stays open");
+        methods.push(frame["method"].as_str().unwrap_or_default().to_string());
+    }
+    assert_eq!(methods, vec!["turn/start", "assistant/message", "turn/end"]);
+}
+
+#[tokio::test]
+async fn a_real_pool_dynamically_reclaims_idle_processes_and_keeps_active_turns() {
+    let _serial = FIXTURE_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = fake_runtime(dir.path());
+    let cfg = DshConfig::for_session(dir.path(), "seed", "fake-model")
+        .with_bin(bin.to_string_lossy().to_string());
+    let pool = aria_agent_dsh::DshPool::new(cfg, 3, Duration::from_secs(60), no_bridge());
+
+    let active = pool.acquire_lease("active").await.expect("active runtime");
+    finish_real_turn(&**active, "active", "before shrink").await;
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    pool.acquire("idle-old").await.expect("runtime");
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    pool.acquire("idle-new").await.expect("runtime");
+
+    // The active lease is oldest but must survive; the LRU idle process is
+    // reclaimed and shut down.
+    assert_eq!(pool.set_max(2).await, 1);
+    assert_eq!(pool.max().await, 2);
+    assert!(pool.contains("active").await);
+    assert!(!pool.contains("idle-old").await);
+    assert!(pool.contains("idle-new").await);
+    finish_real_turn(&**active, "active", "still alive").await;
+
+    // Shrinking again reclaims the remaining idle process while the active
+    // turn keeps running.
+    assert_eq!(pool.set_max(1).await, 1);
+    assert!(pool.contains("active").await);
+    assert!(!pool.contains("idle-new").await);
+    let err = pool
+        .acquire("refused")
+        .await
+        .err()
+        .expect("pool is at its ceiling");
+    assert!(
+        err.to_string().contains("pool is full (1 runtimes)"),
+        "{err}"
+    );
+    finish_real_turn(&**active, "active", "alive at ceiling").await;
+
+    // Widening takes effect without restarting the pool: a new real process
+    // starts and answers.
+    assert_eq!(pool.set_max(2).await, 0);
+    let fresh = pool.acquire("fresh").await.expect("fresh runtime");
+    assert_eq!(pool.len().await, 2);
+    finish_real_turn(fresh.as_ref(), "fresh", "new process").await;
+
+    drop(active);
+    drop(fresh);
+    assert!(pool.evict("active").await);
+    assert!(pool.evict("fresh").await);
+    assert!(pool.is_empty().await);
+}
