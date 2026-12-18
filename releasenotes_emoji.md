@@ -21,7 +21,9 @@ Rust / Swift / Kotlin SDK 都是薄 HTTP 客户端，不在端侧内嵌运行时
   装配不一致即启动失败，不静默降级。
 - 🐋 **默认 turn runtime**：`aria-agent-dsh` 通过 stdio JSON-RPC 驱动 `dsh --profile sdk`；
   默认 `DSH_SANDBOX=1`，会话跑在 `docker build --target sandbox` 构建的容器里，工作区
-  落在命名卷。进程内 Rust 循环保留为 `AGENT_HARNESS=native` 显式回退。
+  落在命名卷。进程内 Rust 循环保留为 `AGENT_HARNESS=native` 显式回退。运行时池默认按
+  CPU / 内存压力在 `DSH_POOL_MIN` 与宿主推导上限之间动态伸缩；带所有权标签的容器与卷由
+  管理员回收端点清理空闲会话及死亡 owner 的遗留资源。
 - ☁️ **云端**：`aria-agent-cloud` 是 axum 服务，提供 `/v1/agents*`、`/v1/governance/*`、
   `/v1/rsi/*` 与 SSE；Postgres + pgvector 同时保存元数据和上下文，`vector` 扩展缺失即
   启动失败。
@@ -45,13 +47,13 @@ Rust / Swift / Kotlin SDK 都是薄 HTTP 客户端，不在端侧内嵌运行时
 |------|------|
 | `aria-agent-core` | Agent 外壳、接缝定义、会话事件流、工具管线 |
 | `aria-agent-plugin` | manifest、拓扑排序与冻结快照 |
-| `aria-agent-dsh` | stdio JSON-RPC 运行时池、审批桥接、事件映射 |
+| `aria-agent-dsh` | stdio JSON-RPC 运行时池（动态伸缩与空闲/租约回收）、审批桥接、事件映射 |
 | `aria-agent-tools` | fs / shell / jobs / terminal / skills / web / ask / plan / todo / memo |
 | `aria-agent-sandbox` / `aria-agent-browser` | Docker（默认）/ Kata / Cube / Browser 沙箱，四引擎浏览器目录 |
 | `aria-agent-governance` | 出站判定、凭据替换、审计、计量、输出投影、空闲检测 |
 | `aria-agent-orchestrator` | 子智能体、团队 DAG、定时任务 |
 | `aria-agent-rsi` | 账本诊断、确定性提案、重放评分、版本手册与技能晋升 |
-| `aria-agent-cloud` | OpenAI beta Agents API、A2A（含 agenthub MCP 桥）、Postgres + pgvector、SSE |
+| `aria-agent-cloud` | OpenAI beta Agents API、A2A（含 agenthub MCP 桥）、Postgres + pgvector、沙箱回收与心跳、SSE |
 | SDK / bindings | JS、Python、Rust、Swift、Kotlin 的薄云端客户端 |
 
 ## ✨ 核心特性
@@ -59,6 +61,17 @@ Rust / Swift / Kotlin SDK 都是薄 HTTP 客户端，不在端侧内嵌运行时
 - 🐋 **会话级容器隔离**：harness 容器带 CPU / 内存 / PID 预算，加入受治理的出网网络；
   镜像缺失、工作区准备失败、技能上传被拒或 attach 失败都中止启动 / 销毁容器，不静默
   退回宿主进程。
+- 📈 **dsh 运行时池随负载伸缩**：`DSH_POOL_MAX` 是每租户硬上限，未设置时启动按宿主在线
+  CPU 与总内存推导，`DSH_POOL_MIN` 是下限。`DSH_POOL_DYNAMIC=1`（默认）按
+  `DSH_POOL_SAMPLE_INTERVAL_SEC` 采样 CPU 与内存压力，并在下限与上限之间调整生效上限；
+  缩容按 LRU 回收空闲运行时，保留活跃 lease 与在途连接，扩容无需重启。默认
+  `DSH_POOL_LOAD_SCOPE=host` 同时覆盖宿主与 Compose（沙箱是 agent 容器 cgroup 之外的
+  兄弟容器），`container` 是显式 opt-in。
+- ♻️ **dsh 沙箱可回收**：沙箱容器与预创建命名卷带 `aria.dsh.*` 标签；agenthub 定时调用
+  管理员端点 `POST /v1/admin/dsh-sandboxes/reclaim`，本进程先回收空闲池化会话，再通过
+  共享 Postgres `dsh_sandbox_instances` 心跳与 advisory lock 判断 owner 是否存活，在
+  超过 `DSH_RECLAIM_GRACE_SEC` 宽限期后清理死亡或重启 owner 的带标签容器与卷。未带标签的
+  遗留资源与 bind 模式的宿主目录从不删除。
 - 🧩 **能力可替换**：每个 seam 都有显式 provider；`SeamKey::ALL` 是权威清单，改动需同步
   `requirements.md §1` 和约定测试。
 - 🛡️ **受控执行**：每次出站都经过「判定 → `${credential}` 替换 → 审计」；支持 `network`
@@ -109,6 +122,11 @@ A2A_PUBLIC_URL=http://localhost:3000
 ARIA_WEB_SEARCH_URL="https://search.scaff.dev/api/search?q={query}&num={limit}"
 DSH_THINKING_FILTER_BIND=0.0.0.0:8787
 DSH_THINKING_FILTER_URL=http://172.17.0.1:8787
+DSH_POOL_DYNAMIC=1
+DSH_POOL_LOAD_SCOPE=host
+DSH_RECLAIM_HEARTBEAT_SEC=15
+DSH_RECLAIM_STALE_SEC=90
+DSH_RECLAIM_GRACE_SEC=60
 DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 ```
 
@@ -126,12 +144,19 @@ DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
   `/v1/agents/{id}/a2a` 不受影响。
 - `ARIA_WEB_SEARCH_URL` 使用公网免密钥的 Scaff Search，因此 `web_fetch` 与 `web_search`
   都可用；留空则只保留 `web_fetch`。该端点仍要过公网闸门与出网策略，且不走代理。
+- `DSH_POOL_MAX` 未设置时启动按宿主在线 CPU 与总内存推导硬上限，所以容器配额低于宿主时
+  应显式设置；需要固定上限时再设 `DSH_POOL_DYNAMIC=0`。沙箱回收依赖 Postgres 迁移
+  `dsh_sandbox_instances` 与心跳，入口是 agenthub 调用的管理员端点
+  `POST /v1/admin/dsh-sandboxes/reclaim`；`DSH_RECLAIM_STALE_SEC` 必须至少是
+  `DSH_RECLAIM_HEARTBEAT_SEC` 的两倍。
 - 对外暴露服务前，把 `AGENT_CLOUD_API_KEY` 与 `POSTGRES_PASSWORD` 两个占位值换成真实值。
 
 ### 2. compose 已带的挂载与端口
 
 - `~/.ariacompute/skills:/app/.aria/skills`：RSI 晋升的技能落在宿主，容器 / 镜像重建后仍在。
 - `credentials:/app/.aria/credentials`：命名卷承载加密凭据库。
+- `aria-dsh-<tenant>-<session>` 命名卷：按会话预创建并带标签，容器驱逐后复用；空闲或
+  owner 失效且超过宽限期后由回收流程删除。bind 模式的宿主目录不受回收影响。
 - `${THINKING_FILTER_PORT:-8787}:8787`：把思考过滤器暴露给容器可达地址。端口必须与
   `DSH_THINKING_FILTER_URL` 里的一致（同一台机器上跑第二个栈时改它），否则沙箱经宿主
   访问不到过滤器。
@@ -178,9 +203,13 @@ docker compose exec -T cloud rm -f /app/.aria/skills/.probe
 just e2e-compose  # 用 .env.example 渲染整套栈；ARIA_E2E_COMPOSE=1 时真实启动
 ```
 
-### 5. 两个容易踩的点
+### 5. 几个容易踩的点
 
 - 🧭 `GET /v1/governance/egress-policy` 在没有存储行时返回 revision 1 的虚拟 `deny_all`；
   这不是 env 失效，此时 agent 组装实际使用 `AGENT_EGRESS_MODE=denylist`。可用
   `select count(*) from egress_policies` 返回 `0` 确认。
 - 🔄 改完 `.env` 后需要重建 / 重启容器才会生效；只改文件不会改变正在运行的进程。
+- 📉 `DSH_POOL_MAX` 未设置时按**宿主**在线 CPU 与总内存推导，容器配额低于宿主时不会
+  自动缩小该上限，应显式设置 `DSH_POOL_MAX`（需要固定静态上限时同时设
+  `DSH_POOL_DYNAMIC=0`）。回收只在沙箱 dsh 启用时生效，依赖 `dsh_sandbox_instances`
+  迁移与 Postgres 心跳；`DSH_RECLAIM_STALE_SEC` 不足心跳两倍会直接启动失败。

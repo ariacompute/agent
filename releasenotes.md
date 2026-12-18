@@ -1,5 +1,96 @@
 # Release notes
 
+## dsh pools stretch with host load and reclaim idle sandboxes and orphaned volumes
+
+v1.20.0 makes dsh runtime pools elastic and gives sandbox sessions a bounded
+lifecycle: each tenant pool follows CPU and memory pressure between
+`DSH_POOL_MIN` and a hard `DSH_POOL_MAX` derived from host capacity when unset,
+and labelled containers plus pre-created named volumes are reclaimed on demand
+through the admin-only `POST /v1/admin/dsh-sandboxes/reclaim` route that
+agenthub schedules on every agent instance. Shrinking preserves active leases
+and in-flight connections; reclaim cleans idle sessions and leftovers from dead
+or restarted owners while leaving unlabelled legacy resources and bind-mode host
+directories untouched. Unit tests, real-process stdio E2E and a loopback HTTP
+E2E cover the sizing lifecycle, and the Kata/Cube delegation tests no longer
+depend on a host Docker daemon.
+
+### Highlights
+
+- **The hard ceiling follows the host when unset** — `DSH_POOL_MAX` remains the
+  per-tenant hard ceiling. When unset, boot derives it from host online CPUs and
+  total memory:
+  `max(1, min(floor(online_cpus / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`
+  (defaults `1.0` CPU / `512m` per runtime). An explicit positive integer
+  overrides it; `0` clamps to `1`, and a non-integer warns and falls back to
+  derivation. The derivation uses host resources, not a container quota, so set
+  `DSH_POOL_MAX` explicitly when the quota is much lower than the host.
+  `DSH_POOL_MIN` must be at least `1` and no greater than the effective ceiling;
+  invalid minimum, threshold or sampling-interval settings fail boot.
+- **Pools adjust under load without dropping turns** — dynamic sizing is on by
+  default (`DSH_POOL_DYNAMIC=0` keeps the static ceiling and starts no sampler).
+  Every `DSH_POOL_SAMPLE_INTERVAL_SEC` (default `10`) it samples CPU and memory
+  and maps pressure between the low/high thresholds
+  (`DSH_POOL_CPU_LOAD_LOW/HIGH`, default `0.50/1.00`;
+  `DSH_POOL_MEMORY_LOW/HIGH`, default `0.70/0.90`) to a target limit between
+  `DSH_POOL_MIN` and the ceiling, using the larger of the two pressures.
+  Shrinking updates the pool under its state lock and LRU-reclaims only idle
+  runtimes: an active lease or in-flight connection is never cancelled, and
+  leases over the new limit finish normally before a later pass trims them.
+  Widening applies immediately without a restart, and new sessions are rejected
+  as pool-full while the limit is reached.
+- **Host-wide sampling is the default, including Compose** —
+  `DSH_POOL_LOAD_SCOPE=host` samples host load average per online CPU and host
+  memory. Under Compose, dsh sandbox containers are sibling containers outside
+  the agent-cloud service's cgroup, so sampling that cgroup would miss the
+  pressure they create. `container` is an explicit opt-in that samples only the
+  process's own cgroup, falling back per metric when a cgroup file is absent.
+- **Labelled sandbox lifecycle and admin reclaim** — containers carry ownership
+  labels (`aria.dsh.managed`, `aria.dsh.owner`, `aria.dsh.volume_name`,
+  `aria.dsh.created_at`, plus tenant/session ids) and session volumes are
+  pre-created with matching managed/tenant/session labels. `POST
+  /v1/admin/dsh-sandboxes/reclaim` requires an admin principal (`403` otherwise)
+  and answers unavailable when reclaim is not configured (for example with
+  sandboxed dsh disabled). It first reclaims idle pooled sessions in the local
+  process, then scans labelled containers and volumes: a container is removed
+  only with complete ownership labels, past the creation grace window, and
+  when its owner is no longer live (locally checked by lease state, remotely by
+  the shared heartbeat). A volume is kept whenever any kept or failed container
+  still   references it, and is otherwise removed only past the grace window, with a
+  locally known session required to be idle. Unlabelled legacy `aria-dsh-*`
+  resources and bind-mode host directories are never touched.
+- **Ownership heartbeats share Postgres** — migration 0012 adds
+  `dsh_sandbox_instances`; every agent process renews its row every
+  `DSH_RECLAIM_HEARTBEAT_SEC` (default `15`) and refuses new sessions once its
+  heartbeat has been stale past `DSH_RECLAIM_STALE_SEC` (default `90`),
+  resuming automatically on recovery. `DSH_RECLAIM_STALE_SEC` must be at least
+  twice `DSH_RECLAIM_HEARTBEAT_SEC` and
+  `DSH_RECLAIM_GRACE_SEC` (default `60`) protects resources created during
+  startup. Orphan scans are serialised by a Postgres advisory lock, prune stale
+  owner rows after a clean scan, and return counts for idle sessions,
+  containers and volumes removed plus failures. Invalid reclaim settings or
+  impossible timing windows fail boot.
+- **The tests cover the real path** — `tests/e2e_dsh_pool.rs` drives a
+  real-process stdio turn and a loopback HTTP E2E with held SSE turns,
+  load-driven shrink/restore and capacity rejection; pool unit tests cover
+  in-flight trimming, active leases over the limit, LRU reclamation and
+  immediate widening. The Kata/Cube delegation tests are pinned to an
+  unreachable daemon socket and a missing CLI so they no longer depend on the
+  host Docker daemon.
+
+### Upgrading
+
+- An unset `DSH_POOL_MAX` now derives a ceiling from host CPU and memory
+  instead of using the old fixed default of 8. If you relied on that default,
+  set `DSH_POOL_MAX=8` explicitly. Dynamic sizing is enabled by default; set
+  `DSH_POOL_DYNAMIC=0` for a fixed ceiling, or set `DSH_POOL_MAX` explicitly
+  when the container quota is lower than what the host derivation produces.
+- Reclaim applies only when sandboxed dsh runs, requires the Postgres
+  migration (run at boot), and is triggered when agenthub calls the admin
+  reclaim route on each agent instance. Keep
+  `DSH_RECLAIM_STALE_SEC >= 2 × DSH_RECLAIM_HEARTBEAT_SEC`, or boot fails.
+  Only labelled resources past the grace window are deleted; unlabelled legacy
+  `aria-dsh-*` resources and bind-mode host directories require manual cleanup.
+
 ## agenthub MCP resources over A2A, and a template that deploys on any engine
 
 v1.18.0 lets an agent invoked through agenthub discover and call agenthub's MCP

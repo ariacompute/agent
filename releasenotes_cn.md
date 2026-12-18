@@ -1,5 +1,67 @@
 # 发布说明
 
+## dsh 运行时池随负载伸缩，并回收空闲沙箱与孤儿卷
+
+v1.20.0 让 dsh 运行时池具备弹性，并给沙箱会话加上有界生命周期：每个租户池现在随 CPU
+与内存压力在 `DSH_POOL_MIN` 与硬上限 `DSH_POOL_MAX` 之间调整，未设置时硬上限按宿主容量
+推导；带标签的容器与预创建的命名卷由仅管理员可调用的
+`POST /v1/admin/dsh-sandboxes/reclaim` 按需回收，由 agenthub 定时在每个 agent 实例上
+触发。缩容保留活跃 lease 与在途连接；回收清理空闲会话以及死亡或重启 owner 的遗留资源，
+同时不碰未带标签的旧资源与 bind 模式的宿主目录。单元测试、真实进程 stdio E2E 与回环
+HTTP E2E 覆盖伸缩与生命周期，Kata/Cube 委托测试也不再依赖宿主 Docker 守护进程。
+
+### 主要变更
+
+- **未显式设置时，硬上限随宿主容量推导** —— `DSH_POOL_MAX` 仍是每租户硬上限。未设置时
+  启动阶段按宿主在线 CPU 与总内存推导：
+  `max(1, min(floor(online_cpus / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`
+  （每 runtime 默认 `1.0` CPU / `512m`）。显式正整数覆盖推导值；`0` 钳制为 `1`，
+  非整数会告警并回退到推导值。推导看的是宿主资源而不是容器配额，所以容器配额远低于宿主
+  时应显式设置 `DSH_POOL_MAX`。`DSH_POOL_MIN` 必须至少为 `1` 且不大于生效上限；非法的
+  下限、阈值或采样间隔会使启动失败。
+- **池随负载调整，不打断正在进行的 turn** —— 动态伸缩默认开启
+  （`DSH_POOL_DYNAMIC=0` 保留静态上限并停止采样）。每个
+  `DSH_POOL_SAMPLE_INTERVAL_SEC`（默认 `10`）采样 CPU 与内存，在低/高阈值之间映射压力
+  （`DSH_POOL_CPU_LOAD_LOW/HIGH` 默认 `0.50/1.00`，`DSH_POOL_MEMORY_LOW/HIGH` 默认
+  `0.70/0.90`），取两者中较大的压力得到 `DSH_POOL_MIN` 与上限之间的目标值。缩容在池的
+  状态锁下更新上限，只按 LRU 回收空闲运行时：活跃 lease 或在途连接绝不会被取消，超过新
+  上限的 lease 会正常结束，等后续轮次再回收。扩容立即生效、无需重启；达到当前上限后新会话
+  返回池满错误。
+- **默认采样宿主整体，Compose 也一样** —— `DSH_POOL_LOAD_SCOPE=host` 采样每在线 CPU 的
+  宿主负载与宿主内存。在 Compose 下，dsh 沙箱容器是 agent-cloud 服务 cgroup 之外的兄弟
+  容器，只采样自身 cgroup 会漏掉它们制造的压力。`container` 是显式 opt-in，只采样本进程
+  自身 cgroup，并在某个 cgroup 文件缺失时按指标单独回退。
+- **带标签的沙箱生命周期与管理员回收** —— 容器带所有权标签（`aria.dsh.managed`、
+  `aria.dsh.owner`、`aria.dsh.volume_name`、`aria.dsh.created_at`，以及租户/会话 id），
+  会话卷预创建时也带对应的 managed/租户/会话标签。`POST
+  /v1/admin/dsh-sandboxes/reclaim` 要求管理员身份（否则 `403`），回收未配置时返回不可用
+  （例如未启用沙箱 dsh）。它先回收本进程内空闲的池化会话，再扫描带标签的容器与卷：只有
+  所有权标签完整、超过创建宽限期且 owner 已不再存活的容器才会被删除（本机按 lease 状态
+  判断，其他实例按共享心跳判断）。只要有保留或删除失败的容器仍引用某个卷，该卷就会保留；
+  其余卷也要等超过宽限期，且本机存在该会话时还要求会话空闲，才会删除。未带标签的遗留
+  `aria-dsh-*` 资源与 bind 模式的宿主目录从不被触碰。
+- **所有权心跳共享在 Postgres** —— 迁移 0012 新增 `dsh_sandbox_instances`；每个 agent
+  进程每隔 `DSH_RECLAIM_HEARTBEAT_SEC`（默认 `15`）续约自己的行，一旦心跳失效超过
+  `DSH_RECLAIM_STALE_SEC`（默认 `90`）就拒绝新会话，心跳恢复后自动重新接受。
+  `DSH_RECLAIM_STALE_SEC` 必须至少为 `DSH_RECLAIM_HEARTBEAT_SEC` 的两倍，
+  `DSH_RECLAIM_GRACE_SEC`（默认 `60`）保护启动期间创建的资源。孤儿扫描由 Postgres
+  advisory lock 串行化，干净扫描后会清理过期 owner 行，并返回回收的空闲会话数、容器数、
+  卷数与失败数。非法的回收配置或不可能满足的时间窗口会使启动失败。
+- **测试覆盖真实路径** —— `tests/e2e_dsh_pool.rs` 用真实进程 stdio turn 与回环 HTTP
+  E2E 覆盖挂起的 SSE turn、负载驱动的缩容/恢复与满容量拒绝；池单元测试覆盖在途连接下的
+  裁剪、超限活跃 lease、LRU 回收与立即扩容。Kata/Cube 委托测试改为指向不可达的守护进程
+  socket 与不存在的 CLI，不再依赖宿主 Docker 守护进程。
+
+### 升级
+
+- 未设置 `DSH_POOL_MAX` 时不再使用过去固定的默认值 8，而是按宿主 CPU 与内存推导上限。
+  如果你依赖过旧默认值，请显式设置 `DSH_POOL_MAX=8`。动态伸缩默认开启；需要固定上限时
+  设置 `DSH_POOL_DYNAMIC=0`；当容器配额低于宿主推导结果时，请显式设置 `DSH_POOL_MAX`。
+- 回收仅在沙箱 dsh 运行时生效，依赖启动时自动执行的 Postgres 迁移，并由 agenthub 在每个
+  agent 实例上调用管理员回收路由触发。请保持
+  `DSH_RECLAIM_STALE_SEC >= 2 × DSH_RECLAIM_HEARTBEAT_SEC`，否则启动失败。只会删除超过
+  宽限期的带标签资源；未带标签的遗留 `aria-dsh-*` 资源与 bind 模式宿主目录需要手动清理。
+
 ## agenthub MCP 资源走 A2A，以及在任何引擎上都照模板部署
 
 v1.18.0 让经 agenthub 调用的 agent 能发现并调用 agenthub 的 MCP 资源，并让独立

@@ -11,7 +11,7 @@ SDKs** for that HTTP API, and (c) **native SDKs for Swift / Kotlin** — all sha
 one `recall → runtime → memorize` shell, whose turns run on **DeepSeek Harness**<br/>
 by default, with pluggable sandboxes.
 
-[English](./README.md) · **简体中文** · [Docs](./docs/architecture.md)
+**English** · [简体中文](./README_cn.md) · [Docs](./docs/architecture.md)
 
 [![][release-shield]][release-link] [![][language-shield]][language-link] [![][license-shield]][license-link] [![][lastcommit-shield]][lastcommit-link]
 <br/>
@@ -73,7 +73,7 @@ where tools execute:
 - 🌐 **Five-language SDKs** — all of them (JS / Python / Rust / Swift / Kotlin) are thin clients over the cloud API; nothing is embedded, so a mobile app only needs network access plus an API key.
 - 🧭 **Pluggable sandbox** — every tool container is capped by `SANDBOX_CPUS` / `SANDBOX_MEMORY` / `SANDBOX_PIDS_LIMIT` and reaches the daemon through `DOCKER_HOST` / `ARIA_DOCKER_SOCKET`.
 - 🛡️ **Governed execution** — every outbound call crosses one boundary that decides, substitutes `${credential}` and records; audit, metering, idle suspension, output projection and checkpoints hang off the same seams, and `AGENT_EGRESS_ENFORCEMENT=network` removes the sandbox's default route instead of trusting `HTTP_PROXY` (`aria-agent-governance`).
-- ♻️ **Recursive self-improvement** — the session event ledger doubles as diagnosis input: `aria-agent-rsi` folds it into named pathologies with evidence, proposes a playbook or skill, scores the proposal by replaying history, parks it for a human gate, and can optionally re-run one real, tool-free model turn whose cost lands in `rsi_reruns`. On by default (`AGENT_RSI_ENABLED=false` drops the ledger and the sweep); a cross-tenant copy is still refused until it carries an adaptation record.
+- ♻️ **Recursive self-improvement** — the session event ledger doubles as diagnosis input: `aria-agent-rsi` folds it into named pathologies with evidence, proposes a playbook or skill, scores the proposal by replaying history, parks it for a human gate (only a promotion makes it a new version), and can optionally re-run one real, tool-free model turn whose cost lands in `rsi_reruns`. On by default (`AGENT_RSI_ENABLED=false` drops the ledger and the sweep); a cross-tenant copy is still refused until it carries an adaptation record.
 
 <div align="right">
 
@@ -259,10 +259,10 @@ cp .env.example .env
 | `DSH_POOL_DYNAMIC` | `1` | Dynamic sizing under the ceiling. Samples host/container CPU + memory and adjusts each tenant pool; `0` keeps the static ceiling and starts no sampler. |
 | `DSH_POOL_LOAD_SCOPE` | `host` | `host` samples host-wide CPU load and memory (default for both host and Docker Compose; Compose dsh sandboxes are sibling containers outside the agent cgroup). `container` is explicit opt-in for this process's own cgroup only. |
 | `DSH_POOL_SAMPLE_INTERVAL_SEC` | `10` | Dynamic sampling interval. |
-| `DSH_POOL_CPU_LOAD_LOW` / `DSH_POOL_CPU_LOAD_HIGH` | `0.50` / `1.00` | CPU pressure thresholds: host load average per online CPU, or cgroup quota utilization in container scope. |
+| `DSH_POOL_CPU_LOAD_LOW` / `DSH_POOL_CPU_LOAD_HIGH` | `0.50` / `1.00` | CPU pressure thresholds: host 1-minute load average per online CPU, or cgroup quota utilization in container scope. |
 | `DSH_POOL_MEMORY_LOW` / `DSH_POOL_MEMORY_HIGH` | `0.70` / `0.90` | Memory pressure thresholds; at or above the high threshold the target shrinks to `DSH_POOL_MIN`, shrinking only LRU-idle runtimes and preserving active leases. |
 | `DSH_IDLE_TTL_SEC` | `900` | Idle window before a pooled runtime is reaped (sessions resume from `DSH_HOME`). |
-| `DSH_THINKING_FILTER` | `enable` | `enable` routes dsh through a proxy that strips Anthropic `redacted_thinking` blocks in both directions (the bundled adapter cannot replay them and fails turn two with `UNSUPPORTED_CONTENT`); `thinking` blocks are preserved. `disable` connects dsh straight to the gateway. Any other value fails at boot. |
+| `DSH_THINKING_FILTER` | `enable` | `enable` routes dsh through a local proxy that strips Anthropic `redacted_thinking` blocks in both directions (the bundled adapter cannot replay them and fails turn two with `UNSUPPORTED_CONTENT`); `thinking` blocks are preserved. `disable` connects dsh straight to the gateway. Any other value fails at boot. |
 | `AGENT_PERMISSION_PRESET` | `workspace_write` | Deployment-wide tool-permission preset (`read_only` \| `workspace_write` \| `danger_full_access`); an unknown value fails boot. dsh composes its own session mode and asks the host before escalating a mutating call to `danger-full-access`, so this is the deployment's answer — only `danger_full_access` grants it, every other preset refuses. Inside the shipped sandbox image that escalation is the only way shell tools run at all: the image has no `bwrap` and Docker's default seccomp forbids the user namespace it needs. The container stays hardened, so this widens what runs *inside* it, never the boundary. |
 | `DSH_PERMISSION_MODE` | `workspace-write` | dsh-scoped alias for `AGENT_PERMISSION_PRESET`, read only when that is unset and `AGENT_HARNESS=dsh`. Host-mode sessions (`DSH_SANDBOX=0`) and the live dsh tests use it directly. |
 | `DSH_SANDBOX` | `1` | Run the harness in a container instead of a host child process (**on by default**, fail-closed). A missing image, an unpreparable workspace or an unattachable harness aborts boot; there is no host fallback. `0` is the explicit, logged escape hatch. |
@@ -786,7 +786,7 @@ their images never carried the engine binary.
 The family is on for every run — `sandbox_provider` does not gate it (see below) —
 and starts on the `chromium` engine. Choose a different engine either at startup
 or **at runtime** — the `browser_use` tool
-tears down the current container and re-pulls the selected image, rolling back
+tears down the current container and brings up the selected image, rolling back
 safely if the image is unavailable (no panic, no dropped connection):
 
 ```json
@@ -1044,9 +1044,9 @@ Methods: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
   object as `ApprovalBroker`/`UserQuestions`; dsh reaches it through the
   `sessionId` that `SessionTag` injects and the `RoutingBridge`.
 - **No sentinel.** Frames carry both `kind` and the legacy `event`; the
-  `final: true` frame ends the stream. Token deltas are broadcast only, so a
-  reconnect gets status, tool spans and the final artifact — `tasks/get` has the
-  full answer.
+  `final: true` frame ends the stream. Token deltas are broadcast only and never
+  persisted, so a reconnect gets status, tool spans and the final artifact —
+  `tasks/get` has the full answer.
 - **Errors travel inside HTTP 200** (a non-2xx would be read as
   `resource_unreachable` by agenthub): `400` only for a broken envelope, `401`
   auth, `403` `insufficient_scope`, card misses `404`. Codes `-32001`…`-32008`
@@ -1066,7 +1066,7 @@ Methods: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
   egress allowlist.
 - **The card is public and honest.** It carries the agent name and the
   `A2A_CARDS_FILE` description/skills, never `instructions`, credentials or
-  sandbox names — and it does not advertise aria's native tool families, because
+  sandbox volume/container names — and it does not advertise aria's native tool families, because
   the default dsh harness runs its own tools inside the container.
 
 ```bash

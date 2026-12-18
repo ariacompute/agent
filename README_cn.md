@@ -271,7 +271,7 @@ cp .env.example .env
 | `DSH_CA_CERT` | _（空）_ | 额外根证书 PEM **bundle** 的路径。它叠加到思考过滤器的 TLS 根（`webpki-roots` 之上），并以 `NODE_EXTRA_CA_CERTS` 传给 `dsh`；沙箱模式下每个会话会把该文件上传到 `<DSH_SANDBOX_ROOT>/ca.pem`。网关由私有 CA 签发时必须设置；文件缺失、为空或没有 PEM 证书时启动即失败（PEM 在启动期解析，两种 `DSH_THINKING_FILTER` 模式一致）。见 `docs/intranet-deployment.md`。 |
 | `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` / `GATEWAY_MODEL` | `https://gateway.ariacompute.com` / `your-api-key`（占位） / `ariacompute/ariamodel` | **两种运行时（`dsh` 与 `native`）共用**的模型网关配置。该值是网关根地址；`native` 追加 `/v1/chat/completions`，`dsh` 追加 `/anthropic/v1/messages`。不再回退 `OPENAI_*`。`dsh` 通过子进程白名单接收这些值。仅 stub/离线可留空。 |
 | `AGENT_CLOUD_API_KEY` | `your-api-key`（占位） | 引导/管理员密钥。设置后作为 Admin principal（以 `Authorization: Bearer <key>` 或 `ApiKey <key>` 携带）；管理员可经 `POST /v1/api-keys` 发放租户密钥。无有效密钥的请求返回 `401`。模板里是占位值，务必替换；留空则为开放模式（`default` 租户）。 |
-| `API_KEY_CACHE_TTL_SEC` | `60` | API key 解析结果的缓存时间（秒）。 |
+| `API_KEY_CACHE_TTL_SEC` | `60` | 已解析 API key 在重新到 Postgres 校验前的缓存时长（秒）。 |
 | `AGENT_RSI_ENABLED` / `AGENT_RSI_AUTO_PROMOTE` | `true` / `false` | 递归自我改进总开关与受控部署用的自动放行闸门。设 `AGENT_RSI_ENABLED=false` 时：不入账、不建 sweep，一轮对话只保留单个持久化 sink。 |
 | `AGENT_RSI_SWEEP_SECS` / `AGENT_RSI_SWEEP_THRESHOLD` / `AGENT_RSI_DOMAIN` | `0` / `3` / `default` | 进程内 sweep 间隔（`0` 表示由外部 cron 调 `POST /v1/rsi/sweep`）、触发一次 sweep 所需的累计不健康轮次、以及进程内定时器 sweep 所用的业务域。 |
 | `AGENT_RSI_SKILLS_DIR` | _(空)_ → `~/.ariacompute/skills` | 唯一的共享技能目录：晋升写入、`FilesystemSkills` 扫描、dsh 工作区链入都用它。留空时先取 `$ARIA_COMPUTE_HOME/skills`，否则取 `$HOME/.ariacompute/skills`。 |
@@ -281,7 +281,7 @@ cp .env.example .env
 | `A2A_CARDS_FILE` | _(空)_ | JSON 文件，覆盖卡的 `description` 与 `skills`（camelCase）。不配置时卡写 `"{name} (A2A agent)"` 并只提供一条中性的 `chat` 技能。文件格式错误会**启动失败**。 |
 | `A2A_PUSH_ALLOW_HOSTS` | _(空)_ → 仅公网目标 | 逗号分隔的 push 目标放行名单，仅用于**非公网**地址：`host`（任意端口）或 `host:port`（IPv6 可写 `::1` 或 `[::1]`）。留空即拒绝 loopback / 私网 / link-local / 云元数据目标，注册时判一次、每次 POST 前再判一次——后一次还会解析域名，指向这些地址的公共域名同样被拒。只有确实要往内网推的部署才填；非空启动会打 warn。 |
 | `AGENTHUB_BASE_URL` | _(空)_ → 桥关闭 | **容器**访问 agenthub 的源站（仓库 compose 用 `http://host.docker.internal:3500`）。留空即完全关闭 MCP 桥。它不是宿主的 `localhost`（那是容器自己），因此 `docker-compose.yml` 用 `extra_hosts` 把该名字映射到宿主网关；纯 Linux Engine 必须要有这条映射。 |
-| `AGENTHUB_API_KEY` / `AGENTHUB_API_KEY_FILE` | _(空)_ | 以 `Authorization: Bearer` 携带的 agenthub 凭据。字面值优先；文件形式每次调用都重读，便于不重启轮换。两种方式下 key 都必须对资源**有授权**：未授权的资源返回 `404`，桥会静默注册不到任何工具。 |
+| `AGENTHUB_API_KEY` / `AGENTHUB_API_KEY_FILE` | _(空)_ | 以 `Authorization: Bearer` 携带的 agenthub 凭据。字面值优先；文件形式每次调用都重读，便于不重启轮换。两种方式下 key 都必须对资源**有授权**：未授权的资源返回 `404`，桥就注册不到任何工具。 |
 | `AGENTHUB_MCP_RESOURCES` / `AGENTHUB_TIMEOUT_MS` | _(空)_ / `30000` | 可选的资源 id 逗号白名单（留空表示跟随 `agenthub.distribution` 绑定），以及 `tools/list` 与 `tools/call` 的单次超时（毫秒）。资源 id 只接受 agenthub 自身的形状——`[A-Za-z0-9._-]`、1–64 字符、且不是 `.` 或 `..`——因为它会被拼进 `tools/list` 的 URL；白名单与消息元数据里不合规的绑定都会告警丢弃。 |
 | `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title", "url", "snippet"}` 的 JSON 数组，或把同样的数组放在顶层 `results` 键下（Scaff 即此格式）。留空则 `web_search` 不可用，`web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。仓库发运的 `.env` 模板把它指向公网免密钥的 Scaff Search（`https://search.scaff.dev/api/search?q={query}&num={limit}`）；实际部署请替换或清空。 |
 | `RUST_LOG` | `info` | Rust 日志级别：`error` \| `warn` \| `info` \| `debug` \| `trace`。 |
@@ -499,7 +499,7 @@ docker compose exec -T cloud rm -f /app/.aria/skills/.probe
 ```
 
 `GET /v1/governance/egress-policy` 在没有存储行时返回 revision 1 的虚拟 `deny_all`，
-这不是 env 失效：此时 agent 组装使用的是 `AGENT_EGRESS_MODE=denylist`。可用
+这是「无存储行」基线，而不是生效的 env 策略：此时 agent 组装使用的是 `AGENT_EGRESS_MODE=denylist`。可用
 `select count(*) from egress_policies` 返回 `0` 来确认。
 
 ### 5. 上下文存储（PostgreSQL + pgvector）
@@ -741,7 +741,7 @@ bind 源路径会在守护进程那台机器上解析；正因如此，会话既
 预检与容器自行解析之间仍可能发生 DNS rebinding，受治理的沙箱网络是第三层。
 
 runner 协议带**版本号**：runner 的每条回答都带 `protocol`，控制面在第一个操作之前先做
-`version` 握手、每条回答再复查一次；无法自证版本（或 Playwright 结果缺 `data.url`）的镜像
+`version` 握手、每条回答再复查一次；无法自证本构建可执行的协议版本（或 Playwright 结果缺 `data.url`）的镜像
 会被**拒绝执行并销毁容器**，而不是静默跳过复查——升级后请按
 `crates/aria-agent-browser/docker/` 重建浏览器镜像（错误信息里也这么写）。容器内的地址规则
 只有一份 `docker/address-rules.json`，由 `tests/runner_rules.rs`（cargo）与
@@ -872,8 +872,8 @@ TurnCompleted / TurnFailed
 这些帧**内部**作为额外字段，严格的 OpenAI 客户端会自动忽略，不会产生私有
 `aria.*` 帧。
 
-推荐使用上面的 SDK 消费该协议 —— 帧解析由 SDK 完成（对应
-`result.final_output` / `result.finalOutput`）：
+受支持的方式是使用上面的某个 SDK 消费该协议 —— 帧解析由 SDK 完成（对应
+`result.finalOutput` / `result.final_output`）：
 
 ```python
 from ariacompute_agent import Agent, Runner
@@ -1205,7 +1205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             api_key: Some(std::env::var("ARIA_AGENT_API_KEY")?),
             beta_header: None,
         }),
-        // cloud | local（aria-memo CLI）| both；单次调用可用 backend 覆盖。
+        // cloud | local（aria-memo CLI）| both；单次调用可用 `backend` 覆盖。
         memory: Some(MemoryConfig {
             backend: Some("both".into()),
             memo_bin: None,
