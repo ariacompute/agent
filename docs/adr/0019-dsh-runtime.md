@@ -126,10 +126,26 @@ the whole process environment. There are no separate `DEEPSEEK_*` or `OPENAI_*`
 deployment variables, and no `GATEWAY_* → OPENAI_*` fallback.
 
 Cloud wiring keeps one `DshPool` per principal; the pool reuses one runtime per
-session (handshake is bounded at 30 s), caps live runtimes
-(`DSH_POOL_MAX`, default 8) and reaps idle ones (`DSH_IDLE_TTL_SEC`, default 900).
-Because session state lives in `DSH_HOME`, an evicted runtime resumes the same
-session on the next prompt.
+session (handshake is bounded at 30 s) and reaps idle ones (`DSH_IDLE_TTL_SEC`,
+default 900). `DSH_POOL_MAX` is a hard ceiling per tenant. When unset at boot it
+is derived from host capacity: online logical CPUs and total host memory divided
+by the per-runtime budgets `DSH_POOL_RUNTIME_CPU` / `DSH_POOL_RUNTIME_MEMORY`
+(defaults 1.0 core / 512 MiB, each slot floored, overall at least 1); an
+explicit positive value overrides it. Dynamic sizing is on by default
+(`DSH_POOL_DYNAMIC=0` disables it): each sample of CPU + memory pressure moves
+the effective pool limit between `DSH_POOL_MIN` and that ceiling. Shrinking
+updates the ceiling under the pool state lock, LRU-evicts only idle runtimes
+(never an active `DshLease` or in-flight connection), and makes new sessions
+enforce the new limit immediately. Because session state lives in `DSH_HOME`,
+an evicted runtime resumes the same session on the next prompt.
+
+Load sampling defaults to `DSH_POOL_LOAD_SCOPE=host` for both a host process and
+a Docker Compose deployment. Under Compose, dsh sandbox containers are sibling
+Docker containers outside the agent-cloud service's cgroup, so sampling that
+cgroup would omit the capacity pressure they create; host `/proc/loadavg` and
+`/proc/meminfo` cover them. `container` is an explicit opt-in for deployments
+where the runtimes and agent share one cgroup, or where the operator wants the
+service's own quota to cap the pool.
 
 ### 6. Tool ownership boundary (must be stated explicitly)
 

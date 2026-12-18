@@ -51,7 +51,10 @@ aria-dsh-<tenant>-<session>  →  /aria/session
 
 The volume is reusable across container eviction on purpose: when the pool evicts
 a runtime, the next `session/prompt` gets a fresh container on the same volume and
-dsh resumes its history. It is not permanent. Containers carry labels
+dsh resumes its history. It is not permanent. Dynamic pool sizing (`DSH_POOL_MAX`
+is the hard ceiling, derived from host CPU + memory slots when unset; effective
+limit moves with load between `DSH_POOL_MIN` and that ceiling) trims idle
+containers in LRU order when shrinking and preserves active leases. Containers carry labels
 (`aria.dsh.managed`, `aria.dsh.owner`, `aria.dsh.volume_name`, `aria.dsh.created_at`
 plus tenant/session ids); volumes are pre-created with `aria.dsh.volume`,
 tenant/session and creation labels (not owner, because a volume can be reused
@@ -134,10 +137,18 @@ timeout, because a container can die without closing a pipe.
 
 ## Consequences
 
-* A dsh session is now a container: `DSH_POOL_MAX` (default 8) means up to 8
-  containers per tenant, each with its own volume. The image is heavier than a
-  shell image, so the harness gets its own budget (`DSH_SANDBOX_CPUS/MEMORY/PIDS`,
-  default 1 CPU / 1 GiB / 512 pids).
+* A dsh session is now a container: `DSH_POOL_MAX` (a hard ceiling, derived from
+  host online CPUs + total memory when unset, explicit override otherwise) bounds
+  containers per tenant, each with its own volume. The effective limit can be
+  lower under host CPU/memory pressure (`DSH_POOL_DYNAMIC`, min `DSH_POOL_MIN`).
+  The image is heavier than a shell image, so the harness gets its own budget
+  (`DSH_SANDBOX_CPUS/MEMORY/PIDS`, default 1 CPU / 1 GiB / 512 pids).
+* **Load scope in Compose:** `DSH_POOL_LOAD_SCOPE=host` is the default. The
+  agent-cloud container's own cgroup does not include Docker-started dsh sandbox
+  siblings, so host `/proc/loadavg` + `/proc/meminfo` are sampled instead;
+  `container` scope is opt-in for deployments where the runtimes share the agent's
+  cgroup. If the agent container's quota is much lower than the host, set
+  `DSH_POOL_MAX` explicitly to align the default ceiling.
 * **Credentials:** `DEEPSEEK_API_KEY` is passed in the container environment, so
   `docker inspect` can see it (it is visible to the harness either way). Moving to
   the `${credential}` placeholder with egress-side substitution is a follow-up and

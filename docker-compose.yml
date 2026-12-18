@@ -97,7 +97,12 @@ services:
       AGENT_HARNESS: ${AGENT_HARNESS:-dsh}
       DSH_BIN: ${DSH_BIN:-/opt/dsh/bin/dsh}
       DSH_HOME_ROOT: ${DSH_HOME_ROOT:-/app/.aria/dsh}
-      DSH_POOL_MAX: ${DSH_POOL_MAX:-8}
+      # DSH_POOL_MAX is intentionally NOT defaulted here. When absent from
+      # .env, boot derives the ceiling from host online CPUs + total memory;
+      # an explicit .env value is passed by env_file above. The other
+      # DSH_POOL_* sizing knobs are optional .env overrides too; their
+      # defaults keep load scope host-wide (Compose dsh sandboxes are
+      # sibling containers outside this service's cgroup).
       DSH_IDLE_TTL_SEC: ${DSH_IDLE_TTL_SEC:-900}
       # `enable` (default) strips Anthropic `redacted_thinking` blocks through a
       # proxy before the dsh adapter can replay them; `disable` connects

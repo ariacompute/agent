@@ -247,7 +247,14 @@ cp .env.example .env
 | `DSH_BIN` | `/opt/dsh/bin/dsh` | 宿主侧运行时可执行文件，仅在 `DSH_SANDBOX=0` 时使用；沙箱模式在容器内执行 `DSH_SANDBOX_BIN`。缺失即给出可操作报错，绝不降级。 |
 | `DSH_PROVIDER` | `deepseek-official` | dsh 内部的 provider 路由。aria 原样透传；未知路由会在 harness 内失败，而不是被改写。 |
 | `DSH_HOME_ROOT` | `/app/.aria/dsh` | 每租户/每会话 `DSH_HOME` 的根目录（未设置时取 `.aria/dsh`）。 |
-| `DSH_POOL_MAX` | `8` | 每租户保留的活跃运行时上限。 |
+| `DSH_POOL_MAX` | 启动时推导 | 每租户 dsh 运行时硬上限。未设置时启动阶段按宿主在线 CPU 与总内存推导：`max(1, min(floor(在线 CPU 数 / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`。显式正整数覆盖推导值（`0` 钳制为 `1`），非法值告警后回退推导。`container` 作用域的容器配额不会自动缩小这个宿主推导值，需要时应显式设置。运行期间该硬上限不变，实际池上限在下限与该上限之间调整。 |
+| `DSH_POOL_MIN` | `1` | 动态下限，必须 `>= 1` 且 `<=` 生效的 `DSH_POOL_MAX`。 |
+| `DSH_POOL_RUNTIME_CPU` / `DSH_POOL_RUNTIME_MEMORY` | `1.0` / `512m` | 仅在 `DSH_POOL_MAX` 未设置时用于推导默认上限的单 runtime 预算，不改变 `DSH_SANDBOX_*` 的实际限额。 |
+| `DSH_POOL_DYNAMIC` | `1` | 在硬上限下动态调整池上限，采样 CPU 与内存并应用到每个租户池；`0` 使用静态上限且不启动采样。 |
+| `DSH_POOL_LOAD_SCOPE` | `host` | `host` 采样宿主整体 CPU 负载与内存（宿主与 Docker Compose 默认；Compose 的 dsh 沙箱是 agent 容器 cgroup 之外的兄弟容器）；`container` 为显式 opt-in，只采样本进程自身 cgroup。 |
+| `DSH_POOL_SAMPLE_INTERVAL_SEC` | `10` | 动态采样间隔。 |
+| `DSH_POOL_CPU_LOAD_LOW` / `DSH_POOL_CPU_LOAD_HIGH` | `0.50` / `1.00` | CPU 压力阈值：host 作用域为每在线 CPU 的 1 分钟 load average，container 作用域为配额核利用率。 |
+| `DSH_POOL_MEMORY_LOW` / `DSH_POOL_MEMORY_HIGH` | `0.70` / `0.90` | 内存压力阈值；达到高压阈值时目标缩至 `DSH_POOL_MIN`，缩容仅按 LRU 回收空闲运行时，保留活跃 lease。 |
 | `DSH_IDLE_TTL_SEC` | `900` | 池化运行时被回收前的空闲窗口（会话可凭 `DSH_HOME` 续用）。 |
 | `DSH_THINKING_FILTER` | `enable` | `enable` 让 dsh 经本地代理访问网关，双向剥离 Anthropic `redacted_thinking` 块（内置 adapter 无法回放该块，第二轮会报 `UNSUPPORTED_CONTENT`），`thinking` 块保留；`disable` 直连网关。其它取值启动即失败。 |
 | `AGENT_PERMISSION_PRESET` | `workspace_write` | 部署级的工具权限预设（`read_only` \| `workspace_write` \| `danger_full_access`），未知取值直接启动失败。dsh 自己决定会话模式，只在把某次写操作升级到 `danger-full-access` 前询问宿主，所以这一项就是部署方的回答：只有 `danger_full_access` 会批准，其它预设一律拒绝。在随附的沙箱镜像里，这次升级是 shell 工具唯一能跑起来的路径：镜像没有 `bwrap`，而 Docker 默认 seccomp 禁止它所需的 user namespace。容器加固不变，所以这里放宽的只是容器**内部**的执行范围，不是容器边界。 |

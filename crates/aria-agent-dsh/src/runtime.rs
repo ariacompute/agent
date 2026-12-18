@@ -583,6 +583,7 @@ struct Entry {
 struct PoolState {
     entries: HashMap<String, Entry>,
     connecting: HashMap<String, Arc<Mutex<()>>>,
+    max: usize,
 }
 
 /// A checked-out runtime that keeps the session marked active until dropped.
@@ -655,7 +656,6 @@ fn tag_session(params: &Value, session: &str) -> Value {
 /// Per-session runtime pool with a hard capacity and an idle reaper.
 pub struct DshPool {
     cfg: DshConfig,
-    max: usize,
     idle_ttl: Duration,
     handler: Arc<dyn ServerRequestHandler>,
     connector: Arc<dyn RuntimeConnector>,
@@ -682,15 +682,16 @@ impl DshPool {
         handler: Arc<dyn ServerRequestHandler>,
         connector: Arc<dyn RuntimeConnector>,
     ) -> Self {
+        let max = max.max(1);
         Self {
             cfg,
-            max: max.max(1),
             idle_ttl,
             handler,
             connector,
             state: Mutex::new(PoolState {
                 entries: HashMap::new(),
                 connecting: HashMap::new(),
+                max,
             }),
             accepting: AtomicBool::new(true),
         }
@@ -703,6 +704,48 @@ impl DshPool {
 
     pub fn is_accepting(&self) -> bool {
         self.accepting.load(Ordering::SeqCst)
+    }
+
+    /// Change the runtime ceiling and trim idle runtimes with LRU order.
+    ///
+    /// Active leases and in-flight connections are never cancelled. If they
+    /// keep the pool above the new ceiling, new acquisitions are still refused
+    /// and a later call can finish trimming once the leases are released.
+    pub async fn set_max(&self, max: usize) -> usize {
+        let mut state = self.state.lock().await;
+        state.max = max.max(1);
+        let mut reclaimed = 0;
+        while state.entries.len() + state.connecting.len() > state.max {
+            let mut candidate: Option<(Instant, String)> = None;
+            for (id, entry) in &state.entries {
+                if entry.active.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                let Ok(last_used) = entry.last_used.lock() else {
+                    continue;
+                };
+                let last_used = *last_used;
+                if candidate
+                    .as_ref()
+                    .is_none_or(|(oldest, _)| last_used < *oldest)
+                {
+                    candidate = Some((last_used, id.clone()));
+                }
+            }
+            let Some((_, id)) = candidate else {
+                break;
+            };
+            if let Some(entry) = state.entries.remove(&id) {
+                let _ = entry.runtime.shutdown().await;
+                reclaimed += 1;
+            }
+        }
+        reclaimed
+    }
+
+    /// Current runtime ceiling (diagnostics / tests).
+    pub async fn max(&self) -> usize {
+        self.state.lock().await.max
     }
 
     async fn acquire_entry(&self, session: &str, leased: bool) -> Result<DshLease, CoreError> {
@@ -735,10 +778,10 @@ impl DshPool {
                     })
                 } else if let Some(gate) = state.connecting.get(session) {
                     Next::Wait(gate.clone())
-                } else if state.entries.len() + state.connecting.len() >= self.max {
+                } else if state.entries.len() + state.connecting.len() >= state.max {
                     return Err(CoreError::Config(format!(
                         "dsh pool is full ({} runtimes); retry shortly",
-                        self.max
+                        state.max
                     )));
                 } else {
                     let gate = Arc::new(Mutex::new(()));
@@ -1600,5 +1643,90 @@ mod tests {
         // The next acquire for the same session is a cold start.
         pool.acquire("s1").await.expect("runtime");
         assert_eq!(connector.runtimes.lock().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn set_max_trims_idle_runtimes_in_lru_order_and_keeps_active_leases() {
+        let connector = Arc::new(SharedRuntimeConnector {
+            runtimes: Mutex::new(Vec::new()),
+        });
+        let pool = DshPool::with_connector(
+            DshConfig::for_session(Path::new("/srv"), "seed", "m"),
+            3,
+            Duration::from_secs(60),
+            no_bridge(),
+            connector.clone(),
+        );
+        let active = pool.acquire_lease("active").await.expect("runtime");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        pool.acquire("idle-old").await.expect("runtime");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        pool.acquire("idle-new").await.expect("runtime");
+
+        // The active lease is the oldest entry, but must survive; LRU skips it
+        // and reclaims the oldest idle runtime instead.
+        assert_eq!(pool.set_max(2).await, 1);
+        assert_eq!(pool.max().await, 2);
+        assert!(pool.contains("active").await);
+        assert!(!pool.contains("idle-old").await);
+        assert!(pool.contains("idle-new").await);
+        {
+            let runtimes = connector.runtimes.lock().await;
+            assert_eq!(runtimes[0].shutdowns.load(Ordering::SeqCst), 0);
+            assert_eq!(runtimes[1].shutdowns.load(Ordering::SeqCst), 1);
+            assert_eq!(runtimes[2].shutdowns.load(Ordering::SeqCst), 0);
+        }
+
+        // Zero is still clamped to one, and the remaining idle runtime is
+        // reclaimed while the active lease is preserved.
+        assert_eq!(pool.set_max(0).await, 1);
+        assert_eq!(pool.max().await, 1);
+        assert!(pool.contains("active").await);
+        assert!(!pool.contains("idle-new").await);
+        drop(active);
+        assert_eq!(pool.len().await, 1);
+    }
+
+    #[tokio::test]
+    async fn set_max_tracks_over_limit_leases_until_they_release() {
+        let connector = Arc::new(SharedRuntimeConnector {
+            runtimes: Mutex::new(Vec::new()),
+        });
+        let pool = DshPool::with_connector(
+            DshConfig::for_session(Path::new("/srv"), "seed", "m"),
+            2,
+            Duration::from_secs(60),
+            no_bridge(),
+            connector,
+        );
+        let first = pool.acquire_lease("s1").await.expect("runtime");
+        let second = pool.acquire_lease("s2").await.expect("runtime");
+
+        // Both are active: the ceiling drops immediately, but nothing is
+        // interrupted and new sessions are refused.
+        assert_eq!(pool.set_max(1).await, 0);
+        assert_eq!(pool.len().await, 2);
+        let err = pool
+            .acquire("s3")
+            .await
+            .err()
+            .expect("pool must enforce the new ceiling");
+        assert!(
+            err.to_string().contains("pool is full (1 runtimes)"),
+            "{err}"
+        );
+
+        // Releasing a lease makes that runtime idle; a later refresh with the
+        // same target trims it.
+        drop(first);
+        assert_eq!(pool.set_max(1).await, 1);
+        assert_eq!(pool.len().await, 1);
+        assert!(pool.contains("s2").await);
+        assert!(!pool.contains("s1").await);
+
+        // Widening takes effect immediately, with no restart.
+        assert_eq!(pool.set_max(2).await, 0);
+        assert!(pool.acquire("s3").await.is_ok());
+        drop(second);
     }
 }

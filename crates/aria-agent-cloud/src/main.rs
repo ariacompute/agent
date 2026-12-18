@@ -382,7 +382,8 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         None
     } else {
         let dsh_root = std::env::var("DSH_HOME_ROOT").unwrap_or_else(|_| ".aria/dsh".into());
-        let pool_max = env_u64("DSH_POOL_MAX", 8) as usize;
+        let pool_sizing = aria_agent_cloud::dsh_pool_sizing::DshPoolSizingConfig::from_env()
+            .map_err(|e| format!("dsh pool sizing configuration: {e}"))?;
         let idle = Duration::from_secs(env_u64("DSH_IDLE_TTL_SEC", 900));
         let bin = std::env::var("DSH_BIN").ok();
         // Intranet / private-CA gateways: one PEM bundle covers both the
@@ -539,6 +540,43 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("thinking filter: {e}"))?
         .or_else(|| gateway_base.clone());
         // One pool per tenant: session homes never cross tenants (AGENTS rule 7).
+        // Pool limits share one system-derived target. The sampler starts only
+        // when dynamic sizing is enabled; a disabled controller still seeds
+        // new pools from the resolved static ceiling.
+        match pool_sizing.load_scope {
+            aria_agent_cloud::dsh_pool_sizing::DshPoolLoadScope::Host => tracing::info!(
+                max = pool_sizing.max,
+                source = ?pool_sizing.max_source,
+                min = pool_sizing.min,
+                dynamic = pool_sizing.dynamic,
+                sample_interval_sec = pool_sizing.sample_interval.as_secs(),
+                load_scope = pool_sizing.load_scope.as_str(),
+                "dsh pool sizing: host-wide CPU/memory (Compose dsh sandboxes are sibling containers outside this cgroup)"
+            ),
+            aria_agent_cloud::dsh_pool_sizing::DshPoolLoadScope::Container => tracing::warn!(
+                max = pool_sizing.max,
+                source = ?pool_sizing.max_source,
+                min = pool_sizing.min,
+                dynamic = pool_sizing.dynamic,
+                sample_interval_sec = pool_sizing.sample_interval.as_secs(),
+                load_scope = pool_sizing.load_scope.as_str(),
+                "dsh pool sizing: container scope samples only the agent-cloud process cgroup; Docker dsh sandbox siblings are excluded"
+            ),
+        }
+        let sizing = Arc::new(aria_agent_cloud::dsh_pool_sizing::DshPoolSizing::new(
+            pools.clone(),
+            pool_sizing.clone(),
+            Arc::new(aria_agent_cloud::dsh_pool_sizing::SystemLoadSampler::new(
+                pool_sizing.load_scope,
+                aria_agent_cloud::dsh_pool_sizing::LoadPaths::default(),
+            )),
+        ));
+        if pool_sizing.dynamic {
+            // Establish the first target before tenant pools can be created.
+            let _ = sizing.apply_once().await;
+            tokio::spawn(sizing.clone().run_loop());
+        }
+        let sizing = sizing.clone();
         let pools = pools.clone();
         let a2a_runtime = a2a_runtime.clone();
         let sandbox_backend = sandbox_backend.clone();
@@ -546,6 +584,9 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         Some(Arc::new(move |principal, cfg| {
             let tenant = principal.id.clone();
             let mut registry = pools.lock().expect("dsh pool registry poisoned");
+            // Read the target while holding the registry lock: an apply pass
+            // either sees this new pool or this pool sees the new target.
+            let pool_max = sizing.current_limit();
             let pool = registry.entry(tenant.clone()).or_insert_with(|| {
                 let preset = PermissionPreset::parse(&cfg.permission_preset)
                     .unwrap_or(PermissionPreset::WorkspaceWrite);

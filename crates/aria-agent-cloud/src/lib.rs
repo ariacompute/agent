@@ -27,6 +27,7 @@ pub mod cli_config;
 pub mod context;
 /// Sandboxed dsh runtime: image/volume/hardening policy and boot preflight
 /// (ADR-0027).
+pub mod dsh_pool_sizing;
 pub mod dsh_reclaim;
 pub mod dsh_sandbox;
 pub mod event_envelope;
