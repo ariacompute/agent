@@ -1925,8 +1925,11 @@ mod tests {
     #[tokio::test]
     async fn kata_spawn_surfaces_error_without_daemon() {
         // Kata shares the bollard path with Docker: spawn/exec/destroy must
-        // surface an error (not panic) when no daemon is reachable.
-        let kata = KataSandbox::new();
+        // surface an error (not panic) when no daemon is reachable. Pin the
+        // socket so a host with a running daemon cannot satisfy the call.
+        let mut inner = DockerSandbox::with_socket("/definitely/not/a/docker.sock");
+        inner.runtime = Some("kata".into());
+        let kata = KataSandbox { inner };
         assert_eq!(kata.runtime(), Some("kata"));
         let spec = ExecSpec::command(vec!["true".into()]);
         let res = kata.spawn(&spec).await;
@@ -2037,9 +2040,13 @@ mod tests {
 
     #[tokio::test]
     async fn kata_and_cube_delegate_to_their_inner_sandboxes() {
-        // Without a daemon every delegate call fails; the point is that the
-        // forwarding impls are the ones being exercised (not a panic).
-        let kata = KataSandbox::default();
+        // The forwarding impls are the ones under test (not a panic). Pin an
+        // unreachable daemon socket and a missing CLI: the host may have a
+        // reachable Docker daemon, where destroy of a missing container is
+        // idempotent success and spawn could even create a real container.
+        let mut inner = DockerSandbox::with_socket("/definitely/not/a/docker.sock");
+        inner.runtime = Some("kata".into());
+        let kata = KataSandbox { inner };
         let spec = ExecSpec::command(vec!["true".into()]);
         assert!(kata.spawn(&spec).await.is_err());
         assert!(kata
@@ -2051,14 +2058,23 @@ mod tests {
             .await
             .is_err());
 
-        let cube = CubeSandbox::default();
+        let cube = CubeSandbox {
+            inner: CliSandbox::new(
+                SandboxProvider::Cube,
+                "definitely-no-such-binary-xyz",
+                vec!["sandbox".into(), "run".into(), "--rm".into()],
+                "cube-image:latest",
+            ),
+        };
         assert!(cube.spawn(&spec).await.is_err());
         assert!(cube
             .exec(&SandboxHandle { id: "x".into() }, &["true".into()])
             .await
             .is_err());
-        // destroy logs-and-continues.
-        let _ = cube.destroy(SandboxHandle { id: "x".into() }).await;
+        assert!(cube
+            .destroy(SandboxHandle { id: "x".into() })
+            .await
+            .is_err());
 
         // Lifecycle calls are delegated too; without a daemon/-cli they fail,
         // which is exactly what proves the forwarding ran.
