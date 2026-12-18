@@ -756,6 +756,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         include_str!("../../../../migrations/0007_agent_teams.sql"),
         include_str!("../../../../migrations/0008_session_titles.sql"),
         include_str!("../../../../migrations/0010_a2a_tasks.sql"),
+        include_str!("../../../../migrations/0012_dsh_sandbox_instances.sql"),
     ] {
         pool.execute(sql).await?;
     }

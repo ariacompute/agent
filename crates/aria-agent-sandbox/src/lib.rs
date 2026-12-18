@@ -24,6 +24,7 @@ pub use checkpoint::{checkpoint_repo, CheckpointRef};
 pub use lifecycle::{SandboxCapabilities, SandboxLifecycle};
 
 use async_trait::async_trait;
+use bollard::container::ListContainersOptions;
 use bollard::container::{
     Config, CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
     UploadToContainerOptions,
@@ -31,10 +32,12 @@ use bollard::container::{
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::image::CommitContainerOptions;
 use bollard::service::{Mount, MountTypeEnum};
+use bollard::volume::{CreateVolumeOptions, ListVolumesOptions, RemoveVolumeOptions};
 use bollard::{Docker, API_DEFAULT_VERSION};
 use checkpoint::checkpoint_image;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::env;
 use std::pin::Pin;
 use thiserror::Error;
@@ -413,6 +416,20 @@ pub struct SandboxHandle {
     pub id: String,
 }
 
+/// A labelled container returned by backend maintenance queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedContainer {
+    pub id: String,
+    pub labels: HashMap<String, String>,
+}
+
+/// A labelled named volume returned by backend maintenance queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedVolume {
+    pub name: String,
+    pub labels: HashMap<String, String>,
+}
+
 #[derive(Debug, Error)]
 pub enum SandboxError {
     #[error("sandbox spawn failed: {0}")]
@@ -484,6 +501,46 @@ pub trait Sandbox: Send + Sync {
     async fn has_image(&self, _image: &str) -> Result<bool, SandboxError> {
         Err(SandboxError::Unsupported(
             "this sandbox backend cannot report local images".into(),
+        ))
+    }
+
+    // ---- managed resource maintenance ---------------------------------
+
+    /// Create (or reuse) a named volume with management labels.
+    async fn create_volume(
+        &self,
+        _name: &str,
+        _labels: &[(String, String)],
+    ) -> Result<(), SandboxError> {
+        Err(SandboxError::Unsupported(
+            "this sandbox backend cannot create labelled volumes".into(),
+        ))
+    }
+
+    /// List containers carrying every `(key, value)` label.
+    async fn list_containers(
+        &self,
+        _labels: &[(String, String)],
+    ) -> Result<Vec<ManagedContainer>, SandboxError> {
+        Err(SandboxError::Unsupported(
+            "this sandbox backend cannot list labelled containers".into(),
+        ))
+    }
+
+    /// List named volumes carrying every `(key, value)` label.
+    async fn list_volumes(
+        &self,
+        _labels: &[(String, String)],
+    ) -> Result<Vec<ManagedVolume>, SandboxError> {
+        Err(SandboxError::Unsupported(
+            "this sandbox backend cannot list labelled volumes".into(),
+        ))
+    }
+
+    /// Remove a named volume. Missing volumes are not an error.
+    async fn remove_volume(&self, _name: &str) -> Result<(), SandboxError> {
+        Err(SandboxError::Unsupported(
+            "this sandbox backend cannot remove named volumes".into(),
         ))
     }
 
@@ -1001,7 +1058,7 @@ impl Sandbox for DockerSandbox {
 
     async fn destroy(&self, handle: SandboxHandle) -> Result<(), SandboxError> {
         let docker = self.client().await?;
-        docker
+        match docker
             .remove_container(
                 &handle.id,
                 Some(RemoveContainerOptions {
@@ -1010,8 +1067,11 @@ impl Sandbox for DockerSandbox {
                 }),
             )
             .await
-            .map_err(|e| SandboxError::Exec(e.to_string()))?;
-        Ok(())
+        {
+            Ok(()) => Ok(()),
+            Err(e) if is_not_found(&e) => Ok(()),
+            Err(e) => Err(SandboxError::Exec(e.to_string())),
+        }
     }
 
     async fn exec_attached(
@@ -1097,6 +1157,97 @@ impl Sandbox for DockerSandbox {
         let docker = self.client().await?;
         image_available(docker.inspect_image(image).await)
             .map_err(|message| SandboxError::Exec(format!("{message}: {image}")))
+    }
+
+    async fn create_volume(
+        &self,
+        name: &str,
+        labels: &[(String, String)],
+    ) -> Result<(), SandboxError> {
+        let docker = self.client().await?;
+        let labels = labels.iter().cloned().collect::<HashMap<_, _>>();
+        docker
+            .create_volume(CreateVolumeOptions {
+                name: name.to_string(),
+                labels,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| SandboxError::Exec(format!("create volume {name}: {e}")))?;
+        Ok(())
+    }
+
+    async fn list_containers(
+        &self,
+        labels: &[(String, String)],
+    ) -> Result<Vec<ManagedContainer>, SandboxError> {
+        let docker = self.client().await?;
+        let mut filters = HashMap::new();
+        filters.insert(
+            "label".to_string(),
+            labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>(),
+        );
+        let list = docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                filters,
+                ..Default::default()
+            }))
+            .await
+            .map_err(|e| SandboxError::Exec(format!("list sandbox containers: {e}")))?;
+        Ok(list
+            .into_iter()
+            .filter_map(|c| {
+                let id = c.id?;
+                Some(ManagedContainer {
+                    id,
+                    labels: c.labels.unwrap_or_default(),
+                })
+            })
+            .collect())
+    }
+
+    async fn list_volumes(
+        &self,
+        labels: &[(String, String)],
+    ) -> Result<Vec<ManagedVolume>, SandboxError> {
+        let docker = self.client().await?;
+        let mut filters = HashMap::new();
+        filters.insert(
+            "label".to_string(),
+            labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>(),
+        );
+        let response = docker
+            .list_volumes(Some(ListVolumesOptions { filters }))
+            .await
+            .map_err(|e| SandboxError::Exec(format!("list sandbox volumes: {e}")))?;
+        Ok(response
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| ManagedVolume {
+                name: v.name,
+                labels: v.labels,
+            })
+            .collect())
+    }
+
+    async fn remove_volume(&self, name: &str) -> Result<(), SandboxError> {
+        let docker = self.client().await?;
+        match docker
+            .remove_volume(name, None::<RemoveVolumeOptions>)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) if is_not_found(&e) => Ok(()),
+            Err(e) => Err(SandboxError::Exec(format!("remove volume {name}: {e}"))),
+        }
     }
 
     fn capabilities(&self) -> SandboxCapabilities {
@@ -1260,11 +1411,19 @@ fn image_available(
 ) -> Result<bool, String> {
     match result {
         Ok(_) => Ok(true),
-        Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404, ..
-        }) => Ok(false),
+        Err(e) if is_not_found(&e) => Ok(false),
         Err(e) => Err(format!("inspect image failed: {e}")),
     }
+}
+
+fn is_not_found(error: &bollard::errors::Error) -> bool {
+    matches!(
+        error,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    )
 }
 
 /// The command a session container idles on.

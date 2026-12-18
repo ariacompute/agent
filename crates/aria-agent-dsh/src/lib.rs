@@ -118,7 +118,7 @@ impl AgentLoop for DshAgentLoop {
         ctx.context.memorize(user).await?;
 
         let recorder = Arc::new(tokio::sync::Mutex::new(recorder));
-        let runtime = match self.pool.acquire(&session).await {
+        let runtime = match self.pool.acquire_lease(&session).await {
             Ok(runtime) => runtime,
             Err(e) => {
                 fail_turn(&recorder, &turn_id, &e).await;
@@ -135,6 +135,7 @@ impl AgentLoop for DshAgentLoop {
 
         let mut rx = rx;
         let stream = async_stream::stream! {
+            let _lease = runtime;
             let recorder = recorder;
             let mut text = String::new();
             let mut terminal = false;

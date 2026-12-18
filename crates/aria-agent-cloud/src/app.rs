@@ -93,6 +93,8 @@ pub struct AppState {
     /// Stop the session's harness runtime on `tasks/cancel`; `None` when runs are
     /// native and aborting the future is enough.
     pub cancel_harness: Option<CancelHarness>,
+    /// Admin-triggered reclaim for dsh sandbox containers and volumes.
+    pub dsh_reclaimer: Option<Arc<crate::dsh_reclaim::DshReclaimer>>,
 }
 
 /// Everything the RSI endpoints and the session-log chain need, in one field.
@@ -989,6 +991,10 @@ pub fn build_router(state: AppState) -> Router {
             post(api::keys::create_api_key).get(api::keys::list_api_keys),
         )
         .route("/v1/api-keys/:id", delete(api::keys::revoke_api_key))
+        .route(
+            "/v1/admin/dsh-sandboxes/reclaim",
+            post(api::dsh_reclaim::reclaim),
+        )
         // --- A2A JSON-RPC + replay (ADR-0028) ---
         // Registered here, before the auth layer, so every method inherits Bearer
         // auth; the agent cards are merged *after* it (like `/healthz`) because a

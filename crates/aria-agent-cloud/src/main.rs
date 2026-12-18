@@ -368,8 +368,12 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     // One pool registry per process, shared by two consumers: the harness factory
     // (a tenant reuses its pool) and `cancel_harness` (an A2A cancel evicts just
     // that one session's runtime, which for dsh *is* its container).
-    let pools: Arc<std::sync::Mutex<HashMap<String, Arc<DshPool>>>> =
+    let pools: aria_agent_cloud::dsh_reclaim::DshPoolRegistry =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
+    // Created only when the sandboxed dsh runtime is enabled; the admin
+    // reclaim endpoint answers 503 otherwise.
+    let mut dsh_reclaimer: Option<Arc<aria_agent_cloud::dsh_reclaim::DshReclaimer>> = None;
+    let mut sandbox_backend: Option<Arc<dyn Sandbox>> = None;
     // The A2A runtime is created before the factory: dsh's approval/question
     // requests are routed through `RoutingBridge` to whichever A2A task parks on
     // that session (ADR-0028).
@@ -405,8 +409,8 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         let sandboxed = aria_agent_cloud::dsh_sandbox::SandboxedDshConfig::from_env()
             .map_err(|e| format!("dsh sandbox configuration: {e}"))?;
         if let Some(cfg) = &sandboxed {
-            let probe: Arc<dyn Sandbox> = Arc::new(agent_sandbox::DockerSandbox::new());
-            aria_agent_cloud::dsh_sandbox::preflight(probe.as_ref(), cfg)
+            let backend: Arc<dyn Sandbox> = Arc::new(agent_sandbox::DockerSandbox::new());
+            aria_agent_cloud::dsh_sandbox::preflight(backend.as_ref(), cfg)
                 .await
                 .map_err(|e| format!("dsh sandbox preflight: {e}"))?;
             tracing::info!(
@@ -415,6 +419,24 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 root = %cfg.root,
                 "dsh runs in a sandbox container (volume-backed session workspace)"
             );
+            let reclaim_cfg = aria_agent_cloud::dsh_reclaim::DshReclaimConfig::from_env()
+                .map_err(|e| format!("dsh reclaim configuration: {e}"))?;
+            let reclaimer = Arc::new(aria_agent_cloud::dsh_reclaim::DshReclaimer::new(
+                backend.clone(),
+                pools.clone(),
+                pool.clone(),
+                reclaim_cfg,
+            ));
+            tracing::info!(
+                instance = %reclaimer.instance_id(),
+                heartbeat_sec = reclaimer.config().heartbeat_interval.as_secs(),
+                stale_sec = reclaimer.config().owner_stale_after.as_secs(),
+                grace_sec = reclaimer.config().creation_grace.as_secs(),
+                "dsh sandbox reclaim heartbeat started"
+            );
+            tokio::spawn(reclaimer.clone().heartbeat_loop());
+            dsh_reclaimer = Some(reclaimer);
+            sandbox_backend = Some(backend);
         } else {
             tracing::warn!(
                 "DSH_SANDBOX=0: the dsh session runs on the host; dsh's permission \
@@ -519,6 +541,8 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         // One pool per tenant: session homes never cross tenants (AGENTS rule 7).
         let pools = pools.clone();
         let a2a_runtime = a2a_runtime.clone();
+        let sandbox_backend = sandbox_backend.clone();
+        let reclaimer = dsh_reclaimer.clone();
         Some(Arc::new(move |principal, cfg| {
             let tenant = principal.id.clone();
             let mut registry = pools.lock().expect("dsh pool registry poisoned");
@@ -577,26 +601,32 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                     // reaches the internet only through the proxy.
                     let network =
                         Some(cfg.egress_network.clone()).filter(|name| !name.trim().is_empty());
-                    let labels: Vec<(String, String)> = if network.is_some() {
-                        vec![
-                            ("aria.tenant_id".to_string(), tenant.clone()),
-                            ("aria.session_id".to_string(), cfg.session.clone()),
-                        ]
-                    } else {
-                        Vec::new()
-                    };
+                    let mut labels = vec![(
+                        aria_agent_dsh::sandbox::TENANT_LABEL.to_string(),
+                        tenant.clone(),
+                    )];
+                    if let Some(reclaimer) = &reclaimer {
+                        labels.push((
+                            aria_agent_dsh::sandbox::OWNER_LABEL.to_string(),
+                            reclaimer.instance_id().to_string(),
+                        ));
+                    }
                     for (key, value) in sandboxed
                         .container_proxy_env(&cfg.egress_proxy_url, dsh_gateway_base.as_deref())
                     {
                         dsh = dsh.with_env(key, value);
                     }
-                    dsh = dsh.with_sandbox(sandboxed.to_dsh_sandbox(
-                        Arc::new(agent_sandbox::DockerSandbox::new()),
-                        network,
-                        labels,
-                    ));
+                    let backend = sandbox_backend
+                        .as_ref()
+                        .expect("sandbox backend exists when dsh sandbox is enabled")
+                        .clone();
+                    dsh = dsh.with_sandbox(sandboxed.to_dsh_sandbox(backend, network, labels));
                 }
-                Arc::new(DshPool::new(dsh, pool_max, idle, bridge))
+                let pool = Arc::new(DshPool::new(dsh, pool_max, idle, bridge));
+                if let Some(reclaimer) = &reclaimer {
+                    pool.set_accepting(reclaimer.is_healthy());
+                }
+                pool
             });
             Arc::new(DshAgentLoop::new(pool.clone()))
         }))
@@ -806,6 +836,7 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         rsi,
         a2a,
         cancel_harness,
+        dsh_reclaimer,
     };
 
     // A default agent that does not exist is not fatal (the deployment may

@@ -129,6 +129,9 @@ services:
       DSH_SANDBOX_PIDS: ${DSH_SANDBOX_PIDS:-512}
       DSH_SANDBOX_USER: ${DSH_SANDBOX_USER:-10001:10001}
       DSH_SANDBOX_HARDEN: ${DSH_SANDBOX_HARDEN:-1}
+      DSH_RECLAIM_HEARTBEAT_SEC: ${DSH_RECLAIM_HEARTBEAT_SEC:-15}
+      DSH_RECLAIM_STALE_SEC: ${DSH_RECLAIM_STALE_SEC:-90}
+      DSH_RECLAIM_GRACE_SEC: ${DSH_RECLAIM_GRACE_SEC:-60}
       # GATEWAY_BASE_URL / GATEWAY_API_KEY / GATEWAY_MODEL come from `env_file`
       # above and configure BOTH harnesses (`dsh` and `native`). The dsh
       # child-process bridge maps them to the names dsh expects; nothing is

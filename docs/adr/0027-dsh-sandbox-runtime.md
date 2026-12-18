@@ -49,19 +49,32 @@ aria-dsh-<tenant>-<session>  →  /aria/session
                                   └── cwd   (agent workspace, .aria/skills)
 ```
 
-The volume outlives the container on purpose: when the pool evicts a runtime (or
-the process restarts), the next `session/prompt` gets a fresh container on the
-same volume and dsh resumes its history. Volumes are pruned by name prefix
-(`docker volume ls --filter name=aria-dsh-`). `DSH_SANDBOX_MOUNT=bind` exists for
-deployments where the control plane shares the daemon's filesystem; it has two
-requirements that a named volume does not, both found by the live check: the
-directory must be writable by the harness user (Docker populates a volume from the
-image, already owned by that user, while a bind mount is not populated at all), and
-the image must not declare its `WORKDIR` inside the mount — runc creates a missing
-working directory as root, so `/aria/session/cwd` would appear root-owned in the
-bind source and the capability-less harness could not write it. `prepare()` creates
-`DSH_HOME` and the workspace as the container user, which is what makes either
-mount mode work.
+The volume is reusable across container eviction on purpose: when the pool evicts
+a runtime, the next `session/prompt` gets a fresh container on the same volume and
+dsh resumes its history. It is not permanent. Containers carry labels
+(`aria.dsh.managed`, `aria.dsh.owner`, `aria.dsh.volume_name`, `aria.dsh.created_at`
+plus tenant/session ids); volumes are pre-created with `aria.dsh.volume`,
+tenant/session and creation labels (not owner, because a volume can be reused
+across restarts). A periodic reclaim pass — scheduled by agenthub as an admin-only
+`POST /v1/admin/dsh-sandboxes/reclaim` on every agent instance — evicts idle
+pooled sessions (never one with an active lease) and removes labelled containers
+and their named volumes once idle or once ownership is stale. Agent instances
+publish heartbeats in the shared Postgres `dsh_sandbox_instances` table; a scan
+serialised by an advisory lock treats an owner as live only while its heartbeat
+is fresh, and waits out a creation grace window before touching anything. Only
+resources with complete ownership labels are ever removed, and a volume is kept
+whenever any kept or failed container still references it. Legacy/unlabelled
+`aria-dsh-*` resources are left alone because ownership cannot be proven.
+`DSH_SANDBOX_MOUNT=bind` exists for deployments where the control plane shares
+the daemon's filesystem and has two requirements that a named volume does not,
+both found by the live check: the directory must be writable by the harness user
+(Docker populates a volume from the image, already owned by that user, while a
+bind mount is not populated at all), and the image must not declare its `WORKDIR`
+inside the mount — runc creates a missing working directory as root, so
+`/aria/session/cwd` would appear root-owned in the bind source and the
+capability-less harness could not write it. Reclaim never deletes bind-mode host
+directories. `prepare()` creates `DSH_HOME` and the workspace as the container
+user, which is what makes either mount mode work.
 
 Paths inside the container are **container paths**. `DshConfig::with_sandbox`
 re-derives `home`/`cwd` and the exec environment uses the image's `PATH`, never

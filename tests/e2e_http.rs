@@ -398,6 +398,7 @@ async fn memory_harness_a2a(
         rsi: aria_agent_cloud::RsiState::disabled(),
         a2a,
         cancel_harness: None,
+        dsh_reclaimer: None,
     };
     let (api, server) = serve(build_router(state)).await;
     MemoryHarness {
@@ -952,6 +953,7 @@ async fn postgres_backed_routes_persist_across_servers() {
             rsi: aria_agent_cloud::RsiState::disabled(),
             a2a: aria_agent_cloud::A2aState::disabled(),
             cancel_harness: None,
+            dsh_reclaimer: None,
         }
     };
 

@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use agent_core::CoreError;
 use agent_sandbox::{
-    AttachedExec, AttachedSpec, ExecSpec, LogChunk, MountSpec, Sandbox, SandboxHandle,
+    AttachedExec, AttachedSpec, ExecSpec, LogChunk, MountKind, MountSpec, Sandbox, SandboxHandle,
     SandboxHardening, SandboxResourceLimits,
 };
 use futures::StreamExt;
@@ -50,6 +50,16 @@ pub const DEFAULT_ROOT: &str = "/aria/session";
 pub const DEFAULT_BIN: &str = "/usr/local/bin/dsh";
 /// `PATH` handed to the harness: the image's, never the host's.
 pub const CONTAINER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// Management labels used to find dsh resources without guessing by name.
+pub const MANAGED_LABEL: &str = "aria.dsh.managed";
+pub const MANAGED_VALUE: &str = "dsh-session";
+pub const VOLUME_LABEL: &str = "aria.dsh.volume";
+pub const OWNER_LABEL: &str = "aria.dsh.owner";
+pub const VOLUME_NAME_LABEL: &str = "aria.dsh.volume_name";
+pub const CREATED_LABEL: &str = "aria.dsh.created_at";
+pub const TENANT_LABEL: &str = "aria.tenant_id";
+pub const SESSION_LABEL: &str = "aria.session_id";
 
 /// How the session directory is backed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +179,82 @@ impl DshSandbox {
             }
         }
     }
+
+    /// Pre-create the session's named volume with the labels the reaper uses.
+    ///
+    /// Docker would otherwise auto-create an unlabelled volume, which cannot be
+    /// distinguished from a volume belonging to another deployment.
+    pub async fn ensure_volumes(&self, cfg: &DshConfig) -> Result<(), CoreError> {
+        let mount = self.mount_for(cfg)?;
+        if mount.kind != MountKind::Volume {
+            return Ok(());
+        }
+        let labels = volume_labels(cfg, self);
+        self.sandbox
+            .create_volume(&mount.source, &labels)
+            .await
+            .map_err(|e| {
+                CoreError::Config(format!(
+                    "cannot create dsh session volume {}: {e}",
+                    mount.source
+                ))
+            })
+    }
+}
+
+fn now_unix() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "0".to_string())
+}
+
+fn without_labels(labels: &[(String, String)], drop: &[&str]) -> Vec<(String, String)> {
+    labels
+        .iter()
+        .filter(|(key, _)| !drop.iter().any(|d| d == key))
+        .cloned()
+        .collect()
+}
+
+fn session_labels(cfg: &DshConfig, sandbox: &DshSandbox) -> Vec<(String, String)> {
+    let mut labels = without_labels(
+        &sandbox.labels,
+        &[
+            SESSION_LABEL,
+            MANAGED_LABEL,
+            VOLUME_LABEL,
+            VOLUME_NAME_LABEL,
+            CREATED_LABEL,
+        ],
+    );
+    labels.push((SESSION_LABEL.to_string(), cfg.session.clone()));
+    labels.push((MANAGED_LABEL.to_string(), MANAGED_VALUE.to_string()));
+    labels.push((CREATED_LABEL.to_string(), now_unix()));
+    if let Ok(mount) = sandbox.mount_for(cfg) {
+        if mount.kind == MountKind::Volume {
+            labels.push((VOLUME_NAME_LABEL.to_string(), mount.source));
+        }
+    }
+    labels
+}
+
+fn volume_labels(cfg: &DshConfig, sandbox: &DshSandbox) -> Vec<(String, String)> {
+    let mut labels = without_labels(
+        &sandbox.labels,
+        &[
+            OWNER_LABEL,
+            SESSION_LABEL,
+            MANAGED_LABEL,
+            VOLUME_LABEL,
+            VOLUME_NAME_LABEL,
+            CREATED_LABEL,
+        ],
+    );
+    labels.push((SESSION_LABEL.to_string(), cfg.session.clone()));
+    labels.push((VOLUME_LABEL.to_string(), MANAGED_VALUE.to_string()));
+    labels.push((CREATED_LABEL.to_string(), now_unix()));
+    labels
 }
 
 /// Docker volume names accept `[a-zA-Z0-9][a-zA-Z0-9_.-]*`; everything else is
@@ -354,7 +440,7 @@ pub fn session_spec(cfg: &DshConfig, sandbox: &DshSandbox) -> Result<ExecSpec, C
     spec.image = Some(sandbox.image.clone());
     spec.env = cfg.container_env();
     spec.network = sandbox.network.clone();
-    spec.labels = sandbox.labels.clone();
+    spec.labels = session_labels(cfg, sandbox);
     spec.mounts = vec![sandbox.mount_for(cfg)?];
     spec.hardening = sandbox.hardening.clone();
     spec.resources = Some(sandbox.resources);
@@ -370,6 +456,7 @@ pub async fn sandbox_transport(
     sandbox: &DshSandbox,
 ) -> Result<SandboxTransport, CoreError> {
     let spec = session_spec(cfg, sandbox)?;
+    sandbox.ensure_volumes(cfg).await?;
     let handle = sandbox
         .sandbox
         .spawn(&spec)
@@ -503,6 +590,7 @@ mod tests {
         execs: Vec<Vec<String>>,
         attaches: Vec<AttachedSpec>,
         copies: Vec<(String, Vec<u8>)>,
+        volumes: Vec<(String, Vec<(String, String)>)>,
         destroys: usize,
     }
 
@@ -573,6 +661,17 @@ mod tests {
             if self.destroy_fail {
                 return Err(SandboxError::Exec("container already gone".into()));
             }
+            Ok(())
+        }
+
+        async fn create_volume(
+            &self,
+            name: &str,
+            labels: &[(String, String)],
+        ) -> Result<(), SandboxError> {
+            self.recording()
+                .volumes
+                .push((name.to_string(), labels.to_vec()));
             Ok(())
         }
 
@@ -736,6 +835,50 @@ mod tests {
             volume_name("aria-dsh", "tenant/a:b", "s"),
             "aria-dsh-tenant-a-b-s"
         );
+    }
+
+    #[tokio::test]
+    async fn session_resources_carry_reclaim_labels() {
+        let temp = tempfile::tempdir().unwrap();
+        let stub = Arc::new(StubSandbox::default());
+        let mut cfg = sandbox_cfg(stub.clone(), temp.path());
+        cfg.sandbox
+            .as_mut()
+            .unwrap()
+            .labels
+            .push((OWNER_LABEL.into(), "owner-1".into()));
+        let sandbox = cfg.sandbox.clone().unwrap();
+        let spec = session_spec(&cfg, &sandbox).unwrap();
+        let label = |key: &str| {
+            spec.labels
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(label(MANAGED_LABEL), Some(MANAGED_VALUE));
+        assert_eq!(label(OWNER_LABEL), Some("owner-1"));
+        assert_eq!(label(SESSION_LABEL), Some("sess-1"));
+        let mount = sandbox.mount_for(&cfg).unwrap();
+        assert_eq!(label(VOLUME_NAME_LABEL), Some(mount.source.as_str()));
+        assert!(label(CREATED_LABEL)
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some());
+
+        sandbox.ensure_volumes(&cfg).await.expect("volume created");
+        let recorded = stub.snapshot();
+        assert_eq!(recorded.volumes.len(), 1);
+        let (name, volume_labels) = &recorded.volumes[0];
+        assert!(name.starts_with("aria-dsh-"), "{name}");
+        let volume_label = |key: &str| {
+            volume_labels
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(volume_label(VOLUME_LABEL), Some(MANAGED_VALUE));
+        assert_eq!(volume_label(SESSION_LABEL), Some("sess-1"));
+        assert!(volume_label(OWNER_LABEL).is_none());
+        assert_eq!(volume_label(TENANT_LABEL), Some("tenant-a"));
     }
 
     #[test]

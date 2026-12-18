@@ -161,6 +161,7 @@ pub fn harness_with(
         rsi: RsiState::disabled(),
         a2a: crate::a2a::A2aState::disabled(),
         cancel_harness: None,
+        dsh_reclaimer: None,
     };
     Harness {
         app: build_router(state.clone()),
@@ -194,6 +195,7 @@ pub fn harness_with_rsi(rsi: RsiState) -> Harness {
         rsi,
         a2a: crate::a2a::A2aState::disabled(),
         cancel_harness: None,
+        dsh_reclaimer: None,
     };
     Harness {
         app: build_router(state.clone()),
@@ -245,6 +247,7 @@ pub fn harness_with_schedule(schedule: Arc<dyn agent_core::seams::ScheduleSeam>)
         rsi: RsiState::disabled(),
         a2a: crate::a2a::A2aState::disabled(),
         cancel_harness: None,
+        dsh_reclaimer: None,
     };
     Harness {
         app: build_router(state.clone()),
@@ -283,6 +286,7 @@ pub fn harness_with_context(fail_recall: bool, fail_relations: bool) -> Harness 
         rsi: RsiState::disabled(),
         a2a: crate::a2a::A2aState::disabled(),
         cancel_harness: None,
+        dsh_reclaimer: None,
     };
     Harness {
         app: build_router(state.clone()),
@@ -631,6 +635,40 @@ async fn api_keys_require_admin_scope() {
     assert_eq!(list, StatusCode::FORBIDDEN);
     let (revoke, _) = send(&h.app, "DELETE", "/v1/api-keys/x", Some(&key), None).await;
     assert_eq!(revoke, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn dsh_reclaim_requires_admin_and_configured_reclaimer() {
+    let _env = env_admin().await;
+    let h = harness();
+    let (_, created) = send(
+        &h.app,
+        "POST",
+        "/v1/api-keys",
+        Some(ADMIN_KEY),
+        Some(json!({"principal_id": "tenant-b"})),
+    )
+    .await;
+    let key = created["key"].as_str().unwrap().to_string();
+
+    let (forbidden, _) = send(
+        &h.app,
+        "POST",
+        "/v1/admin/dsh-sandboxes/reclaim",
+        Some(&key),
+        None,
+    )
+    .await;
+    assert_eq!(forbidden, StatusCode::FORBIDDEN);
+    let (unavailable, _) = send(
+        &h.app,
+        "POST",
+        "/v1/admin/dsh-sandboxes/reclaim",
+        Some(ADMIN_KEY),
+        None,
+    )
+    .await;
+    assert_eq!(unavailable, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
@@ -2069,6 +2107,7 @@ pub fn harness_with_context_failing_all() -> Harness {
         rsi: RsiState::disabled(),
         a2a: crate::a2a::A2aState::disabled(),
         cancel_harness: None,
+        dsh_reclaimer: None,
     };
     Harness {
         app: build_router(state.clone()),
@@ -2150,6 +2189,7 @@ mod faulty {
             rsi: RsiState::disabled(),
             a2a: crate::a2a::A2aState::disabled(),
             cancel_harness: None,
+            dsh_reclaimer: None,
         };
         Harness {
             app: build_router(state.clone()),
@@ -2257,6 +2297,7 @@ pub fn harness_with_session_failure(fail: &'static [&'static str]) -> Harness {
         rsi: RsiState::disabled(),
         a2a: crate::a2a::A2aState::disabled(),
         cancel_harness: None,
+        dsh_reclaimer: None,
     };
     Harness {
         app: build_router(state.clone()),

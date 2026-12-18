@@ -9,6 +9,7 @@
 //!   vaults (+credentials), environments (+files/templates), artifacts
 
 pub mod agents;
+pub mod dsh_reclaim;
 pub mod keys;
 pub mod orchestration;
 pub mod rsi;

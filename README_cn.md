@@ -256,9 +256,10 @@ cp .env.example .env
 | `DSH_SANDBOX_IMAGE` | `ariacompute/agent-dsh-sandbox:latest` | 由 `just sandbox-image`（`docker build --target sandbox`）构建、或从发布拉取的镜像。**cloud 本身从不拉取**：本地必须已有，否则 preflight 失败。 |
 | `DSH_SANDBOX_MOUNT` | `volume` | 会话工作区的承载方式：`volume`（命名卷 `aria-dsh-<tenant>-<session>`，DooD 下安全）或 `bind`（宿主路径；仅当控制面与守护进程同一文件系统，且该目录必须对 `DSH_SANDBOX_USER` 可写，本地可用 `DSH_SANDBOX_USER="$(id -u):$(id -g)"`）。 |
 | `DSH_SANDBOX_ROOT` / `DSH_SANDBOX_BIN` | `/aria/session` / `/usr/local/bin/dsh` | 容器**内**的挂载点，以及容器**内**的 harness 可执行文件。宿主 `DSH_BIN` 与 `PATH` 从不透传。 |
-| `DSH_SANDBOX_VOLUME_PREFIX` | `aria-dsh` | 每会话卷名前缀。卷故意比容器活得久（会话续用），按名字清理。 |
+| `DSH_SANDBOX_VOLUME_PREFIX` | `aria-dsh` | 每会话卷名前缀。卷可跨容器驱逐复用，并在空闲或成为孤儿且超过宽限期后由回收流程删除；回收只删除带标签的容器/卷，不会删除 bind 模式的宿主目录。 |
 | `DSH_SANDBOX_CPUS` / `DSH_SANDBOX_MEMORY` / `DSH_SANDBOX_PIDS` | `1.0` / `1g` / `512` | harness 容器的资源预算，与 `SANDBOX_*` 相互独立——dsh 比一条 shell 命令重得多。 |
 | `DSH_SANDBOX_USER` / `DSH_SANDBOX_HARDEN` | `10001:10001` / `1` | 镜像内的非 root 用户，以及丢弃全部 capability + `no-new-privileges`。user 留空表示沿用镜像自带用户。 |
+| `DSH_RECLAIM_HEARTBEAT_SEC` / `DSH_RECLAIM_STALE_SEC` / `DSH_RECLAIM_GRACE_SEC` | `15` / `90` / `60` | dsh 沙箱回收：owner 心跳间隔、心跳被视为失效的时长（要求 `STALE_SEC >= 2 × HEARTBEAT_SEC`）、以及带标签容器/卷可被回收前的创建宽限期。由 agenthub 的管理员回收调用触发。 |
 | `DSH_THINKING_FILTER_BIND` / `DSH_THINKING_FILTER_URL` | `127.0.0.1:0` / _（空）_ | 过滤器的监听地址，以及**容器**实际拨号的地址。容器里的 `127.0.0.1` 就是它自己，所以「沙箱 + 过滤器开启」必须两者都设（例如 `0.0.0.0:8787` 与 `http://172.17.0.1:8787`），否则启动失败。 |
 | `DSH_CA_CERT` | _（空）_ | 额外根证书 PEM **bundle** 的路径。它叠加到思考过滤器的 TLS 根（`webpki-roots` 之上），并以 `NODE_EXTRA_CA_CERTS` 传给 `dsh`；沙箱模式下每个会话会把该文件上传到 `<DSH_SANDBOX_ROOT>/ca.pem`。网关由私有 CA 签发时必须设置；文件缺失、为空或没有 PEM 证书时启动即失败（PEM 在启动期解析，两种 `DSH_THINKING_FILTER` 模式一致）。见 `docs/intranet-deployment.md`。 |
 | `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` / `GATEWAY_MODEL` | `https://gateway.ariacompute.com` / `your-api-key`（占位） / `ariacompute/ariamodel` | **两种运行时（`dsh` 与 `native`）共用**的模型网关配置。该值是网关根地址；`native` 追加 `/v1/chat/completions`，`dsh` 追加 `/anthropic/v1/messages`。不再回退 `OPENAI_*`。`dsh` 通过子进程白名单接收这些值。仅 stub/离线可留空。 |

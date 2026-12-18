@@ -368,9 +368,13 @@ Tracked in `docs/followups/`:
   workspace, `DSH_HOME` and `.aria/skills` live on a per-session **named volume**
   (`aria-dsh-<tenant>-<session>` → `DSH_SANDBOX_ROOT`, default `/aria/session`).
   A named volume, not a bind: the cloud is Docker-out-of-Docker, so a bind source
-  resolves on the daemon's host. The volume outlives the container, so an evicted
-  runtime resumes its session. `DSH_SANDBOX_MOUNT=bind` is available when the two
-  share a filesystem, and then the directory must be writable by
+  resolves on the daemon's host. The volume is reused across container eviction
+  so the next prompt resumes its session; it is labelled and eventually removed
+  by the reclaim pass (idle sessions, dead-owner/orphan containers and their
+  volumes, after a creation grace window under a shared Postgres heartbeat and
+  advisory lock). Unlabelled legacy resources are untouched, and bind-mode host
+  directories are never deleted. `DSH_SANDBOX_MOUNT=bind` is available when the
+  two share a filesystem, and then the directory must be writable by
   `DSH_SANDBOX_USER` (Docker populates a volume from the image; it does not
   populate a bind source).
 * The skill catalog is **uploaded** as a tar into `<cwd>/.aria` at spawn (a

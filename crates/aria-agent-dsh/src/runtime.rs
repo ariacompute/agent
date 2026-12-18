@@ -13,7 +13,9 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
@@ -574,10 +576,47 @@ impl RuntimeConnector for DshConnector {
 
 struct Entry {
     runtime: Arc<dyn HarnessRuntime>,
-    last_used: Instant,
+    last_used: Arc<std::sync::Mutex<Instant>>,
+    active: Arc<AtomicUsize>,
 }
 
-/// Tags every server request with the session that produced it.
+struct PoolState {
+    entries: HashMap<String, Entry>,
+    connecting: HashMap<String, Arc<Mutex<()>>>,
+}
+
+/// A checked-out runtime that keeps the session marked active until dropped.
+///
+/// The guard covers the whole prompt stream, not just `acquire`: a long turn
+/// must not be reclaimed merely because it started longer than the idle TTL.
+pub struct DshLease {
+    runtime: Arc<dyn HarnessRuntime>,
+    last_used: Arc<std::sync::Mutex<Instant>>,
+    active: Arc<AtomicUsize>,
+    tracked: bool,
+}
+
+impl Deref for DshLease {
+    type Target = Arc<dyn HarnessRuntime>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+
+impl Drop for DshLease {
+    fn drop(&mut self) {
+        if !self.tracked {
+            return;
+        }
+        if let Ok(mut last) = self.last_used.lock() {
+            *last = Instant::now();
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Tags every session's server requests with its own id.
 ///
 /// dsh's approval and question requests reach the shared handler without
 /// saying *which* session asked; a caller that runs several sessions per tenant
@@ -620,7 +659,8 @@ pub struct DshPool {
     idle_ttl: Duration,
     handler: Arc<dyn ServerRequestHandler>,
     connector: Arc<dyn RuntimeConnector>,
-    entries: Mutex<HashMap<String, Entry>>,
+    state: Mutex<PoolState>,
+    accepting: AtomicBool,
 }
 
 impl DshPool {
@@ -648,41 +688,130 @@ impl DshPool {
             idle_ttl,
             handler,
             connector,
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(PoolState {
+                entries: HashMap::new(),
+                connecting: HashMap::new(),
+            }),
+            accepting: AtomicBool::new(true),
+        }
+    }
+
+    /// Fence new acquisitions while this process cannot renew its heartbeat.
+    pub fn set_accepting(&self, accepting: bool) {
+        self.accepting.store(accepting, Ordering::SeqCst);
+    }
+
+    pub fn is_accepting(&self) -> bool {
+        self.accepting.load(Ordering::SeqCst)
+    }
+
+    async fn acquire_entry(&self, session: &str, leased: bool) -> Result<DshLease, CoreError> {
+        loop {
+            if !self.is_accepting() {
+                return Err(CoreError::Config(
+                    "dsh runtime is not accepting sessions while its owner heartbeat is stale"
+                        .into(),
+                ));
+            }
+            enum Next {
+                Ready(DshLease),
+                Wait(Arc<Mutex<()>>),
+                Connect(tokio::sync::OwnedMutexGuard<()>),
+            }
+            let next = {
+                let mut state = self.state.lock().await;
+                if let Some(entry) = state.entries.get(session) {
+                    if leased {
+                        entry.active.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if let Ok(mut last) = entry.last_used.lock() {
+                        *last = Instant::now();
+                    }
+                    Next::Ready(DshLease {
+                        runtime: entry.runtime.clone(),
+                        last_used: entry.last_used.clone(),
+                        active: entry.active.clone(),
+                        tracked: leased,
+                    })
+                } else if let Some(gate) = state.connecting.get(session) {
+                    Next::Wait(gate.clone())
+                } else if state.entries.len() + state.connecting.len() >= self.max {
+                    return Err(CoreError::Config(format!(
+                        "dsh pool is full ({} runtimes); retry shortly",
+                        self.max
+                    )));
+                } else {
+                    let gate = Arc::new(Mutex::new(()));
+                    // The connecting owner holds this lock for the whole
+                    // connect; waiters block on it instead of spinning while
+                    // `connecting` still names the session.
+                    let guard = gate
+                        .clone()
+                        .try_lock_owned()
+                        .expect("a freshly created gate is unlocked");
+                    state.connecting.insert(session.to_string(), gate);
+                    Next::Connect(guard)
+                }
+            };
+            match next {
+                Next::Ready(lease) => return Ok(lease),
+                Next::Wait(gate) => {
+                    let _guard = gate.lock().await;
+                }
+                Next::Connect(_gate_guard) => {
+                    let mut cfg = self.cfg.for_session_like(session);
+                    cfg.session = session.to_string();
+                    let handler: Arc<dyn ServerRequestHandler> = Arc::new(SessionTag {
+                        inner: self.handler.clone(),
+                        session: session.to_string(),
+                    });
+                    let connected = self.connector.connect(cfg, handler).await;
+                    let runtime = match connected {
+                        Ok(runtime) => runtime,
+                        Err(e) => {
+                            self.state.lock().await.connecting.remove(session);
+                            return Err(e);
+                        }
+                    };
+                    if !self.is_accepting() {
+                        self.state.lock().await.connecting.remove(session);
+                        let _ = runtime.shutdown().await;
+                        return Err(CoreError::Config(
+                            "dsh runtime is not accepting sessions while its owner heartbeat is stale"
+                                .into(),
+                        ));
+                    }
+                    let last_used = Arc::new(std::sync::Mutex::new(Instant::now()));
+                    let active = Arc::new(AtomicUsize::new(usize::from(leased)));
+                    let mut state = self.state.lock().await;
+                    state.connecting.remove(session);
+                    state.entries.insert(
+                        session.to_string(),
+                        Entry {
+                            runtime: runtime.clone(),
+                            last_used: last_used.clone(),
+                            active: active.clone(),
+                        },
+                    );
+                    return Ok(DshLease {
+                        runtime,
+                        last_used,
+                        active,
+                        tracked: leased,
+                    });
+                }
+            }
         }
     }
 
     /// Borrow the runtime for `session`, starting it on demand.
     pub async fn acquire(&self, session: &str) -> Result<Arc<dyn HarnessRuntime>, CoreError> {
-        {
-            let mut entries = self.entries.lock().await;
-            if let Some(entry) = entries.get_mut(session) {
-                entry.last_used = Instant::now();
-                return Ok(entry.runtime.clone());
-            }
-            if entries.len() >= self.max {
-                return Err(CoreError::Config(format!(
-                    "dsh pool is full ({} runtimes); retry shortly",
-                    self.max
-                )));
-            }
-        }
-        let mut cfg = self.cfg.for_session_like(session);
-        cfg.session = session.to_string();
-        let handler: Arc<dyn ServerRequestHandler> = Arc::new(SessionTag {
-            inner: self.handler.clone(),
-            session: session.to_string(),
-        });
-        let runtime = self.connector.connect(cfg, handler).await?;
-        let mut entries = self.entries.lock().await;
-        entries.insert(
-            session.to_string(),
-            Entry {
-                runtime: runtime.clone(),
-                last_used: Instant::now(),
-            },
-        );
-        Ok(runtime)
+        Ok(self.acquire_entry(session, false).await?.runtime.clone())
+    }
+
+    /// Check out the runtime with an activity guard held until the turn ends.
+    pub async fn acquire_lease(&self, session: &str) -> Result<DshLease, CoreError> {
+        self.acquire_entry(session, true).await
     }
 
     /// Drop and shut down the runtime for `session`.
@@ -692,48 +821,81 @@ impl DshPool {
     /// running inside it. Only the named session is touched, and a second call
     /// is a no-op (`false`) rather than another shutdown.
     pub async fn evict(&self, session: &str) -> bool {
-        let entry = {
-            let mut entries = self.entries.lock().await;
-            entries.remove(session)
+        let mut state = self.state.lock().await;
+        let Some(entry) = state.entries.remove(session) else {
+            return false;
         };
-        match entry {
-            Some(entry) => {
-                let _ = entry.runtime.shutdown().await;
-                true
-            }
-            None => false,
-        }
+        let _ = entry.runtime.shutdown().await;
+        true
     }
 
-    /// Drop (and shut down) runtimes idle for longer than the TTL.
-    pub async fn sweep(&self) -> usize {
-        let mut expired = Vec::new();
-        {
-            let mut entries = self.entries.lock().await;
-            let drained: Vec<(String, Entry)> = entries.drain().collect();
-            for (id, entry) in drained {
-                if entry.last_used.elapsed() >= self.idle_ttl {
-                    expired.push(entry.runtime);
+    /// Drop and shut down runtimes idle for longer than the TTL.
+    ///
+    /// Entries with an active turn are never removed. The pool lock stays held
+    /// through shutdown so a new acquisition for the same session cannot mount
+    /// the session volume while the old container is still closing.
+    pub async fn reclaim_idle(&self) -> usize {
+        let mut state = self.state.lock().await;
+        let now = Instant::now();
+        let expired: Vec<String> = state
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                if entry.active.load(Ordering::SeqCst) == 0 {
+                    entry.last_used.lock().ok().and_then(|last| {
+                        (now.duration_since(*last) >= self.idle_ttl).then(|| id.clone())
+                    })
                 } else {
-                    entries.insert(id, entry);
+                    None
                 }
+            })
+            .collect();
+        let mut count = 0;
+        for id in expired {
+            if let Some(entry) = state.entries.remove(&id) {
+                let _ = entry.runtime.shutdown().await;
+                count += 1;
             }
-        }
-        let count = expired.len();
-        for runtime in expired {
-            let _ = runtime.shutdown().await;
         }
         count
     }
 
+    /// Backwards-compatible name for the idle sweep.
+    pub async fn sweep(&self) -> usize {
+        self.reclaim_idle().await
+    }
+
+    /// Whether `session` currently has a runtime slot (including a busy one).
+    pub async fn contains(&self, session: &str) -> bool {
+        self.state.lock().await.entries.contains_key(session)
+    }
+
     /// Number of live runtimes (diagnostics / tests).
     pub async fn len(&self) -> usize {
-        self.entries.lock().await.len()
+        self.state.lock().await.entries.len()
     }
 
     /// Whether no runtime is live.
     pub async fn is_empty(&self) -> bool {
         self.len().await == 0
+    }
+
+    /// Remove a session volume only while the session has no runtime and no
+    /// in-flight connect. The state lock stays held across the Docker call so a
+    /// racing acquisition waits and then recreates the volume with fresh labels
+    /// instead of mounting a volume being deleted.
+    pub async fn remove_volume_if_idle(
+        &self,
+        session: &str,
+        sandbox: &dyn agent_sandbox::Sandbox,
+        volume: &str,
+    ) -> Result<bool, agent_sandbox::SandboxError> {
+        let state = self.state.lock().await;
+        if state.entries.contains_key(session) || state.connecting.contains_key(session) {
+            return Ok(false);
+        }
+        sandbox.remove_volume(volume).await?;
+        Ok(true)
     }
 }
 
@@ -1269,6 +1431,43 @@ mod tests {
         assert_eq!(pool.sweep().await, 1);
         assert!(pool.is_empty().await);
         assert_eq!(pool.sweep().await, 0);
+    }
+
+    #[tokio::test]
+    async fn active_leases_are_not_swept_until_released() {
+        let connector = Arc::new(CountingConnector {
+            calls: AtomicUsize::new(0),
+            homes: Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let pool = pool(connector, 2, Duration::ZERO);
+        let lease = pool.acquire_lease("s1").await.expect("runtime");
+        assert!(pool.contains("s1").await);
+        assert_eq!(pool.sweep().await, 0);
+        assert!(pool.contains("s1").await);
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(pool.sweep().await, 1);
+        assert!(!pool.contains("s1").await);
+    }
+
+    #[tokio::test]
+    async fn a_stale_owner_fences_new_acquisitions() {
+        let connector = Arc::new(CountingConnector {
+            calls: AtomicUsize::new(0),
+            homes: Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let pool = pool(connector, 2, Duration::from_secs(60));
+        pool.set_accepting(false);
+        let err = pool
+            .acquire_lease("s1")
+            .await
+            .err()
+            .expect("fenced acquisition");
+        assert!(err.to_string().contains("not accepting"), "{err}");
+        pool.set_accepting(true);
+        assert!(pool.acquire_lease("s1").await.is_ok());
     }
 
     struct RecordingBridge {
