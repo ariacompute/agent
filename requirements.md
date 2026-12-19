@@ -261,6 +261,13 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
   surfaces its validation errors immediately. An older rejection for another
   version is only quoted in the survey. `--deployment-id` pins a known
   deployment and skips discovery.
+  A `FAILED` deployment is not always a validation rejection: Central Portal
+  also blocks publishing when the organization has exhausted its monthly
+  release count allowance, returned as a `common` error without a file path.
+  The gate recognizes that wording and reports an account quota with the
+  Portal's reset date and usage link instead of the "publish a new patch
+  version" advice, which would only spend another release slot. Genuine
+  per-file validation failures keep the existing reporting.
   The deployment listing (`GET /deployments`) is **not** in Sonatype's published
   Publisher API, so neither an unreadable listing nor a listing without this
   version's components is a failure: both print a bounded survey of what came

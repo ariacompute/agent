@@ -197,6 +197,8 @@ class MavenCentralGateTest(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("invalid signature", message)
         self.assertIn("FAILED", message)
+        self.assertIn("validation or publishing failed", message)
+        self.assertNotIn("account quota", message)
         self.assertNotIn("upload succeeded", message)
 
     def test_a_pending_deployment_is_matched_through_its_status_purls(self) -> None:
@@ -474,6 +476,80 @@ class MavenCentralGateTest(unittest.TestCase):
         self.assertIn("FAILED", message)
         self.assertIn("dep-rejected", message)
         self.assertIn("Missing required POM metadata", message)
+
+    def test_a_quota_blocked_deployment_reports_quota_not_a_bad_bundle(self) -> None:
+        """A monthly release limit is an account condition, not a bad bundle.
+
+        Publishing a new immutable patch version is the advice for a rejected
+        bundle; for a quota block it would only spend another release slot.
+        """
+        gate_settings = settings(version="1.20.0")
+        listing = {
+            "deployments": [
+                {
+                    "deploymentId": "dep-quota",
+                    "deploymentState": "FAILED",
+                    "deploymentComponents": [],
+                }
+            ]
+        }
+        errors = {
+            "common": [
+                "Publishing blocked: your organization has reached its monthly "
+                "release count limit. Grace period ended 2026-11-12. Usage "
+                "resets 2027-01-01. View usage: "
+                "https://central.sonatype.com/publishing/usage?org=ariacompute"
+            ]
+        }
+
+        def portal_handler(request: urllib.request.Request, *, timeout: float):
+            if request.method == "GET":
+                return json_response(listing)
+            return json_response(
+                {
+                    "deploymentId": "dep-quota",
+                    "deploymentState": "FAILED",
+                    "purls": [],
+                    "errors": errors,
+                }
+            )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(central_gate.GateError) as caught:
+                central_gate.run(
+                    gate_settings,
+                    portal=central_gate.Portal(
+                        gate_settings, FakeOpener(portal_handler)
+                    ),
+                    sleep=no_sleep,
+                    registry_opener=FakeOpener(
+                        lambda request, *, timeout: self.fail(
+                            "registry must not be queried"
+                        )
+                    ),
+                )
+        message = str(caught.exception)
+        self.assertIn("dep-quota", message)
+        self.assertIn("account quota", message)
+        self.assertIn("2027-01-01", message)
+        self.assertIn(
+            "https://central.sonatype.com/publishing/usage?org=ariacompute", message
+        )
+        self.assertIn("Do not bump the version", message)
+        self.assertNotIn("validation or publishing failed", message)
+
+    def test_quota_block_detail_only_matches_quota_wording(self) -> None:
+        detail = central_gate.quota_block_detail(
+            {"common": ["monthly release count limit reached"]}
+        )
+        self.assertIsNotNone(detail)
+        self.assertIn("Do not bump the version", detail)
+        self.assertNotIn("usage resets", detail)  # absent facts are not invented
+        self.assertIsNone(
+            central_gate.quota_block_detail(
+                {"agent-1.14.0.aar.asc": ["invalid signature"]}
+            )
+        )
 
     def test_a_stale_failed_deployment_does_not_fail_a_new_version(self) -> None:
         """An older rejection is visible in the survey but must not be blamed

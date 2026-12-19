@@ -588,6 +588,12 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   `purls=<none>` whose errors the gate discarded before a 30-minute repo1
   timeout; a stale (non-newest, other-version) rejection is only quoted in the
   survey, never blamed on the current release.
+  A `FAILED` deployment is not always a bad bundle: the Portal also refuses an
+  upload when the organization has spent its monthly release allowance (a
+  `common` error, no file path). That is an account quota, not a validation
+  defect, so the gate reports the Portal's reset date and usage link and says
+  explicitly not to bump the version or re-upload — a new release spends more
+  quota. Genuine validation failures still fail with their per-file errors.
 * Container images: the same `release.yml` builds `ariacompute/agent-cloud`,
   `ariacompute/agent-dsh-sandbox`, `ariacompute/agent-dsh-sandbox-base` and
   `ariacompute/agent-egress-proxy` for `linux/amd64` + `linux/arm64` on native

@@ -27,11 +27,17 @@ name: Publish Maven Central (com.ariacompute:agent)
 # until Portal validation has parsed the bundle, so discovery cannot rely on the
 # component purl/path: the helper also asks `POST /api/v1/publisher/status` about
 # the newest deployments (documented endpoint, returns `purls`) and fails
-# immediately on FAILED, printing the Portal's validation errors. A bundle
+# immediately on FAILED, printing the Portal's errors. A bundle
 # rejected before validation parsed it has NO purls either, so the newest
 # deployment (one upload per job, listing sorted by createTimestamp) is taken as
 # this job's upload and its errors are reported at once (v1.19.0: five newest
 # deployments FAILED with purls=<none>, errors dropped, 30-minute CDN timeout).
+# A FAILED deployment is not always a bad bundle: the Portal also blocks
+# publishing when the `ariacompute` org has spent its monthly release allowance
+# (`Publishing blocked: ... monthly release count limit`, a `common` error with
+# no file path). The gate reports that as an account quota with the Portal's
+# reset date and usage link, and explicitly does NOT advise a new patch version —
+# another release only spends more quota (v1.20.0: deployment d21bf981-...).
 # When the deployment still cannot be identified — the undocumented
 # `GET /deployments` lags, or is unavailable — the step warns and lets the repo1
 # poll below decide:

@@ -1961,6 +1961,46 @@ warnings`、`cargo test --workspace` **1622**、`cargo test --workspace --all-fe
 43541/43541 included，36 个 closing-delimiter artifacts 逐文件打印）。两轮覆盖率
 门禁先暴露 2 条新防御分支未覆盖，已补真回收定时扫描与「年轻孤儿卷」场景后转绿。
 
+## M58 — Maven 闸门把 Sonatype 月度发布配额耗尽误报成 bundle 验证失败
+
+`v1.20.0` 的 `publish-maven.yml` 闸门又把发布判红：
+
+`Central Portal deployment d21bf981-cbde-4ef5-9018-237f07951594 is FAILED;
+reporting the Portal's validation errors` → `validation or publishing failed:
+{"common": ["Publishing blocked: your organization has reached its monthly
+release count limit. Grace period ended 2026-11-12. Usage resets 2027-01-01.
+View usage: https://central.sonatype.com/publishing/usage?org=ariacompute"]}`
+
+这跟 M55/M56 修过的场景不一样：deployment 确实是 FAILED，Portal 的 errors 也
+确实打出来了（闸门本来就在做这件事），但失败原因不是 bundle 有问题，而是
+`ariacompute` 组织的月度发布次数用完了。错误挂在 `common` 而不是某个文件路径下
+——不是签名 / POM / 源码包缺陷。此时照旧提示「Central 版本不可变、发个新 patch
+版本」是反作用：新版本只会再消耗一个发布名额，而且配额要到 2027-01-01 才重置，
+怎么重跑都不会成功。之前多次修的是「怎么把 FAILED 的错误打出来」，这次要修的是
+「打出来之后按什么解释、给什么建议」。
+
+修法：
+
+- `quota_block_detail()`：把 Portal errors 拍平成文本，命中
+  `monthly release count limit` / `release count limit` / `monthly release limit`
+  即判为配额耗尽；从 Portal 原文抽 `Usage resets <date>` 与 usage URL，拼出可操作
+  的报错：这是账号配额而非 bundle 验证缺陷、重置日期、用量链接，并明确写
+  「不要 bump 版本或重传，等重置 / 降发布频率 / 升级套餐」。
+- `wait_until_published()` 在 FAILED 分支先走这个判定：命中就抛带上述说明的
+  `GateError`；没命中（真的签名错、POM 缺字段）保持原来的 `validation or
+  publishing failed` 路径不变，不误伤 M55/M56 的行为。
+- `check_registry()` 的 30 分钟超时报错不再一刀切建议发新 patch 版本，而是区分
+  「验证拒绝 → 新补丁版本」和「配额耗尽 → 等重置 / 升级套餐」，两种都不该重传
+  同一个版本。
+- discovery 里那句 `reporting the Portal's validation errors` 改成 `errors`，因为
+  配额错误不是 validation error。
+
+Verified：`python3 -m unittest discover -s tests -p 'test_maven_central.py'`
+**21/21**（新增：配额 FAILED → 报错含重置日期 / 用量链接 / 「不要 bump」且不再说
+`validation or publishing failed`；`quota_block_detail` 只匹配配额措辞、缺字段不
+臆造；真验证失败仍走旧路径）。发布侧要等 2027-01-01 配额重置（或升级 Sonatype
+套餐）才能成功，闸门现在会直接给出这个结论，而不是让人继续改 bundle / 发补丁。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

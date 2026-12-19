@@ -27,6 +27,12 @@ Two Portal facts shape this gate:
   listing sorted by createTimestamp). It is identified through `POST /status`
   and its errors are surfaced immediately (1.19.0 reported five FAILED
   deployments with empty purls and no errors in the log).
+* Not every FAILED deployment is a bad bundle. The Portal also blocks
+  publishing when the organization has exhausted its monthly release count
+  allowance, reported as a `common` error rather than a per-file validation
+  error. That is an account quota, not something a new patch version fixes;
+  bumping the version only spends more of the quota. It is reported as such,
+  with the reset date and usage link from the Portal's own message.
 
 ``POST /status`` runs first whenever the deployment is identified, so a bundle
 the Portal rejected fails the job immediately with the Portal's own validation
@@ -39,6 +45,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -61,6 +68,18 @@ MAX_CANDIDATES = 5
 # Validation errors are keyed by bundle file paths and can be long; keep the
 # bounded survey in the warning readable (the hard failure prints them in full).
 MAX_ERROR_CHARS = 600
+# A FAILED deployment is not always a bad bundle: Central Portal also refuses
+# uploads when the publishing organization has spent its monthly release
+# allowance. Sonatype phrases this as a `common` error, without a file path, so
+# the usual "fix the POM and publish a new patch version" advice is wrong — a
+# new release only spends more quota. Match the wording of that message.
+QUOTA_MARKERS = (
+    "monthly release count limit",
+    "release count limit",
+    "monthly release limit",
+)
+QUOTA_RESET_RE = re.compile(r"usage resets?\s+(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
+QUOTA_USAGE_RE = re.compile(r"https?://[^\s\"'},<>]+")
 Opener = Callable[..., Any]
 
 
@@ -77,6 +96,46 @@ def summarise_errors(errors: dict[str, Any]) -> str:
     if len(text) > MAX_ERROR_CHARS:
         return text[:MAX_ERROR_CHARS] + "..."
     return text
+
+
+def flatten_errors(errors: Any) -> str:
+    """Every Portal error string, joined, regardless of the payload shape."""
+    if isinstance(errors, dict):
+        return " ".join(flatten_errors(value) for value in errors.values())
+    if isinstance(errors, (list, tuple)):
+        return " ".join(flatten_errors(value) for value in errors)
+    return str(errors)
+
+
+def quota_block_detail(errors: dict[str, Any]) -> str | None:
+    """Actionable detail when the Portal blocked publishing over org quota.
+
+    ``None`` means the FAILED deployment is an ordinary validation rejection and
+    keeps the existing "invalid bundle" reporting. A quota block is an account
+    condition: the bundle is fine and the release simply has to wait for the
+    quota to reset (or for the plan to be upgraded), so the operator must not be
+    told to bump the version and try again.
+    """
+    text = flatten_errors(errors).strip()
+    if not any(marker in text.lower() for marker in QUOTA_MARKERS):
+        return None
+    parts = [
+        "Central Portal blocked publishing because the Sonatype organization has "
+        "reached its monthly release count limit — this is an account quota, "
+        "NOT a validation defect in the uploaded bundle"
+    ]
+    reset = QUOTA_RESET_RE.search(text)
+    if reset:
+        parts.append(f"usage resets {reset.group(1)}")
+    usage = QUOTA_USAGE_RE.search(text)
+    if usage:
+        parts.append(f"check usage at {usage.group(0).rstrip('.,;')}")
+    parts.append(
+        "Do not bump the version or re-upload — that will not lift the quota; "
+        "wait for the reset, reduce the release frequency, or upgrade the "
+        f"Sonatype plan. Portal said: {text}"
+    )
+    return "; ".join(parts)
 
 
 def normalise_purl(value: str) -> str:
@@ -355,7 +414,7 @@ class Portal:
             if report.is_our_rejection(self.settings, newest=first_candidate):
                 print(
                     f"Central Portal deployment {report.deployment_id} is FAILED; "
-                    "reporting the Portal's validation errors",
+                    "reporting the Portal's errors",
                     flush=True,
                 )
                 return report.deployment_id
@@ -449,6 +508,13 @@ class Portal:
             if report.state == "PUBLISHED":
                 return
             if report.state == "FAILED":
+                quota_detail = quota_block_detail(report.errors)
+                if quota_detail:
+                    raise GateError(
+                        f"Central Portal deployment {deployment_id} is FAILED: "
+                        f"{quota_detail}; see "
+                        "https://central.sonatype.com/publishing/deployments"
+                    )
                 details = json.dumps(report.errors, ensure_ascii=False, sort_keys=True)
                 raise GateError(
                     f"Central Portal deployment {deployment_id} entered "
@@ -502,9 +568,12 @@ def check_registry(
         f"{base} is still incomplete after {waited}s: {', '.join(missing)}. "
         f"{settings.target_purl} is not consumable: either the Portal rejected "
         "the bundle (check the deployment report — validation errors name the "
-        "offending file) or it never released. Central versions are immutable, "
-        "so a rejected bundle needs a new patch version, not a re-upload of the "
-        "same one; see https://central.sonatype.com/publishing/deployments"
+        "offending file), the organization exhausted its monthly release quota, "
+        "or it never released. Central versions are immutable: a validation "
+        "rejection needs a new patch version, while a quota block needs the "
+        "quota to reset or the plan to be upgraded — re-uploading the same "
+        "version helps in neither case; see "
+        "https://central.sonatype.com/publishing/deployments"
     )
 
 
