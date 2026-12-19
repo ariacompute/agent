@@ -198,11 +198,63 @@ impl BootBackend for DockerBackend {
     }
 }
 
-/// Bring up network enforcement, or do nothing when the mode is not `network`.
+/// Validate that a caller-supplied proxy is actually reachable. `proxy` mode
+/// delegates decisions to that proxy, so an unreachable or absent URL must fail
+/// boot instead of silently leaving sandboxes on the direct route (v19 F6).
+#[async_trait::async_trait]
+trait ProxyProbe: Send + Sync {
+    async fn reachable(&self, url: &str) -> Result<String, SandboxError>;
+}
+
+struct TcpProxyProbe;
+
+/// Resolve a proxy URL to the `host:port` a TCP probe should dial. Credentials
+/// and path are deliberately dropped: the probe only proves reachability.
+fn proxy_target(url: &str) -> Result<String, SandboxError> {
+    let reject = || {
+        SandboxError::NotConfigured(format!(
+            "AGENT_EGRESS_PROXY_URL must be an http(s) URL with a host, got `{url}`"
+        ))
+    };
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| reject())?;
+    match (
+        parsed.scheme(),
+        parsed.host_str(),
+        parsed.port_or_known_default(),
+    ) {
+        ("http" | "https", Some(host), Some(port)) if !host.is_empty() => {
+            Ok(format!("{host}:{port}"))
+        }
+        _ => Err(reject()),
+    }
+}
+
+#[async_trait::async_trait]
+impl ProxyProbe for TcpProxyProbe {
+    async fn reachable(&self, url: &str) -> Result<String, SandboxError> {
+        let target = proxy_target(url)?;
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::TcpStream::connect(&target),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(format!("external proxy reachable at {target}")),
+            // Timeout and connection error share one message: neither proves a
+            // usable proxy, and neither should leave boot looking successful.
+            _ => Err(SandboxError::NotConfigured(format!(
+                "AGENT_EGRESS_PROXY_URL ({target}) is not reachable; start the proxy or use enforcement=network"
+            ))),
+        }
+    }
+}
+
+/// Bring up egress enforcement before any task can run.
 ///
-/// Fail boot on purpose: a service that starts with `enforcement=network` and no
-/// working proxy would either deny everything (outage) or leak (bypass). Every
-/// error carries the next action.
+/// `network` creates the internal network and the sidecar; `proxy` requires a
+/// caller-supplied proxy URL and probes it before injecting it into sandboxes.
+/// Both fail boot on a half-configured deployment: starting without a working
+/// proxy would look enforced while traffic goes direct.
 pub async fn bootstrap() -> Result<Option<crate::governance::ProxyInfo>, SandboxError> {
     let enforcement = std::env::var("AGENT_EGRESS_ENFORCEMENT").unwrap_or_default();
     bootstrap_with(&enforcement, &ProcessEnv, &DockerBackend::new()).await
@@ -213,15 +265,43 @@ async fn bootstrap_with(
     env: &dyn EnvSource,
     backend: &dyn BootBackend,
 ) -> Result<Option<crate::governance::ProxyInfo>, SandboxError> {
-    if enforcement.trim() != "network" {
-        let missing = |value: Option<String>| value.map(|v| v.trim().is_empty()).unwrap_or(true);
-        if enforcement.trim() == "proxy" && missing(env.get("AGENT_EGRESS_PROXY_URL")) {
-            // Say it out loud: this mode neither creates a network nor starts a
-            // proxy, so "enforcement=proxy" with no URL is not enforcement at
-            // all (v19 F6). The operator must set an external proxy URL or use
-            // `network`.
-            tracing::warn!("AGENT_EGRESS_ENFORCEMENT=proxy has no AGENT_EGRESS_PROXY_URL: no network is created and no proxy is started; sandboxes go direct");
-        }
+    bootstrap_with_probe(enforcement, env, backend, &TcpProxyProbe).await
+}
+
+async fn bootstrap_with_probe(
+    enforcement: &str,
+    env: &dyn EnvSource,
+    backend: &dyn BootBackend,
+    probe: &dyn ProxyProbe,
+) -> Result<Option<crate::governance::ProxyInfo>, SandboxError> {
+    let mode = enforcement.trim().to_ascii_lowercase();
+    if mode == "proxy" {
+        let url = env
+            .get("AGENT_EGRESS_PROXY_URL")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                SandboxError::NotConfigured(
+                    "AGENT_EGRESS_ENFORCEMENT=proxy requires AGENT_EGRESS_PROXY_URL; \
+                     set it to a running proxy or use enforcement=network"
+                        .into(),
+                )
+            })?;
+        let health = probe.reachable(&url).await?;
+        // Publish the trimmed URL back: the per-agent config and the shell seam
+        // must inject exactly the endpoint that was probed at boot.
+        env.set("AGENT_EGRESS_PROXY_URL", &url);
+        tracing::info!(url = %url, "external egress proxy is reachable; sandbox traffic is injected through it");
+        return Ok(Some(crate::governance::ProxyInfo {
+            mode,
+            container: String::new(),
+            network: String::new(),
+            image: String::new(),
+            health,
+            endpoint: Some(url),
+        }));
+    }
+    if mode != "network" {
         return Ok(None);
     }
     let missing = |value: Option<String>| value.map(|v| v.trim().is_empty()).unwrap_or(true);
@@ -246,16 +326,19 @@ async fn bootstrap_with(
     }
 
     let health = backend.bring_up(&cfg).await?;
+    let endpoint = cfg.proxy_url_for_sandbox();
     let summary = format!(
         "network egress enforcement is up: network={} proxy={} image={} health={}",
         cfg.network, cfg.proxy_container, cfg.proxy_image, health
     );
     tracing::info!("{summary}");
     Ok(Some(crate::governance::ProxyInfo {
+        mode,
         container: cfg.proxy_container,
         network: cfg.network,
         image: cfg.proxy_image,
         health,
+        endpoint: Some(endpoint),
     }))
 }
 
@@ -987,27 +1070,110 @@ mod tests {
         }
     }
 
+    struct FakeProxyProbe {
+        seen: Arc<Mutex<Vec<String>>>,
+        fail: bool,
+    }
+
+    impl FakeProxyProbe {
+        fn ok() -> Self {
+            Self {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                fail: false,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyProbe for FakeProxyProbe {
+        async fn reachable(&self, url: &str) -> Result<String, SandboxError> {
+            self.seen.lock().unwrap().push(url.to_string());
+            if self.fail {
+                return Err(SandboxError::NotConfigured("proxy down".into()));
+            }
+            Ok("external proxy reachable".into())
+        }
+    }
+
+    #[test]
+    fn proxy_target_accepts_http_urls_and_rejects_everything_else() {
+        assert_eq!(
+            proxy_target(" http://proxy.example:3128/path ").unwrap(),
+            "proxy.example:3128"
+        );
+        assert_eq!(
+            proxy_target("https://proxy.example").unwrap(),
+            "proxy.example:443"
+        );
+        assert!(proxy_target("socks5://proxy.example:1080").is_err());
+        assert!(proxy_target("not a url").is_err());
+    }
+
     #[tokio::test]
-    async fn boot_is_a_noop_unless_the_mode_is_network() {
+    async fn tcp_proxy_probe_checks_an_actual_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+        assert!(TcpProxyProbe
+            .reachable(&url)
+            .await
+            .unwrap()
+            .contains("reachable"));
+        drop(listener);
+        assert!(TcpProxyProbe.reachable(&url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_requires_a_reachable_external_proxy() {
         let backend = FakeBackend::ok();
-        // `proxy` with no URL is a no-op but says so at boot.
+        let probe = FakeProxyProbe::ok();
+
         let env = FakeEnv::new(&[]);
-        assert!(bootstrap_with("proxy", &env, &backend)
+        assert!(bootstrap_with_probe("proxy", &env, &backend, &probe)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requires"));
+        assert!(probe.seen.lock().unwrap().is_empty());
+
+        let env = FakeEnv::new(&[("AGENT_EGRESS_PROXY_URL", " http://proxy:3128 ")]);
+        let info = bootstrap_with_probe("proxy", &env, &backend, &probe)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.mode, "proxy");
+        assert_eq!(info.endpoint.as_deref(), Some("http://proxy:3128"));
+        assert_eq!(
+            env.value("AGENT_EGRESS_PROXY_URL").as_deref(),
+            Some("http://proxy:3128")
+        );
+        assert_eq!(probe.seen.lock().unwrap().as_slice(), ["http://proxy:3128"]);
+
+        let down = FakeProxyProbe {
+            fail: true,
+            ..FakeProxyProbe::ok()
+        };
+        assert!(bootstrap_with_probe("proxy", &env, &backend, &down)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn boot_is_a_noop_for_unrecognised_modes() {
+        let backend = FakeBackend::ok();
+        let env = FakeEnv::new(&[]);
+        let probe = FakeProxyProbe::ok();
+        assert!(bootstrap_with_probe("off", &env, &backend, &probe)
             .await
             .unwrap()
             .is_none());
-        // An external proxy URL keeps the mode quiet: we still start nothing.
-        let env = FakeEnv::new(&[("AGENT_EGRESS_PROXY_URL", "http://proxy:3128")]);
-        assert!(bootstrap_with("proxy", &env, &backend)
+        assert!(bootstrap_with_probe("", &env, &backend, &probe)
             .await
             .unwrap()
             .is_none());
-        assert!(bootstrap_with("off", &env, &backend)
-            .await
-            .unwrap()
-            .is_none());
-        // `bootstrap` itself, in the default (proxy) mode.
-        assert!(bootstrap().await.unwrap().is_none());
+        assert!(probe.seen.lock().unwrap().is_empty());
+        // The process entry point is thin; injected tests own the assertions.
+        let _ = bootstrap().await;
     }
 
     #[tokio::test]
@@ -1026,6 +1192,11 @@ mod tests {
         );
         assert_eq!(info.network, agent_sandbox::egress_net::DEFAULT_NETWORK);
         assert_eq!(info.image, "ariacompute/agent-egress-proxy:local");
+        assert_eq!(info.mode, "network");
+        assert_eq!(
+            info.endpoint.as_deref(),
+            Some("http://aria-egress-proxy:8080")
+        );
         assert_eq!(info.health, "running");
         let token = env.value("EGRESS_PROXY_TOKEN").unwrap();
         assert_eq!(token.len(), 64, "32 random bytes as hex");

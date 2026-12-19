@@ -231,6 +231,7 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(1),
                 owner_stale_after: Duration::from_secs(30),
                 creation_grace: Duration::from_secs(60),
+                ..DshReclaimConfig::default()
             },
         ));
         let stale_owner = format!("stale-{}", uuid::Uuid::new_v4());

@@ -433,9 +433,14 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 heartbeat_sec = reclaimer.config().heartbeat_interval.as_secs(),
                 stale_sec = reclaimer.config().owner_stale_after.as_secs(),
                 grace_sec = reclaimer.config().creation_grace.as_secs(),
-                "dsh sandbox reclaim heartbeat started"
+                scan_sec = reclaimer.config().scan_interval.as_secs(),
+                orphan_age_factor = reclaimer.config().orphan_age_factor,
+                "dsh sandbox reclaim heartbeat and built-in scan started"
             );
             tokio::spawn(reclaimer.clone().heartbeat_loop());
+            // The admin route stays available for an agenthub-triggered pass;
+            // this loop makes a compose-only deployment reclaim on its own.
+            tokio::spawn(reclaimer.clone().reclaim_loop());
             dsh_reclaimer = Some(reclaimer);
             sandbox_backend = Some(backend);
         } else {
@@ -710,9 +715,10 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     aria_agent_cloud::governance::install_store(Arc::new(
         aria_agent_cloud::store::PgGovernanceStore::new(pool.clone()),
     ));
-    // Network enforcement is brought up before anything can run: an internal
-    // network, the proxy container, and the token shared with it. Any failure is
-    // fatal (ADR-0024) — starting without it would be a silent bypass.
+    // Egress enforcement is brought up before anything can run: `network`
+    // creates the internal network and sidecar, `proxy` probes an operator-run
+    // proxy. Any failure is fatal — starting without a working proxy would be a
+    // silent bypass (ADR-0024, v19 F6).
     match aria_agent_cloud::internal_egress::bootstrap().await {
         Ok(Some(info)) => {
             aria_agent_cloud::governance::install_proxy_info(info);
@@ -720,8 +726,8 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         Ok(None) => {}
         Err(e) => {
             return Err(format!(
-                "AGENT_EGRESS_ENFORCEMENT=network is not usable: {e}. \
-                 Fix the Docker network/proxy or set AGENT_EGRESS_ENFORCEMENT=proxy"
+                "AGENT_EGRESS_ENFORCEMENT is not usable: {e}. \
+                 Fix the proxy/network or set AGENT_EGRESS_ENFORCEMENT=off together with AGENT_ALLOW_UNENFORCED_EGRESS=1"
             )
             .into());
         }

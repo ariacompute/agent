@@ -249,7 +249,7 @@ cp .env.example .env
 | `DSH_HOME_ROOT` | `/app/.aria/dsh` | 每租户/每会话 `DSH_HOME` 的根目录（未设置时取 `.aria/dsh`）。 |
 | `DSH_POOL_MAX` | 启动时推导 | 每租户 dsh 运行时硬上限。未设置时启动阶段按宿主在线 CPU 与总内存推导：`max(1, min(floor(在线 CPU 数 / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`。显式正整数覆盖推导值（`0` 钳制为 `1`），非法值告警后回退推导。`container` 作用域的容器配额不会自动缩小这个宿主推导值，需要时应显式设置。运行期间该硬上限不变，实际池上限在下限与该上限之间调整。 |
 | `DSH_POOL_MIN` | `1` | 动态下限，必须 `>= 1` 且 `<=` 生效的 `DSH_POOL_MAX`。 |
-| `DSH_POOL_RUNTIME_CPU` / `DSH_POOL_RUNTIME_MEMORY` | `1.0` / `512m` | 仅在 `DSH_POOL_MAX` 未设置时用于推导默认上限的单 runtime 预算，不改变 `DSH_SANDBOX_*` 的实际限额。 |
+| `DSH_POOL_RUNTIME_CPU` / `DSH_POOL_RUNTIME_MEMORY` | `1.0` / `1g` | 仅在 `DSH_POOL_MAX` 未设置时用于推导默认上限的单 runtime 预算，不改变 `DSH_SANDBOX_*` 的实际限额。内存预算未显式设置时跟随 `DSH_SANDBOX_MEMORY`，推导出的上限不会超过沙箱真实可用内存。 |
 | `DSH_POOL_DYNAMIC` | `1` | 在硬上限下动态调整池上限，采样 CPU 与内存并应用到每个租户池；`0` 使用静态上限且不启动采样。 |
 | `DSH_POOL_LOAD_SCOPE` | `host` | `host` 采样宿主整体 CPU 负载与内存（宿主与 Docker Compose 默认；Compose 的 dsh 沙箱是 agent 容器 cgroup 之外的兄弟容器）；`container` 为显式 opt-in，只采样本进程自身 cgroup。 |
 | `DSH_POOL_SAMPLE_INTERVAL_SEC` | `10` | 动态采样间隔。 |
@@ -266,7 +266,8 @@ cp .env.example .env
 | `DSH_SANDBOX_VOLUME_PREFIX` | `aria-dsh` | 每会话卷名前缀。卷可跨容器驱逐复用，并在空闲或成为孤儿且超过宽限期后由回收流程删除；回收只删除带标签的容器/卷，不会删除 bind 模式的宿主目录。 |
 | `DSH_SANDBOX_CPUS` / `DSH_SANDBOX_MEMORY` / `DSH_SANDBOX_PIDS` | `1.0` / `1g` / `512` | harness 容器的资源预算，与 `SANDBOX_*` 相互独立——dsh 比一条 shell 命令重得多。 |
 | `DSH_SANDBOX_USER` / `DSH_SANDBOX_HARDEN` | `10001:10001` / `1` | 镜像内的非 root 用户，以及丢弃全部 capability + `no-new-privileges`。user 留空表示沿用镜像自带用户。 |
-| `DSH_RECLAIM_HEARTBEAT_SEC` / `DSH_RECLAIM_STALE_SEC` / `DSH_RECLAIM_GRACE_SEC` | `15` / `90` / `60` | dsh 沙箱回收：owner 心跳间隔、心跳被视为失效的时长（要求 `STALE_SEC >= 2 × HEARTBEAT_SEC`）、以及带标签容器/卷可被回收前的创建宽限期。由 agenthub 的管理员回收调用触发。 |
+| `DSH_RECLAIM_HEARTBEAT_SEC` / `DSH_RECLAIM_STALE_SEC` / `DSH_RECLAIM_GRACE_SEC` | `15` / `90` / `60` | dsh 沙箱回收：owner 心跳间隔、心跳被视为失效的时长（要求 `STALE_SEC >= 2 × HEARTBEAT_SEC`）、以及带标签容器/卷可被回收前的创建宽限期。 |
+| `DSH_RECLAIM_INTERVAL_SEC` / `DSH_RECLAIM_ORPHAN_AGE_FACTOR` | `300` / `3` | 内置的定时扫描间隔（纯 compose 部署无需 agenthub 也能回收），以及对端实例资源被删除前必须达到的额外年龄：`STALE_SEC × ORPHAN_AGE_FACTOR`。agenthub 仍可通过管理员路由提前触发。 |
 | `DSH_THINKING_FILTER_BIND` / `DSH_THINKING_FILTER_URL` | `127.0.0.1:0` / _（空）_ | 过滤器的监听地址，以及**容器**实际拨号的地址。容器里的 `127.0.0.1` 就是它自己，所以「沙箱 + 过滤器开启」必须两者都设（例如 `0.0.0.0:8787` 与 `http://172.17.0.1:8787`），否则启动失败。 |
 | `DSH_CA_CERT` | _（空）_ | 额外根证书 PEM **bundle** 的路径。它叠加到思考过滤器的 TLS 根（`webpki-roots` 之上），并以 `NODE_EXTRA_CA_CERTS` 传给 `dsh`；沙箱模式下每个会话会把该文件上传到 `<DSH_SANDBOX_ROOT>/ca.pem`。网关由私有 CA 签发时必须设置；文件缺失、为空或没有 PEM 证书时启动即失败（PEM 在启动期解析，两种 `DSH_THINKING_FILTER` 模式一致）。见 `docs/intranet-deployment.md`。 |
 | `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` / `GATEWAY_MODEL` | `https://gateway.ariacompute.com` / `your-api-key`（占位） / `ariacompute/ariamodel` | **两种运行时（`dsh` 与 `native`）共用**的模型网关配置。该值是网关根地址；`native` 追加 `/v1/chat/completions`，`dsh` 追加 `/anthropic/v1/messages`。不再回退 `OPENAI_*`。`dsh` 通过子进程白名单接收这些值。仅 stub/离线可留空。 |
@@ -285,7 +286,7 @@ cp .env.example .env
 | `AGENTHUB_MCP_RESOURCES` / `AGENTHUB_TIMEOUT_MS` | _(空)_ / `30000` | 可选的资源 id 逗号白名单（留空表示跟随 `agenthub.distribution` 绑定），以及 `tools/list` 与 `tools/call` 的单次超时（毫秒）。资源 id 只接受 agenthub 自身的形状——`[A-Za-z0-9._-]`、1–64 字符、且不是 `.` 或 `..`——因为它会被拼进 `tools/list` 的 URL；白名单与消息元数据里不合规的绑定都会告警丢弃。 |
 | `ARIA_WEB_SEARCH_URL` | _(空)_ → `web_search` 不可用 | 搜索端点模板，必须含 `{query}`（`{limit}` 可选），query 会百分号编码；端点需返回 `{"title", "url", "snippet"}` 的 JSON 数组，或把同样的数组放在顶层 `results` 键下（Scaff 即此格式）。留空则 `web_search` 不可用，`web_fetch` 照常可用。端点本身必须**公网可达**：`web_search` 会跑与 `web_fetch` 相同的公网闸门（拼写与解析地址），两者还都要过受治理的出网白名单。仓库发运的 `.env` 模板把它指向公网免密钥的 Scaff Search（`https://search.scaff.dev/api/search?q={query}&num={limit}`）；实际部署请替换或清空。 |
 | `RUST_LOG` | `info` | Rust 日志级别：`error` \| `warn` \| `info` \| `debug` \| `trace`。 |
-| `CLOUD_PORT` | `3000` | 对 `cloud` 服务**直连**暴露的主机端口（容器内始终监听 3000）。 |
+| `CLOUD_BIND_HOST` / `CLOUD_PORT` | `127.0.0.1` / `3000` | 对 `cloud` 服务**直连**暴露的主机地址与端口（容器内始终监听 3000）。模板默认绑回环，照抄不会把读写 API 暴露到局域网；只有确有其它主机直连需求时才设 `CLOUD_BIND_HOST=0.0.0.0`。正常流量走 nginx。 |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | sandbox 使用的 Docker Engine API 端点（DooD）。可改为远程 / DinD 守护进程。 |
 | `ARIA_DOCKER_SOCKET` | _(未设置)_ | 显式指定 sandbox socket 路径，优先于自动探测（如 macOS 的 `~/.docker/run/docker.sock`）。 |
 | `DOCKER_GID` | `998` | 宿主 `docker` 组（拥有 `/var/run/docker.sock`）的 GID。运行期镜像会重建该组并把非 root 用户 `aria` 加入，从而无需 `root` 即可访问 socket。 |
@@ -1454,7 +1455,7 @@ scripts/check-emudhra.sh /etc/ssl/certs/ca-certificates.crt
 | `AGENT_EGRESS_MODE` | `deny_all` | `deny_all` \| `allowlist` \| `denylist` |
 | `AGENT_EGRESS_ALLOW` | *（空）* | 模式为 `allowlist` 时可访问的主机（`*.` 表示子域） |
 | `AGENT_EGRESS_DENY` | *（空）* | 始终拒绝的主机 |
-| `AGENT_EGRESS_ENFORCEMENT` | `proxy` | `proxy` \| `network` \| `off`（需 `AGENT_ALLOW_UNENFORCED_EGRESS=1`） |
+| `AGENT_EGRESS_ENFORCEMENT` | `network` | `network`（sidecar + 内部网络） \| `proxy`（外部代理，启动探测） \| `off`（需 `AGENT_ALLOW_UNENFORCED_EGRESS=1`） |
 | `AGENT_ALLOW_UNENFORCED_EGRESS` | `0` | `AGENT_EGRESS_ENFORCEMENT=off` 的显式确认；不设置则启动失败。每次调用仍会以 `unenforced_egress` 记账。 |
 | `AGENT_AUDIT_DIR` | _(空)_ → `<workspace>/.aria/audit` | JSONL sink；`/v1/governance/audit/export` 返回 NDJSON |
 | `AGENT_AUDIT_RETENTION_DAYS` | `30` | `0` 表示永久保留 |
@@ -1470,7 +1471,7 @@ scripts/check-emudhra.sh /etc/ssl/certs/ca-certificates.crt
 
 ### `AGENT_EGRESS_ENFORCEMENT=network`
 
-`proxy`（默认）只是设置 `HTTP_PROXY`，无视它的二进制仍然有默认路由；`network` 则直接拿掉这条路由：
+`network`（模板默认）直接拿掉沙箱的默认路由，无视 `HTTP_PROXY` 的二进制也无法直连；`proxy` 把决策交给外部代理：启动必须给出 `AGENT_EGRESS_PROXY_URL` 并探测可达，否则失败，绝不静默退回直连：
 
 ```bash
 just egress-proxy-image                     # 构建 sidecar 镜像

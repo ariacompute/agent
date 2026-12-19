@@ -70,9 +70,11 @@ routes are mounted **only** when `AGENT_EGRESS_ENFORCEMENT=network`.
 
 `main` calls `bootstrap()` before serving. Network creation, proxy creation,
 attaching the proxy to both networks, and a running-container probe must all
-succeed. Any failure exits non-zero with the next action ("run in a container, or
-use enforcement=proxy"). There is no fallback to `proxy` mode: a silent downgrade
-is exactly the failure this mode exists to prevent.
+succeed. `proxy` mode likewise requires `AGENT_EGRESS_PROXY_URL` and probes it
+before injecting it into sandboxes; an absent or dead URL fails boot. Any failure
+exits non-zero with the next action ("run in a container, or set `off` with the
+explicit acknowledgement"). There is no fallback to another mode: a silent
+downgrade is exactly the failure this mode exists to prevent.
 
 ## Consequences
 

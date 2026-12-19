@@ -21,7 +21,10 @@ use crate::dsh_reclaim::DshPoolRegistry;
 
 pub const DEFAULT_MIN: usize = 1;
 pub const DEFAULT_RUNTIME_CPU: f64 = 1.0;
-pub const DEFAULT_RUNTIME_MEMORY: u64 = 512 * 1024 * 1024;
+/// Matches the default `DSH_SANDBOX_MEMORY` (1g): deriving a ceiling from a
+/// smaller budget could promise twice the memory the host actually has (v21
+/// N21-3).
+pub const DEFAULT_RUNTIME_MEMORY: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_CPU_LOW: f64 = 0.50;
 pub const DEFAULT_CPU_HIGH: f64 = 1.00;
@@ -135,7 +138,12 @@ impl DshPoolSizingConfig {
         };
         let runtime_memory = match value(&lookup, "DSH_POOL_RUNTIME_MEMORY") {
             Some(raw) => parse_positive_memory("DSH_POOL_RUNTIME_MEMORY", &raw)?,
-            None => DEFAULT_RUNTIME_MEMORY,
+            None => match value(&lookup, "DSH_SANDBOX_MEMORY") {
+                // The derived ceiling must budget what a sandbox actually
+                // consumes. An explicit derivation budget still wins.
+                Some(raw) => parse_positive_memory("DSH_SANDBOX_MEMORY", &raw)?,
+                None => DEFAULT_RUNTIME_MEMORY,
+            },
         };
         let dynamic = match value(&lookup, "DSH_POOL_DYNAMIC") {
             Some(raw) => parse_flag("DSH_POOL_DYNAMIC", &raw)?,
@@ -908,7 +916,7 @@ mod tests {
             DshPoolMaxSource::Derived {
                 online_cpus: 8,
                 cpu_slots: 8,
-                memory_slots: Some(32),
+                memory_slots: Some(16),
             }
         );
         assert!(cfg.dynamic);
@@ -919,13 +927,13 @@ mod tests {
         write(&p.online_cpus, "0-3\n");
         write(&p.meminfo, &meminfo(2 * 1024 * 1024, 2 * 1024 * 1024));
         let (cfg, _) = config_from(&[], p).unwrap();
-        assert_eq!(cfg.max, 4);
+        assert_eq!(cfg.max, 2, "2g of host memory funds two 1g sandboxes");
 
         let p = paths();
         write(&p.online_cpus, "0-7\n");
         write(&p.meminfo, &meminfo(1024 * 1024, 1024 * 1024));
         let (cfg, _) = config_from(&[], p).unwrap();
-        assert_eq!(cfg.max, 2);
+        assert_eq!(cfg.max, 1, "1g of host memory funds exactly one 1g sandbox");
 
         let p = paths();
         write(&p.online_cpus, "0\n");
@@ -971,14 +979,45 @@ mod tests {
 
         // Blank max behaves as unset and derives.
         let (cfg, _) = config_from(&[("DSH_POOL_MAX", "  ")], p).unwrap();
-        assert_eq!(cfg.max, 2);
+        assert_eq!(cfg.max, 1);
+    }
+
+    #[test]
+    fn derivation_budget_tracks_sandbox_memory_unless_overridden() {
+        let p = paths();
+        write(&p.online_cpus, "0-7\n");
+        write(&p.meminfo, &meminfo(16 * 1024 * 1024, 16 * 1024 * 1024));
+
+        let (cfg, _) = config_from(&[("DSH_SANDBOX_MEMORY", "2g")], p.clone()).unwrap();
+        assert_eq!(cfg.max, 8);
+        assert_eq!(
+            cfg.max_source,
+            DshPoolMaxSource::Derived {
+                online_cpus: 8,
+                cpu_slots: 8,
+                memory_slots: Some(8),
+            }
+        );
+
+        let (cfg, _) = config_from(
+            &[
+                ("DSH_SANDBOX_MEMORY", "2g"),
+                ("DSH_POOL_RUNTIME_MEMORY", "4g"),
+            ],
+            p.clone(),
+        )
+        .unwrap();
+        assert_eq!(cfg.max, 4, "an explicit derivation budget still wins");
+
+        let err = config_from(&[("DSH_SANDBOX_MEMORY", "bad")], p).unwrap_err();
+        assert!(err.contains("DSH_SANDBOX_MEMORY"), "{err}");
     }
 
     #[test]
     fn unparsable_max_derives_and_min_must_fit() {
         let p = paths();
         write(&p.online_cpus, "0-1\n");
-        write(&p.meminfo, &meminfo(1024 * 1024, 1024 * 1024));
+        write(&p.meminfo, &meminfo(2 * 1024 * 1024, 2 * 1024 * 1024));
         let (cfg, _) = config_from(&[("DSH_POOL_MAX", "many")], p.clone()).unwrap();
         assert_eq!(cfg.max, 2);
         assert!(matches!(cfg.max_source, DshPoolMaxSource::Derived { .. }));
@@ -1020,7 +1059,7 @@ mod tests {
             DshPoolMaxSource::Derived {
                 online_cpus: 4,
                 cpu_slots: 4,
-                memory_slots: Some(8),
+                memory_slots: Some(4),
             }
         );
     }
@@ -1577,7 +1616,7 @@ mod tests {
         ];
         let (cfg, _) = config_from(&blank, p.clone()).unwrap();
         assert_eq!(cfg.min, 1);
-        assert_eq!(cfg.max, 2);
+        assert_eq!(cfg.max, 1);
         assert!(cfg.dynamic);
         assert_eq!(cfg.sample_interval, DEFAULT_SAMPLE_INTERVAL);
         assert_eq!(cfg.cpu_low, DEFAULT_CPU_LOW);

@@ -135,6 +135,7 @@ MARKER = "LCOV_EXCL_LINE"
 # coverage gap: any unexecuted statement inside the block is still reported.
 CLOSERS = re.compile(r"^[\s\}\)\]\;,]+$")
 artifacts = 0
+artifact_sites = []
 
 with open(os.environ["LCOV"], encoding="utf8", errors="replace") as handle:
     for raw in handle:
@@ -165,6 +166,7 @@ for path, number in gaps:
         continue
     if CLOSERS.match(text):
         artifacts += 1
+        artifact_sites.append((path, number))
         continue
     print(f"{os.path.relpath(path, root)}:{number}: {text.strip()[:120]}")
 
@@ -181,7 +183,15 @@ print(f"\nlines measured: {covered}/{total} ({raw:.2f}%)")
 if excluded:
     print(f"excluded by `{MARKER}`: {excluded}")
 if artifacts:
-    print(f"closing-delimiter artifacts: {artifacts} (no statement; not counted)")
+    print(f"closing-delimiter artifacts (this run): {artifacts} (no statement; not counted)")
+    by_file = {}
+    for path, number in artifact_sites:
+        by_file.setdefault(path, []).append(number)
+    for path, numbers in sorted(
+        by_file.items(), key=lambda item: os.path.relpath(item[0], root)
+    ):
+        sites = ", ".join(str(number) for number in sorted(numbers))
+        print(f"  {os.path.relpath(path, root)}: {sites}")
 print(f"lines included: {covered}/{included} ({pct:.2f}%)")
 
 if missed > excluded + artifacts:

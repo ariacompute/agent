@@ -55,12 +55,61 @@ HTTP E2E 覆盖伸缩与生命周期，Kata/Cube 委托测试也不再依赖宿�
 ### 升级
 
 - 未设置 `DSH_POOL_MAX` 时不再使用过去固定的默认值 8，而是按宿主 CPU 与内存推导上限。
-  如果你依赖过旧默认值，请显式设置 `DSH_POOL_MAX=8`。动态伸缩默认开启；需要固定上限时
-  设置 `DSH_POOL_DYNAMIC=0`；当容器配额低于宿主推导结果时，请显式设置 `DSH_POOL_MAX`。
-- 回收仅在沙箱 dsh 运行时生效，依赖启动时自动执行的 Postgres 迁移，并由 agenthub 在每个
-  agent 实例上调用管理员回收路由触发。请保持
+  推导用的内存预算默认取 `DSH_SANDBOX_MEMORY`（1 GiB），因此上限不会给出沙箱实际吃不下
+  的两倍内存。如果你依赖过旧默认值，请显式设置 `DSH_POOL_MAX=8`。动态伸缩默认开启；
+  需要固定上限时设置 `DSH_POOL_DYNAMIC=0`；当容器配额低于宿主推导结果时，请显式设置
+  `DSH_POOL_MAX`。
+- 回收仅在沙箱 dsh 运行时生效，依赖启动时自动执行的 Postgres 迁移。cloud 进程现在每
+  `DSH_RECLAIM_INTERVAL_SEC`（默认 300 秒）自行扫描一次，纯 compose 部署无需 agenthub
+  也能回收；管理员路由仍可提前触发。对端实例的资源还必须老于
+  `DSH_RECLAIM_STALE_SEC × DSH_RECLAIM_ORPHAN_AGE_FACTOR` 才会被本实例删除。请保持
   `DSH_RECLAIM_STALE_SEC >= 2 × DSH_RECLAIM_HEARTBEAT_SEC`，否则启动失败。只会删除超过
   宽限期的带标签资源；未带标签的遗留 `aria-dsh-*` 资源与 bind 模式宿主目录需要手动清理。
+
+## Maven 诊断与不再重复的 dsh 回答
+
+v1.19.1 修的是两条交付路径，没有新增功能面。
+
+- Maven 发布闸门现在识别 Sonatype Portal 的 `FAILED` deployment 报告，并把校验错误
+  原样打进日志。以前这类报告被当成 "no purls" 丢掉，然后白等 CDN 传播；现在 bundle
+  被拒会立即失败并给出原因。v1.18.0–v1.19.1 的坐标仍被 Portal 拒收，因此没有进入
+  Maven Central；闸门修正让下一次尝试可以直接按错误修 bundle。
+- dsh 在拼最终答案前，对字节相同的连续 `assistant/message` 与
+  `assistant/message/committed` 帧去重。脚本化的一轮对话过去会重复返回同一答案，现在
+  只返回一次，经 A2A 路径也一样。回归测试驱动真实子进程，而不是 mock 通道。
+
+## 桥、凭据与部署模板的安全加固
+
+v1.19.0 是加固版本，过去它的说明被并进了 v1.18.0 章节。线路契约未变，但若干「看着
+配置了、实际仍会泄露或撞名」的路径被封住。
+
+- 凡是拼 URL 的 agenthub 资源 id 都先校验：A2A 消息里绑定的 id 与
+  `AGENTHUB_MCP_RESOURCES` 白名单都不例外。调用方无法诱导桥把部署方的 Bearer token
+  发到任意路径；`hub__<resource>__<tool>` 对 `_`、`-`、`.` 分别转义，标点不同但名字
+  相近的资源不再静默合并成一个被跳过的工具。
+- MCP 客户端调用 `no_proxy()`：集群内 agenthub 仍可直接访问，MCP 参数不会经过环境代理。
+- 种子迁移把所有临时表引用加上 `pg_temp.` 前缀，且绝不覆盖后继行中由运维写入的
+  instructions。
+- 发布模板里的 `AGENTHUB_API_KEY`、`AGENT_CLOUD_API_KEY` 与
+  `AGENT_CREDENTIAL_MASTER_KEY` 置空，已知示例值会被拒绝。凭据库以 `0600` 创建，
+  短口令与公开占位口令一律拒绝。`AGENT_CLOUD_API_KEY` 留空会让服务以 `default`
+  租户开放运行，暴露前必须在本地 `.env` 设置真实密钥。最早带上这些取值的**发布产物**
+  是 v1.19.1，而不是 v1.19.0。
+- 思考过滤器中继改为绑定宿主 Docker 网桥网关（`THINKING_FILTER_HOST`，默认
+  `172.17.0.1`），不再监听所有网卡。它本身没有认证，切勿放到局域网。
+- 只有在真有应答方时才广告 dsh 提问能力；`proxy` 出网模式也不再假装自己做了强制。
+- RSI 技能目录补上生产者；dsh 双向跳过 `redacted_thinking` 块，内置 adapter 才能
+  回放同一轮对话。
+
+## Seed 收敛与文档补齐
+
+v1.17.0 是 v1.16.0 功能版与 v1.18.0 桥接版之间的维护版本，没有新增 API 面。
+
+- 新迁移把遗留 `agent-demo` seed 收敛到 `agent-dsh`。v1.16.0 改了 demo agent 的名字，
+  结果两个 seed 指向同一个概念上的 agent；如果运维改过 `agent-demo` 而 `agent-dsh`
+  的 instructions 为空，迁移保留前者文本，然后删掉重复行。
+- README 与 `.env.example` 按改名后的代码刷新；两种语言的 v1.16.0 发布说明也一并补上
+  ——那个版本发布时没有自己的章节。
 
 ## agenthub MCP 资源走 A2A，以及在任何引擎上都照模板部署
 

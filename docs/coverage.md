@@ -41,34 +41,25 @@ numbers and not the toolchain cannot be reproduced (v19 N3).
 
 "Included" = every measured source line minus the two categories that carry no
 statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
-opt-outs (see below). A run with no opt-outs reads:
+opt-outs (see below). One recorded run with no opt-outs read:
 
 ```
-lines measured: 43266/43301 (99.92%)
-closing-delimiter artifacts: 35 (no statement; not counted)
-lines included: 43266/43266 (100.00%)
+lines measured: 43541/43577 (99.92%)
+closing-delimiter artifacts (this run): 36 (no statement; not counted)
+lines included: 43541/43541 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 
-The artifacts are all closing braces whose block did run: each is the end of an
-`if` / `if let` / `match` arm or of a `tokio::spawn` body, and llvm emits the
-empty arm of that branch as a zero-count region at the delimiter. The current
-run reports 35: nine in the agenthub bridge `hub_mcp.rs` (the early returns in
-`resources_from_message` / `list_tools`, the loop and `if let` bodies in
-`specs` / `call`, the request-recording hook in the loopback fixture, and that
-fixture's `tokio::spawn` body), five in `a2a/` (the `Done` arm and the `if let`
-blocks in `fail` and `cancel`, plus the push-URL and `metadata.answer` arms in
-`rpc.rs`), four in `rsi/` (the
-two eviction blocks in `ledger.rs` — both entered by a fresh-key and an
-over-window batch — and two `if let` assertions in `validate.rs` whose variant
-is asserted on the line above), four in `dsh/sandbox.rs` (the two `if let` label
-arms, a `map_err` body and a `tokio::spawn` body), four in the DSH pool
-`runtime.rs` (`if let Ok` lock arms and pool-trim loop arms), four in
-`cloud/dsh_pool_sizing.rs` (the CPU-count `if` arms and a test helper's
-`if let`), two in `cloud/dsh_reclaim.rs` (the `if let` volume-label arms in the
-orphan scan), two in `governance/proxy.rs` (one
-`tokio::spawn` body and the never-returning `pending_dial` helper), and one in
-`core/seams/tools.rs` (the same `if let` assertion shape).
+Those numbers are an **observation of that run**, not a fixed property of this
+tree. The artifact count and the per-file line numbers move with branch hits and
+with the llvm-cov version; `just cov-check` prints the count together with a
+per-file breakdown on every pass, and that local output is authoritative. The
+same run attributed its 36 artifacts to nine in the agenthub bridge
+`hub_mcp.rs`, five in `a2a/`, four in `rsi/`, four in `dsh/sandbox.rs`, four in
+the DSH pool `runtime.rs`, four in `cloud/dsh_pool_sizing.rs`, three in
+`cloud/dsh_reclaim.rs`, two in `governance/proxy.rs`, and one in
+`core/seams/tools.rs`. The script prints the exact file:line list, so the
+breakdown can be checked at the point of use instead of trusted from a document.
 
 The set is not fixed: extending the E2E suite to cancel a live run made
 `a2a/executor.rs:673` and `:696` report hits without touching their code, which

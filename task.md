@@ -1932,6 +1932,35 @@ Verified：`python3 -m unittest discover -s tests -p 'test_maven_central.py'` **
 repo1；stale FAILED 不误伤新版本、错误仍进 survey）。`v1.19.0` 仍是发布侧被拒，
 闸门现在会把 Portal 的验证错误直接打进 CI 日志，按错误修 bundle 后发新补丁版本。
 
+## M57 — v21 复核发现的行为与交付缺口
+
+本轮按 v21 评估修复九项，不改对外线路契约：
+
+- **F6**：`internal_egress::bootstrap()` 的 `proxy` 模式不再空转。缺
+  `AGENT_EGRESS_PROXY_URL` 或 URL 不可达都 fail boot；可达时把修剪后的 URL 回写环境，
+  并返回带 `mode=proxy`/`endpoint` 的 `ProxyInfo`。`network` 分支不变，模板默认改
+  为 `network`（`proxy` 需要外部代理，仍可用）。
+- **N5**：`HubMcp::specs()` 给外层资源循环加标签，工具表满时直接 `break 'resources`，
+  不再为注定丢弃的工具继续发 HTTP。回归用例断言只请求第一个资源。
+- **N21-2**：`DshReclaimer::reclaim_loop()` 随 cloud 进程启动，按
+  `DSH_RECLAIM_INTERVAL_SEC`（默认 300s）自扫；agenthub 管理路由保留为提前触发。
+- **N21-3**：`DSH_POOL_RUNTIME_MEMORY` 默认改为 1g，未显式设置时跟随
+  `DSH_SANDBOX_MEMORY`；推导上限不会按 512m 预算给出两倍内存。
+- **N21-4**：回收对端容器/卷叠加资源年龄条件，必须老于
+  `DSH_RECLAIM_STALE_SEC × DSH_RECLAIM_ORPHAN_AGE_FACTOR`（默认 3）才删，心跳抖动
+  不再等于租约到期。
+- **F4 / N3（姿态）/ N4 / N21-5**：补 v1.17.0 / v1.19.0 / v1.19.1 三个版本的
+  EN/CN 独立发布说明；compose 的默认 cloud 端口改绑 `CLOUD_BIND_HOST=127.0.0.1`；
+  artifact 计数改为「本次运行观测值 + 逐文件行号」由脚本打印，文档不再固定断言。
+  同步 README(_cn)、requirements §9/§10、AGENTS.md 5c 与测试约定、ADR-0024/0027、
+  `.env.example` 与 compose 模板。
+
+Verified：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D
+warnings`、`cargo test --workspace` **1622**、`cargo test --workspace --all-features`
+**1623**、`just cov-check` 两遍均 `lines included: 100.00%`（最终观测
+43541/43541 included，36 个 closing-delimiter artifacts 逐文件打印）。两轮覆盖率
+门禁先暴露 2 条新防御分支未覆盖，已补真回收定时扫描与「年轻孤儿卷」场景后转绿。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

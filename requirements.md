@@ -313,6 +313,10 @@ Six modules compose the agent platform. Each maps to a crate/deliverable.
 * Coverage is measured on lcov `DA:` records (one per source line), not on
   `llvm-cov --fail-under-lines`, which also counts duplicate records emitted for
   macro/generic instantiations.
+* Closing-delimiter artifacts are printed as a **per-run observation** with a
+  per-file breakdown, never as a fixed property of the tree: branch hits and the
+  llvm-cov version change the count. `docs/coverage.md` quotes an example run and
+  says explicitly that the local output is authoritative (v20 N3/N4, v21 N21-5).
 * `cargo fmt --all -- --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` must pass.
 
@@ -372,8 +376,14 @@ Tracked in `docs/followups/`:
   so the next prompt resumes its session; it is labelled and eventually removed
   by the reclaim pass (idle sessions, dead-owner/orphan containers and their
   volumes, after a creation grace window under a shared Postgres heartbeat and
-  advisory lock). Unlabelled legacy resources are untouched, and bind-mode host
-  directories are never deleted. `DSH_SANDBOX_MOUNT=bind` is available when the
+  advisory lock). The cloud process runs a built-in low-frequency scan
+  (`DSH_RECLAIM_INTERVAL_SEC`, default 300s) so a compose-only deployment
+  reclaims without agenthub; the admin route remains an early-trigger path.
+  A remote owner's resources must also outlive `DSH_RECLAIM_STALE_SEC ×
+  DSH_RECLAIM_ORPHAN_AGE_FACTOR` (default 3) before another instance deletes
+  them, so a heartbeat blip cannot evict a live session. Unlabelled legacy
+  resources are untouched, and bind-mode host directories are never deleted.
+  `DSH_SANDBOX_MOUNT=bind` is available when the
   two share a filesystem, and then the directory must be writable by
   `DSH_SANDBOX_USER` (Docker populates a volume from the image; it does not
   populate a bind source).
@@ -420,7 +430,16 @@ Tracked in `docs/followups/`:
   question with no provider is a JSON-RPC error, never an empty answer.
 * Each session gets its own `DSH_HOME` and workspace; the child environment is an
   allow-list; `~/.dsh` is never discovered. Runtimes are pooled per session with a
-  hard capacity and an idle TTL.
+  hard capacity and an idle TTL. When `DSH_POOL_MAX` is unset the ceiling is
+  derived from host CPUs and a per-runtime memory budget; that budget defaults
+  to `DSH_SANDBOX_MEMORY` (1 GiB), so the derived ceiling cannot promise more
+  memory than the sandbox containers actually consume. Under the ceiling a
+  dynamic sampler adjusts the live limit without interrupting leased turns.
+* Egress enforcement fails closed at boot. `network` (the compose-template
+  default) creates the internal network and sidecar. `proxy` requires an
+  operator-supplied `AGENT_EGRESS_PROXY_URL`, probes it for reachability and
+  injects it into sandboxes — a missing or dead proxy is a boot error, never a
+  silent direct route.
 * Seam contract matches dsh: roles `core`/`seam`/`bundle`/`service`, dsh spellings
   accepted as aliases, registration order = precedence, `dispose` releases in
   reverse assembly order, `service` keys reject providers.

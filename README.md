@@ -255,7 +255,7 @@ cp .env.example .env
 | `DSH_HOME_ROOT` | `/app/.aria/dsh` | Root for per-tenant/per-session `DSH_HOME` directories (unset resolves `.aria/dsh`). |
 | `DSH_POOL_MAX` | derived at boot | Hard ceiling on live harness runtimes per tenant. When unset, boot derives it from host online CPUs and total memory: `max(1, min(floor(online_cpus / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`. An explicit positive integer overrides it (`0` clamps to `1`); bad values warn and fall back to derivation. Container-scope quotas do not lower this host-derived default — set it explicitly when needed. At runtime the ceiling is unchanged, while the effective pool limit moves between the minimum and this ceiling. |
 | `DSH_POOL_MIN` | `1` | Dynamic lower bound, must be `>= 1` and `<=` the effective `DSH_POOL_MAX`. |
-| `DSH_POOL_RUNTIME_CPU` / `DSH_POOL_RUNTIME_MEMORY` | `1.0` / `512m` | Per-runtime budgets used only to derive an unset `DSH_POOL_MAX`; they do not alter `DSH_SANDBOX_*` limits. |
+| `DSH_POOL_RUNTIME_CPU` / `DSH_POOL_RUNTIME_MEMORY` | `1.0` / `1g` | Per-runtime budgets used only to derive an unset `DSH_POOL_MAX`; they do not alter `DSH_SANDBOX_*` limits. When the memory budget is unset it follows `DSH_SANDBOX_MEMORY`, so the derived ceiling never promises more memory than the sandbox containers can consume. |
 | `DSH_POOL_DYNAMIC` | `1` | Dynamic sizing under the ceiling. Samples host/container CPU + memory and adjusts each tenant pool; `0` keeps the static ceiling and starts no sampler. |
 | `DSH_POOL_LOAD_SCOPE` | `host` | `host` samples host-wide CPU load and memory (default for both host and Docker Compose; Compose dsh sandboxes are sibling containers outside the agent cgroup). `container` is explicit opt-in for this process's own cgroup only. |
 | `DSH_POOL_SAMPLE_INTERVAL_SEC` | `10` | Dynamic sampling interval. |
@@ -272,7 +272,8 @@ cp .env.example .env
 | `DSH_SANDBOX_VOLUME_PREFIX` | `aria-dsh` | Prefix for the per-session volume name. Volumes are reused across container eviction and removed by reclaim once idle or orphaned past the grace window; reclaim deletes labelled containers/volumes, never bind-mode host directories. |
 | `DSH_SANDBOX_CPUS` / `DSH_SANDBOX_MEMORY` / `DSH_SANDBOX_PIDS` | `1.0` / `1g` / `512` | Container budget for the harness, separate from `SANDBOX_*` — dsh is heavier than a shell command. |
 | `DSH_SANDBOX_USER` / `DSH_SANDBOX_HARDEN` | `10001:10001` / `1` | Non-root user inside the image, and drop-all-capabilities + `no-new-privileges`. An empty user keeps the image's own. |
-| `DSH_RECLAIM_HEARTBEAT_SEC` / `DSH_RECLAIM_STALE_SEC` / `DSH_RECLAIM_GRACE_SEC` | `15` / `90` / `60` | Dsh sandbox reclaim: owner heartbeat cadence, age after which an owner heartbeat is dead (`STALE_SEC >= 2 × HEARTBEAT_SEC`), and creation grace before labelled containers/volumes may be reclaimed. Triggered by agenthub's admin reclaim call. |
+| `DSH_RECLAIM_HEARTBEAT_SEC` / `DSH_RECLAIM_STALE_SEC` / `DSH_RECLAIM_GRACE_SEC` | `15` / `90` / `60` | Dsh sandbox reclaim: owner heartbeat cadence, age after which an owner heartbeat is dead (`STALE_SEC >= 2 × HEARTBEAT_SEC`), and creation grace before labelled containers/volumes may be reclaimed. |
+| `DSH_RECLAIM_INTERVAL_SEC` / `DSH_RECLAIM_ORPHAN_AGE_FACTOR` | `300` / `3` | Built-in scan interval (so a compose-only deployment reclaims without agenthub) and the extra age floor for another instance's resources: they must be older than `STALE_SEC × ORPHAN_AGE_FACTOR` before this instance deletes them. agenthub can still trigger an early pass through the admin route. |
 | `DSH_THINKING_FILTER_BIND` / `DSH_THINKING_FILTER_URL` | `127.0.0.1:0` / _(empty)_ | Where the filter listens, and the address the **container** dials. A container's `127.0.0.1` is itself, so a sandboxed deployment with the filter enabled must set both (e.g. `0.0.0.0:8787` and `http://172.17.0.1:8787`) or boot fails. |
 | `DSH_CA_CERT` | _(empty)_ | Path to an extra PEM **bundle** of roots. It is added to the thinking filter's TLS roots (on top of `webpki-roots`) and exported to `dsh` as `NODE_EXTRA_CA_CERTS`; in sandbox mode the file is uploaded to `<DSH_SANDBOX_ROOT>/ca.pem` once per session. Required for an HTTPS gateway signed by a private CA — a missing, empty or non-PEM file fails boot (the PEM is parsed at startup, in both `DSH_THINKING_FILTER` modes). See `docs/intranet-deployment.md`. |
 | `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` / `GATEWAY_MODEL` | `https://gateway.ariacompute.com` / `your-api-key` (placeholder) / `ariacompute/ariamodel` | Model gateway config shared by **both** `dsh` and `native`. The value is the gateway root; `native` appends `/v1/chat/completions` and `dsh` appends `/anthropic/v1/messages`. No `OPENAI_*` fallback. `dsh` receives the values through its child-process allow-list. Leave empty only for stub/offline runs. |
@@ -291,7 +292,7 @@ cp .env.example .env
 | `AGENTHUB_MCP_RESOURCES` / `AGENTHUB_TIMEOUT_MS` | _(empty)_ / `30000` | Optional comma-separated allow-list of resource ids (empty = whatever the `agenthub.distribution` binding names) and the per-call timeout for `tools/list` and `tools/call`. An id is accepted only in agenthub's own shape — `[A-Za-z0-9._-]`, 1–64 characters, and not `.` or `..` — because it is interpolated into the `tools/list` URL; a binding outside that set is dropped with a warning, from the allow-list and from the message metadata alike. |
 | `ARIA_WEB_SEARCH_URL` | _(empty)_ → `web_search` unavailable | Search endpoint template containing `{query}` (and optionally `{limit}`); the query is percent-encoded. It must answer a JSON array of `{"title", "url", "snippet"}`, or the same array under a top-level `results` key (as Scaff does). Empty disables `web_search`; `web_fetch` works without it. The endpoint itself must be **publicly reachable**: `web_search` runs the same public-target gate as `web_fetch` (spelling and resolved address), and both still need the governed egress allowlist. The shipped `.env` template points this at the public keyless Scaff Search endpoint (`https://search.scaff.dev/api/search?q={query}&num={limit}`); replace or clear it per deployment. |
 | `RUST_LOG` | `info` | Rust log filter: `error` \| `warn` \| `info` \| `debug` \| `trace`. |
-| `CLOUD_PORT` | `3000` | Host port published for **direct** access to the `cloud` service (the container always listens on 3000). |
+| `CLOUD_BIND_HOST` / `CLOUD_PORT` | `127.0.0.1` / `3000` | Host address and port published for **direct** access to the `cloud` service (the container always listens on 3000). Loopback is the template default: copying it does not expose the read/write API to the LAN. Set `CLOUD_BIND_HOST=0.0.0.0` only when another host needs direct access; normal traffic enters through nginx. |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker Engine API endpoint for the sandbox (DooD). Override for a remote / DinD daemon. |
 | `ARIA_DOCKER_SOCKET` | _(unset)_ | Explicit sandbox socket path; takes precedence over auto-discovery (e.g. `~/.docker/run/docker.sock` on macOS). |
 | `DOCKER_GID` | `998` | GID of the host `docker` group that owns `/var/run/docker.sock`. The runtime image recreates this group and adds the non-root `aria` user to it so the socket is reachable without `root`. |
@@ -1590,7 +1591,7 @@ adding a host here is enough to open the family for a fresh tenant (v11 F1).
 | `AGENT_EGRESS_MODE` | `deny_all` | `deny_all` \| `allowlist` \| `denylist` |
 | `AGENT_EGRESS_ALLOW` | *(empty)* | hosts reachable when mode is `allowlist` (`*.` = sub-domains) |
 | `AGENT_EGRESS_DENY` | *(empty)* | hosts always refused |
-| `AGENT_EGRESS_ENFORCEMENT` | `proxy` | `proxy` \| `network` \| `off` (needs `AGENT_ALLOW_UNENFORCED_EGRESS=1`) |
+| `AGENT_EGRESS_ENFORCEMENT` | `network` | `network` (sidecar + internal network) \| `proxy` (external, probed URL) \| `off` (needs `AGENT_ALLOW_UNENFORCED_EGRESS=1`) |
 | `AGENT_ALLOW_UNENFORCED_EGRESS` | `0` | Required acknowledgement for `AGENT_EGRESS_ENFORCEMENT=off`; without it, boot fails. Every call is still audited as `unenforced_egress`. |
 | `AGENT_AUDIT_DIR` | _(empty)_ → `<workspace>/.aria/audit` | JSONL sink; `/v1/governance/audit/export` returns NDJSON |
 | `AGENT_AUDIT_RETENTION_DAYS` | `30` | `0` keeps forever |
@@ -1607,8 +1608,10 @@ substituted at the boundary and never enters logs, events or audit records.
 
 ### `AGENT_EGRESS_ENFORCEMENT=network`
 
-`proxy` (default) only sets `HTTP_PROXY`; a binary that ignores it still has a
-default route. `network` removes the route instead:
+`network` (the template default) removes the sandbox's default route, so a
+binary that ignores `HTTP_PROXY` still cannot go direct. `proxy` delegates to an
+external proxy: boot requires `AGENT_EGRESS_PROXY_URL`, probes it, and fails
+closed instead of silently leaving sandboxes on the direct route.
 
 ```bash
 just egress-proxy-image                     # build the sidecar image

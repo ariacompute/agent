@@ -1,9 +1,10 @@
 //! Reclaim idle dsh sandbox sessions and containers left by dead owners.
 //!
-//! Scheduling lives in agenthub; the owning agent process executes the reclaim
-//! because only it knows whether a turn is still in flight. Container and volume
-//! labels plus a shared Postgres heartbeat make orphan cleanup safe when several
-//! agent processes share one Docker daemon.
+//! The owning agent process runs a low-frequency scan itself, so a compose-only
+//! deployment reclaims without agenthub; agenthub may trigger an early pass
+//! through the admin route. Only the owner knows whether a turn is still in
+//! flight. Container and volume labels plus a shared Postgres heartbeat make
+//! orphan cleanup safe when several agent processes share one Docker daemon.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +32,12 @@ pub struct DshReclaimConfig {
     pub heartbeat_interval: Duration,
     pub owner_stale_after: Duration,
     pub creation_grace: Duration,
+    /// Built-in low-frequency scan interval, so a compose deployment without
+    /// agenthub still reclaims idle sessions and orphaned resources.
+    pub scan_interval: Duration,
+    /// A remote owner must be stale for at least this many heartbeat windows
+    /// before its resources are considered dead (v21 N21-4).
+    pub orphan_age_factor: u64,
 }
 
 impl Default for DshReclaimConfig {
@@ -39,6 +46,8 @@ impl Default for DshReclaimConfig {
             heartbeat_interval: Duration::from_secs(15),
             owner_stale_after: Duration::from_secs(90),
             creation_grace: Duration::from_secs(60),
+            scan_interval: Duration::from_secs(300),
+            orphan_age_factor: 3,
         }
     }
 }
@@ -68,6 +77,12 @@ impl DshReclaimConfig {
                 "DSH_RECLAIM_GRACE_SEC",
                 60,
             )?),
+            scan_interval: Duration::from_secs(env_positive(
+                &lookup,
+                "DSH_RECLAIM_INTERVAL_SEC",
+                300,
+            )?),
+            orphan_age_factor: env_positive(&lookup, "DSH_RECLAIM_ORPHAN_AGE_FACTOR", 3)?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -85,7 +100,21 @@ impl DshReclaimConfig {
         if self.creation_grace.is_zero() {
             return Err("DSH_RECLAIM_GRACE_SEC must be > 0".into());
         }
+        if self.scan_interval.is_zero() {
+            return Err("DSH_RECLAIM_INTERVAL_SEC must be > 0".into());
+        }
+        if self.orphan_age_factor == 0 {
+            return Err("DSH_RECLAIM_ORPHAN_AGE_FACTOR must be > 0".into());
+        }
         Ok(())
+    }
+
+    /// Minimum age before another instance's resource may be deleted. A
+    /// heartbeat can blip for a minute; a resource older than three stale
+    /// windows is a much stronger signal that its owner is really gone.
+    fn orphan_age(&self) -> Duration {
+        self.owner_stale_after
+            .saturating_mul(self.orphan_age_factor.min(u32::MAX as u64) as u32)
     }
 }
 
@@ -219,6 +248,20 @@ impl DshReclaimer {
         }
     }
 
+    /// Periodic reclaim for deployments that do not run agenthub. The admin
+    /// route remains available for an on-demand pass from the control plane.
+    pub async fn reclaim_loop(self: Arc<Self>) {
+        let wait = self.config.scan_interval.max(Duration::from_secs(1));
+        let mut ticker = tokio::time::interval(wait);
+        loop {
+            ticker.tick().await;
+            let report = self.reclaim().await;
+            if report != ReclaimReport::default() {
+                tracing::info!(?report, "dsh reclaim: periodic scan finished");
+            }
+        }
+    }
+
     fn set_pool_acceptance(&self, accepting: bool) {
         let pools: Vec<Arc<DshPool>> = {
             let registry = self.pools.lock().expect("dsh pool registry poisoned");
@@ -276,14 +319,13 @@ impl DshReclaimer {
 
         let now = unix_now();
         let grace = self.config.creation_grace.as_secs();
+        let orphan_age = self.config.orphan_age().as_secs();
         let mut kept_volumes: HashSet<String> = HashSet::new();
 
         for container in containers {
             let owner = container.labels.get(OWNER_LABEL).map(String::as_str);
             let created = created_at(&container.labels);
-            let old_enough = created
-                .map(|at| now.saturating_sub(at) >= grace as i64)
-                .unwrap_or(false);
+            let age = age_secs(created, now);
             let Some(owner) = owner else {
                 // Resources without complete ownership stay untouched, but their
                 // volume must not be mistaken for an unused one.
@@ -294,7 +336,9 @@ impl DshReclaimer {
             };
             let keep = !should_remove_container(
                 owner,
-                old_enough,
+                age,
+                grace,
+                orphan_age,
                 live_owners.contains(owner),
                 self.instance_id.as_str(),
                 self.is_locally_live(&container.labels).await,
@@ -330,7 +374,14 @@ impl DshReclaimer {
             let Some(created) = created_at(&volume.labels) else {
                 continue;
             };
-            if now.saturating_sub(created) < grace as i64 {
+            let age = age_secs(Some(created), now);
+            if age < grace {
+                continue;
+            }
+            // A remote owner with a merely stale heartbeat still owns a young
+            // volume; deleting it on a 90-second blip was the v21 N21-4 risk.
+            let owner = volume.labels.get(OWNER_LABEL).map(String::as_str);
+            if owner != Some(self.instance_id.as_str()) && age < orphan_age {
                 continue;
             }
             let local = match (
@@ -398,12 +449,20 @@ impl DshReclaimer {
 
 fn should_remove_container(
     owner: &str,
-    old_enough: bool,
+    age_secs: u64,
+    grace_secs: u64,
+    orphan_age_secs: u64,
     owner_heartbeat_live: bool,
     self_id: &str,
     locally_live: bool,
 ) -> bool {
-    if !old_enough {
+    if age_secs < grace_secs {
+        return false;
+    }
+    // Only another instance's heartbeat is a lease proxy. Require the
+    // resource itself to be older than several stale windows before acting on
+    // a heartbeat gap (v21 N21-4).
+    if owner != self_id && age_secs < orphan_age_secs {
         return false;
     }
     let live = if owner == self_id {
@@ -416,6 +475,12 @@ fn should_remove_container(
 
 fn created_at(labels: &HashMap<String, String>) -> Option<i64> {
     labels.get(CREATED_LABEL)?.trim().parse::<i64>().ok()
+}
+
+fn age_secs(created: Option<i64>, now: i64) -> u64 {
+    created
+        .map(|at| now.saturating_sub(at).max(0) as u64)
+        .unwrap_or(0)
 }
 
 fn unix_now() -> i64 {
@@ -731,6 +796,8 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(1),
                 owner_stale_after: Duration::from_secs(30),
                 creation_grace: Duration::from_secs(60),
+                scan_interval: Duration::from_secs(300),
+                orphan_age_factor: 3,
             },
         )
     }
@@ -787,6 +854,8 @@ mod tests {
             "DSH_RECLAIM_HEARTBEAT_SEC" => Some(" 5 ".into()),
             "DSH_RECLAIM_STALE_SEC" => Some("20".into()),
             "DSH_RECLAIM_GRACE_SEC" => Some("10".into()),
+            "DSH_RECLAIM_INTERVAL_SEC" => Some("45".into()),
+            "DSH_RECLAIM_ORPHAN_AGE_FACTOR" => Some("4".into()),
             _ => None,
         };
         assert_eq!(env_positive(&lookup, "DSH_RECLAIM_UNUSED", 7), Ok(7));
@@ -794,6 +863,9 @@ mod tests {
         assert_eq!(custom.heartbeat_interval, Duration::from_secs(5));
         assert_eq!(custom.owner_stale_after, Duration::from_secs(20));
         assert_eq!(custom.creation_grace, Duration::from_secs(10));
+        assert_eq!(custom.scan_interval, Duration::from_secs(45));
+        assert_eq!(custom.orphan_age_factor, 4);
+        assert_eq!(custom.orphan_age(), Duration::from_secs(80));
 
         let bad = |key: &str, value: &str| {
             DshReclaimConfig::from_lookup(|candidate| (candidate == key).then(|| value.to_string()))
@@ -805,6 +877,10 @@ mod tests {
         assert!(bad("DSH_RECLAIM_GRACE_SEC", "0").contains("must be > 0"));
         assert!(bad("DSH_RECLAIM_HEARTBEAT_SEC", "60").contains("at least twice"));
         assert!(bad("DSH_RECLAIM_GRACE_SEC", "nope").contains("positive integer"));
+        assert!(bad("DSH_RECLAIM_INTERVAL_SEC", "0").contains("must be > 0"));
+        assert!(bad("DSH_RECLAIM_INTERVAL_SEC", "nope").contains("positive integer"));
+        assert!(bad("DSH_RECLAIM_ORPHAN_AGE_FACTOR", "0").contains("must be > 0"));
+        assert!(bad("DSH_RECLAIM_ORPHAN_AGE_FACTOR", "nope").contains("positive integer"));
     }
 
     #[test]
@@ -823,6 +899,18 @@ mod tests {
             ..DshReclaimConfig::default()
         };
         assert!(zero_grace.validate().unwrap_err().contains("GRACE_SEC"));
+
+        let zero_scan = DshReclaimConfig {
+            scan_interval: Duration::ZERO,
+            ..DshReclaimConfig::default()
+        };
+        assert!(zero_scan.validate().unwrap_err().contains("INTERVAL_SEC"));
+
+        let zero_factor = DshReclaimConfig {
+            orphan_age_factor: 0,
+            ..DshReclaimConfig::default()
+        };
+        assert!(zero_factor.validate().unwrap_err().contains("AGE_FACTOR"));
     }
 
     #[tokio::test]
@@ -885,15 +973,29 @@ mod tests {
 
     #[test]
     fn container_removal_policy_preserves_grace_and_live_owners() {
+        // grace, then the remote-owner age floor, then the heartbeat itself.
         assert!(!should_remove_container(
-            "self", false, false, "self", false
+            "self", 10, 60, 90, false, "self", false
         ));
-        assert!(!should_remove_container("self", true, false, "self", true));
-        assert!(should_remove_container("self", true, false, "self", false));
-        assert!(should_remove_container("dead", true, false, "self", false));
-        assert!(!should_remove_container("live", true, true, "self", false));
-        assert!(!should_remove_container("live", false, true, "self", false));
+        assert!(!should_remove_container(
+            "self", 100, 60, 90, false, "self", true
+        ));
+        assert!(should_remove_container(
+            "self", 100, 60, 90, false, "self", false
+        ));
+        assert!(!should_remove_container(
+            "dead", 70, 60, 90, false, "self", false
+        ));
+        assert!(should_remove_container(
+            "dead", 100, 60, 90, false, "self", false
+        ));
+        assert!(!should_remove_container(
+            "live", 100, 60, 90, true, "self", false
+        ));
         assert!(created_at(&container_labels(None, "nope", None)).is_none());
+        assert_eq!(age_secs(None, 1000), 0);
+        assert_eq!(age_secs(Some(2000), 1000), 0);
+        assert_eq!(age_secs(Some(900), 1000), 100);
         assert!(unix_now() > 0);
     }
 
@@ -913,6 +1015,7 @@ mod tests {
         let self_id = "self".to_string();
         let old = (unix_now() - 3600).to_string();
         let now = unix_now().to_string();
+        let recent = (unix_now() - 75).to_string();
         backend.add_container("c-legacy", container_labels(None, &old, Some("legacy-vol")));
         backend.add_container(
             "c-live",
@@ -936,6 +1039,10 @@ mod tests {
             container_labels(Some("dead"), &now, Some("fresh-vol")),
         );
         backend.add_container(
+            "c-recent-remote",
+            container_labels(Some("dead"), &recent, Some("recent-remote-vol")),
+        );
+        backend.add_container(
             "c-bad-created",
             container_labels(Some("dead"), "nope", None),
         );
@@ -957,6 +1064,8 @@ mod tests {
         }
         backend.add_volume("bad-created-vol", vol_labels("nope", None, None));
         backend.add_volume("recent-vol", vol_labels(&now, None, None));
+        backend.add_volume("recent-remote-vol", vol_labels(&recent, None, None));
+        backend.add_volume("recent-orphan-vol", vol_labels(&recent, None, None));
         backend.add_volume("orphan-vol", vol_labels(&old, None, None));
         backend.add_volume(
             "local-idle-vol",
@@ -984,6 +1093,10 @@ mod tests {
         assert!(!removed_c.contains(&"c-self-live".to_string()));
         assert!(!removed_c.contains(&"c-fail".to_string()));
         assert!(!removed_c.contains(&"c-fresh".to_string()));
+        assert!(
+            !removed_c.contains(&"c-recent-remote".to_string()),
+            "a 75-second heartbeat gap must not delete a remote owner's young container"
+        );
         let removed_v = backend.removed_volumes.lock().unwrap().clone();
         assert!(removed_v.contains(&"orphan-vol".to_string()));
         assert!(removed_v.contains(&"local-idle-vol".to_string()));
@@ -993,6 +1106,14 @@ mod tests {
         assert!(!removed_v.contains(&"self-live-vol".to_string()));
         assert!(!removed_v.contains(&"fail-vol".to_string()));
         assert!(!removed_v.contains(&"fresh-vol".to_string()));
+        assert!(
+            !removed_v.contains(&"recent-remote-vol".to_string()),
+            "the same age floor protects a remote owner's young volume"
+        );
+        assert!(
+            !removed_v.contains(&"recent-orphan-vol".to_string()),
+            "an unreferenced young volume is also protected from a heartbeat blip"
+        );
         assert!(!removed_v.contains(&"bad-created-vol".to_string()));
         assert!(!removed_v.contains(&"recent-vol".to_string()));
         assert_eq!(store.prunes(), 0);
@@ -1008,6 +1129,39 @@ mod tests {
         assert_eq!(report, ReclaimReport::default());
         assert_eq!(store.prunes(), 1);
         assert_eq!(store.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn reclaim_loop_runs_without_an_external_scheduler() {
+        let backend = Arc::new(FakeBackend::default());
+        let old = (unix_now() - 3600).to_string();
+        backend.add_container("c-old", container_labels(Some("dead"), &old, None));
+        let store = Arc::new(FakeStore::new(vec![]));
+        let pools: DshPoolRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let reclaimer = Arc::new(DshReclaimer::with_store(
+            backend.clone(),
+            pools,
+            store.clone(),
+            DshReclaimConfig {
+                scan_interval: Duration::from_millis(50),
+                ..DshReclaimConfig::default()
+            },
+        ));
+        let task = tokio::spawn(reclaimer.reclaim_loop());
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        task.abort();
+        assert!(
+            store.commits() >= 1,
+            "the built-in timer must call reclaim() in a compose deployment"
+        );
+        assert!(
+            backend
+                .removed_containers
+                .lock()
+                .unwrap()
+                .contains(&"c-old".to_string()),
+            "the periodic pass must actually reclaim, not just tick"
+        );
     }
 
     #[tokio::test]
@@ -1060,6 +1214,7 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(1),
                 owner_stale_after: Duration::from_secs(3),
                 creation_grace: Duration::from_secs(1),
+                ..DshReclaimConfig::default()
             },
         ));
         let task = tokio::spawn(reclaimer.clone().heartbeat_loop());

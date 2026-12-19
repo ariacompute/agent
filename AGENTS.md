@@ -125,10 +125,12 @@ kept as an explicit `native` fallback (ADR-0019).
    state are orthogonal — never report one as the other. Credential rotation has
    no cache window. Idle detection uses five signals (HTTP, exec, processes,
    connections, jobs), never inbound HTTP alone. See ADR-0021..0025.
-5c. **Egress enforcement modes are not interchangeable.** `proxy` sets
-   `HTTP_PROXY`; `network` removes the default route (Docker `internal` network +
-   `aria-agent-egress-proxy` sidecar, ADR-0024) and **fails boot** if the network,
-   the image or the running proxy is missing — never fall back to `proxy`. The
+5c. **Egress enforcement modes are not interchangeable.** `proxy` requires an
+   operator-supplied `AGENT_EGRESS_PROXY_URL`, probes it and injects it; a missing
+   or dead proxy **fails boot** instead of going direct. `network` removes the
+   default route (Docker `internal` network + `aria-agent-egress-proxy` sidecar,
+   ADR-0024) and **fails boot** if the network, the image or the running proxy is
+   missing — never fall back to `proxy`. The
    sidecar holds no secrets or policy: it calls `/internal/egress/*` with
    `X-Aria-Proxy-Token`, and those routes exist only when enforcement is
    `network`. Sandbox identity comes from the `aria.tenant_id` / `aria.session_id`
@@ -482,7 +484,14 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
 * **Tooling is pinned**: `rust-toolchain.toml` (`channel = "stable"`) and
   `cargo-llvm-cov >= 0.9.0` (checked by `scripts/coverage.sh`). Rust 1.100 moved
   artifacts out of `target/debug/deps`; older llvm-cov fails at report time with
-  "No filenames specified!" *after* the tests ran.
+  "No filenames specified!" *after* the tests ran. Exact versions matter when
+  quoting artifact counts, so `docs/coverage.md` names the pair used for its
+  example run.
+* **Artifact counts are observations, not constants**: the closing-delimiter
+  counter moves with branch hits and llvm-cov version. `scripts/coverage.sh`
+  prints the count plus a per-file line breakdown on every pass; `docs/coverage.md`
+  labels its number as an example and defers to the local output (v20 N3/N4,
+  v21 N21-5).
 * **Outbound gate has two halves**: `is_public_url` on the spelling and
   `agent_core::seams::dns_guard::PublicResolver` (feature `dns-guard`) on the
   resolved address. A literal-IP URL never reaches a resolver — that is why a

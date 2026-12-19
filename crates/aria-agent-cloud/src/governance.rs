@@ -231,11 +231,18 @@ impl GovernanceStore for MemoryGovernanceStore {
 /// Network-enforcement proxy as observed at boot.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProxyInfo {
+    /// `network` for the sidecar, `proxy` for an externally supplied proxy.
+    #[serde(default)]
+    pub mode: String,
+    /// Empty for an external proxy: there is no sidecar container to name.
     pub container: String,
     pub network: String,
     pub image: String,
     /// Boot-time probe result (`running` / `unknown` / the probe error).
     pub health: String,
+    /// Reachable proxy URL, present for both modes.
+    #[serde(default)]
+    pub endpoint: Option<String>,
 }
 
 /// Everything the governance routes need.
@@ -584,7 +591,7 @@ pub struct StatusResponse {
     pub metering: bool,
     pub credentials_configured: bool,
     pub sandbox_configured: bool,
-    /// Present only when network enforcement is on.
+    /// Present when either enforcing mode (`network` or a probed `proxy`) is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyInfo>,
 }
@@ -1521,10 +1528,12 @@ mod tests {
         install_store(store.clone());
         assert!(!install_store(store), "the first writer wins");
         let info = ProxyInfo {
+            mode: "network".into(),
             container: "aria-egress-proxy".into(),
             network: "aria-egress".into(),
             image: "img".into(),
             health: "running".into(),
+            endpoint: Some("http://aria-egress-proxy:8080".into()),
         };
         install_proxy_info(info.clone());
         assert!(!install_proxy_info(info), "the first writer wins");

@@ -266,7 +266,13 @@ impl HubMcp {
         }
         let mut tools = Vec::new();
         let mut routes = HashMap::new();
-        for resource in &resources {
+        'resources: for resource in &resources {
+            if tools.len() >= MAX_TOOLS {
+                // The table is full: every remaining resource would be fetched
+                // only for its tools to be discarded by the inner cap (v20 N5).
+                tracing::warn!(limit = MAX_TOOLS, "hub_mcp: tool table truncated");
+                break 'resources;
+            }
             if !is_valid_resource_id(resource) {
                 tracing::warn!(resource = %resource, "hub_mcp: skipping an invalid MCP resource id");
                 continue;
@@ -1052,6 +1058,27 @@ mod tests {
             .specs(&["many".into()], None, PermissionPreset::ReadOnly, "s1")
             .await;
         assert_eq!(tools.len(), MAX_TOOLS, "the table is truncated at the cap");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_full_tool_table_stops_fetching_later_resources() {
+        let (base, server, seen) = spawn_logged(false).await;
+        let hub = HubMcp::new(cfg(&base));
+        let (tools, _) = hub
+            .specs(
+                &["many".into(), "agentmem".into()],
+                None,
+                PermissionPreset::ReadOnly,
+                "s1",
+            )
+            .await;
+        assert_eq!(tools.len(), MAX_TOOLS, "the cap still holds");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["/api/resources/many/mcp/tools"],
+            "no request may be sent for a resource whose tools cannot fit"
+        );
         server.abort();
     }
 

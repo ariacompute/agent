@@ -58,13 +58,16 @@ containers in LRU order when shrinking and preserves active leases. Containers c
 (`aria.dsh.managed`, `aria.dsh.owner`, `aria.dsh.volume_name`, `aria.dsh.created_at`
 plus tenant/session ids); volumes are pre-created with `aria.dsh.volume`,
 tenant/session and creation labels (not owner, because a volume can be reused
-across restarts). A periodic reclaim pass — scheduled by agenthub as an admin-only
-`POST /v1/admin/dsh-sandboxes/reclaim` on every agent instance — evicts idle
-pooled sessions (never one with an active lease) and removes labelled containers
-and their named volumes once idle or once ownership is stale. Agent instances
-publish heartbeats in the shared Postgres `dsh_sandbox_instances` table; a scan
-serialised by an advisory lock treats an owner as live only while its heartbeat
-is fresh, and waits out a creation grace window before touching anything. Only
+across restarts). A periodic reclaim pass evicts idle pooled sessions (never one with an active
+lease) and removes labelled containers and their named volumes once idle or once
+ownership is stale. The cloud process runs the pass itself every
+`DSH_RECLAIM_INTERVAL_SEC`, so a compose-only deployment works without agenthub;
+agenthub may call the admin-only `POST /v1/admin/dsh-sandboxes/reclaim` for an
+early pass. Agent instances publish heartbeats in the shared Postgres
+`dsh_sandbox_instances` table; a scan serialised by an advisory lock treats an
+owner as live only while its heartbeat is fresh, waits out a creation grace
+window, and for a remote owner also requires the resource to be older than
+`DSH_RECLAIM_STALE_SEC × DSH_RECLAIM_ORPHAN_AGE_FACTOR` before deleting it. Only
 resources with complete ownership labels are ever removed, and a volume is kept
 whenever any kept or failed container still references it. Legacy/unlabelled
 `aria-dsh-*` resources are left alone because ownership cannot be proven.

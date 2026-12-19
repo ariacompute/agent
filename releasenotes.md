@@ -80,16 +80,80 @@ depend on a host Docker daemon.
 ### Upgrading
 
 - An unset `DSH_POOL_MAX` now derives a ceiling from host CPU and memory
-  instead of using the old fixed default of 8. If you relied on that default,
-  set `DSH_POOL_MAX=8` explicitly. Dynamic sizing is enabled by default; set
-  `DSH_POOL_DYNAMIC=0` for a fixed ceiling, or set `DSH_POOL_MAX` explicitly
-  when the container quota is lower than what the host derivation produces.
-- Reclaim applies only when sandboxed dsh runs, requires the Postgres
-  migration (run at boot), and is triggered when agenthub calls the admin
-  reclaim route on each agent instance. Keep
-  `DSH_RECLAIM_STALE_SEC >= 2 × DSH_RECLAIM_HEARTBEAT_SEC`, or boot fails.
-  Only labelled resources past the grace window are deleted; unlabelled legacy
-  `aria-dsh-*` resources and bind-mode host directories require manual cleanup.
+  instead of using the old fixed default of 8. The derivation budget defaults
+  to `DSH_SANDBOX_MEMORY` (1 GiB), so the ceiling cannot promise twice the
+  memory a sandbox can actually consume. If you relied on the old fixed
+  default, set `DSH_POOL_MAX=8` explicitly. Dynamic sizing is enabled by
+  default; set `DSH_POOL_DYNAMIC=0` for a fixed ceiling, or set `DSH_POOL_MAX`
+  explicitly when the container quota is lower than the host derivation.
+- Reclaim applies only when sandboxed dsh runs and requires the Postgres
+  migration (run at boot). The cloud process now scans every
+  `DSH_RECLAIM_INTERVAL_SEC` (default 300s), so a compose-only deployment
+  reclaims without agenthub; the admin route remains an early-trigger path.
+  A remote owner's resources must also outlive
+  `DSH_RECLAIM_STALE_SEC × DSH_RECLAIM_ORPHAN_AGE_FACTOR` before this instance
+  deletes them. Keep `DSH_RECLAIM_STALE_SEC >= 2 × DSH_RECLAIM_HEARTBEAT_SEC`,
+  or boot fails. Only labelled resources past the grace window are deleted;
+  unlabelled legacy `aria-dsh-*` resources and bind-mode host directories
+  require manual cleanup.
+
+## Maven diagnostics and a dsh answer that stops repeating itself
+
+v1.19.1 tightens two delivery paths rather than adding a feature.
+
+- The Maven publish gate now recognises Sonatype Portal's `FAILED` deployment
+  reports and prints the validation errors verbatim. Previously it discarded
+  those reports as "no purls" and waited for CDN propagation; now a rejected
+  bundle fails fast with the reason in the CI log. The coordinates for
+  v1.18.0–v1.19.1 were still rejected by Portal, so they were not published to
+  Maven Central; the gate change makes the next attempt actionable.
+- dsh de-duplicates byte-identical consecutive `assistant/message` and
+  `assistant/message/committed` frames before composing the final answer. A
+  scripted turn that used to return the same answer twice now returns it once,
+  including through the A2A path. The regression test drives the real child
+  process rather than a mocked channel.
+
+## Security hardening across the bridge, credentials and the deploy template
+
+v1.19.0 is the hardening release whose notes were previously folded into the
+v1.18.0 section. It keeps the same wire contract but closes several paths that
+looked configured while leaking or colliding.
+
+- Agenthub resource ids are validated before a URL is built, both for ids bound
+  in an A2A message and for `AGENTHUB_MCP_RESOURCES`. The bridge cannot be
+  steered into sending the deployment's Bearer token to an arbitrary path, and
+  `hub__<resource>__<tool>` escapes `_`, `-` and `.` distinctly so punctuation
+  differences no longer collide into one skipped tool.
+- The MCP client calls `no_proxy()`: an in-cluster agenthub stays reachable and
+  the environment proxy never sees MCP arguments.
+- The seed migration prefixes every temporary-table reference with `pg_temp.`
+  and never overwrites operator-written instructions in the successor row.
+- `AGENTHUB_API_KEY`, `AGENT_CLOUD_API_KEY` and `AGENT_CREDENTIAL_MASTER_KEY`
+  are empty in the published template; known example values are refused. The
+  credential store creates its file with `0600` and rejects short or published
+  master keys. An empty `AGENT_CLOUD_API_KEY` runs the service open as the
+  `default` tenant, so set a real key locally before exposing it. The shipped
+  v1.19.1 artifacts, not the v1.19.0 ones, were the first to carry these values.
+- The thinking-filter relay is bound to the host's Docker bridge gateway
+  (`THINKING_FILTER_HOST`, default `172.17.0.1`) instead of every interface.
+  It has no authentication, so keep it off the LAN.
+- dsh questions are advertised only when a runtime can answer them, and the
+  `proxy` egress mode reports what it does instead of claiming enforcement.
+- The RSI skill catalog gained a producer, and dsh skips `redacted_thinking`
+  blocks in both directions so the bundled adapter can replay a turn.
+
+## Seed convergence and documentation catch-up
+
+v1.17.0 is a maintenance release between the v1.16.0 feature drop and the
+v1.18.0 bridge work. It does not add a new API surface.
+
+- A new migration converges the legacy `agent-demo` seed onto `agent-dsh`.
+  v1.16.0 renamed the demo agent, which left two seeds pointing at the same
+  conceptual agent; deployments that had customised `agent-demo` keep its
+  instructions when `agent-dsh` has none, and the duplicate is removed.
+- The README files and `.env.example` were refreshed to match the code after
+  the rename, and the v1.16.0 release notes were added in both languages —
+  that version had shipped without its own section.
 
 ## agenthub MCP resources over A2A, and a template that deploys on any engine
 

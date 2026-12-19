@@ -137,20 +137,23 @@ services:
       DSH_RECLAIM_HEARTBEAT_SEC: ${DSH_RECLAIM_HEARTBEAT_SEC:-15}
       DSH_RECLAIM_STALE_SEC: ${DSH_RECLAIM_STALE_SEC:-90}
       DSH_RECLAIM_GRACE_SEC: ${DSH_RECLAIM_GRACE_SEC:-60}
+      # Built-in scan: agenthub is optional; the cloud process reclaims on its
+      # own every 300s. A remote owner's resources must also outlive
+      # STALE_SEC × ORPHAN_AGE_FACTOR before another instance deletes them.
+      DSH_RECLAIM_INTERVAL_SEC: ${DSH_RECLAIM_INTERVAL_SEC:-300}
+      DSH_RECLAIM_ORPHAN_AGE_FACTOR: ${DSH_RECLAIM_ORPHAN_AGE_FACTOR:-3}
       # GATEWAY_BASE_URL / GATEWAY_API_KEY / GATEWAY_MODEL come from `env_file`
       # above and configure BOTH harnesses (`dsh` and `native`). The dsh
       # child-process bridge maps them to the names dsh expects; nothing is
       # inherited from the rest of the environment.
-      # Governed egress (ADR-0025/0024). `network` is the enforced mode: on boot
-      # this service creates the `aria-egress` internal network and starts the
-      # proxy container itself (so the proxy is NOT a compose service), then runs
-      # every sandbox on that network. The proxy image must exist locally:
-      #   just egress-proxy-image
-      # `proxy` (default) only injects proxy env with no network isolation, so
-      # AGENT_EGRESS_NETWORK stays empty unless network mode is selected; an
-      # unconditional `aria-egress` here makes every sandbox join a network that
-      # was never created.
-      AGENT_EGRESS_ENFORCEMENT: ${AGENT_EGRESS_ENFORCEMENT:-proxy}
+      # Governed egress (ADR-0025/0024). `network` is the default enforced mode:
+      # on boot this service creates the `aria-egress` internal network and
+      # starts the proxy container itself (so the proxy is NOT a compose
+      # service), then runs every sandbox on that network. The proxy image must
+      # exist locally: just egress-proxy-image. `proxy` injects only an external
+      # proxy URL and now fails boot unless that proxy is reachable; `off`
+      # requires AGENT_ALLOW_UNENFORCED_EGRESS=1.
+      AGENT_EGRESS_ENFORCEMENT: ${AGENT_EGRESS_ENFORCEMENT:-network}
       EGRESS_PROXY_IMAGE: ${EGRESS_PROXY_IMAGE:-ariacompute/agent-egress-proxy:local}
       AGENT_EGRESS_NETWORK: ${AGENT_EGRESS_NETWORK:-}
       # Address the proxy container uses to reach this service (the proxy is
@@ -176,9 +179,12 @@ services:
       - credentials:/app/.aria/credentials
       # Private-CA gateway: uncomment together with DSH_CA_CERT above.
       # - ./certs/intranet-ca.pem:/etc/aria/ca.pem:ro
-    # Direct access to the cloud API (debug / when nginx is not needed).
+    # Direct access to the cloud API (debug / when nginx is not needed). Bound
+    # to loopback by default: copying this template must not expose the
+    # read/write API to the LAN. Set CLOUD_BIND_HOST=0.0.0.0 only when another
+    # host really needs direct access; normal traffic enters through nginx.
     ports:
-      - "${CLOUD_PORT:-3000}:3000"
+      - "${CLOUD_BIND_HOST:-127.0.0.1}:${CLOUD_PORT:-3000}:3000"
       # Container-reachable thinking filter (sandbox dials 172.17.0.1:8787).
       # The relay has NO authentication, so publish it only on the host's
       # Docker bridge address, never on 0.0.0.0: a sandbox still reaches it via
