@@ -20,7 +20,7 @@ depend on a host Docker daemon.
   per-tenant hard ceiling. When unset, boot derives it from host online CPUs and
   total memory:
   `max(1, min(floor(online_cpus / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`
-  (defaults `1.0` CPU / `512m` per runtime). An explicit positive integer
+  (defaults `1.0` CPU / `1g` per runtime). An explicit positive integer
   overrides it; `0` clamps to `1`, and a non-integer warns and falls back to
   derivation. The derivation uses host resources, not a container quota, so set
   `DSH_POOL_MAX` explicitly when the quota is much lower than the host.

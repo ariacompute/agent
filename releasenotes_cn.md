@@ -15,7 +15,7 @@ HTTP E2E 覆盖伸缩与生命周期，Kata/Cube 委托测试也不再依赖宿�
 - **未显式设置时，硬上限随宿主容量推导** —— `DSH_POOL_MAX` 仍是每租户硬上限。未设置时
   启动阶段按宿主在线 CPU 与总内存推导：
   `max(1, min(floor(online_cpus / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`
-  （每 runtime 默认 `1.0` CPU / `512m`）。显式正整数覆盖推导值；`0` 钳制为 `1`，
+  （每 runtime 默认 `1.0` CPU / `1g`）。显式正整数覆盖推导值；`0` 钳制为 `1`，
   非整数会告警并回退到推导值。推导看的是宿主资源而不是容器配额，所以容器配额远低于宿主
   时应显式设置 `DSH_POOL_MAX`。`DSH_POOL_MIN` 必须至少为 `1` 且不大于生效上限；非法的
   下限、阈值或采样间隔会使启动失败。
