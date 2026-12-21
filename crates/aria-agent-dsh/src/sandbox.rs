@@ -273,15 +273,53 @@ fn volume_name(prefix: &str, tenant: &str, leaf: &str) -> String {
         .collect()
 }
 
-/// Pack the shared skill catalog as a tar whose top level is `skills/`, so it
-/// extracts into `<cwd>/.aria` and lands where dsh looks.
+/// Pack the shared skill catalog as a tar whose top level is `.dsh/skills/`, so
+/// it extracts into `<cwd>` and lands where dsh 0.3 discovers project skills.
 pub fn skill_catalog_tar(catalog: &Path) -> Option<Vec<u8>> {
     if !catalog.is_dir() {
         return None;
     }
     let mut builder = tar::Builder::new(Vec::new());
-    if builder.append_dir_all("skills", catalog).is_err() {
+    if builder.append_dir_all(".dsh/skills", catalog).is_err() {
         return None;
+    }
+    builder.into_inner().ok()
+}
+
+/// Stdio MCP bridge loaded by the dsh profile overlay.
+pub const HUB_MCP_BRIDGE_SCRIPT: &str = include_str!("agenthub_mcp_bridge.py");
+
+/// dsh profile overlay that mounts the agenthub MCP bridge as one server row.
+/// Values are read by `!!js` from the child environment, so no credential is
+/// ever written into the patch file itself.
+pub fn hub_mcp_patch(script_path: &str) -> String {
+    format!(
+        "- insert:\n    - id: mcp-server-agenthub\n      name: '@deepseek-ai/dsh-mcp-manager/server'\n      config:\n        serverName: agenthub\n        transport: stdio\n        command: python3\n        args: ['{script}']\n        env:\n          AGENTHUB_MCP_BASE_URL: !!js process.env.AGENTHUB_MCP_BASE_URL\n          AGENTHUB_MCP_API_KEY: !!js process.env.AGENTHUB_MCP_API_KEY\n          AGENTHUB_MCP_RESOURCES: !!js process.env.AGENTHUB_MCP_RESOURCES\n",
+        script = script_path
+    )
+}
+
+/// Pack the bridge script and its patch as a tar extracted into `<cwd>/.aria`.
+pub fn hub_mcp_bridge_tar(script_path: &str) -> Option<Vec<u8>> {
+    let patch = hub_mcp_patch(script_path);
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, bytes) in [
+        (
+            "dsh/agenthub_mcp_bridge.py",
+            HUB_MCP_BRIDGE_SCRIPT.as_bytes(),
+        ),
+        ("dsh/mcp.patch.yml", patch.as_bytes()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        if header.set_path(path).is_err() {
+            return None;
+        }
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        if builder.append(&header, bytes).is_err() {
+            return None;
+        }
     }
     builder.into_inner().ok()
 }
@@ -520,15 +558,31 @@ async fn prepare(
     if let Some(tar) = skill_catalog_tar(&cfg.skill_catalog()) {
         sandbox
             .sandbox
-            .copy_in(handle, &aria_dir, tar)
+            .copy_in(handle, &cwd, tar)
             .await
             .map_err(|e| CoreError::Config(format!("dsh sandbox skill catalog: {e}")))?;
     }
-    let mut attached = AttachedSpec::command(vec![
+    let mut args = vec![
         sandbox.bin.clone(),
         "--profile".to_string(),
         SDK_PROFILE.to_string(),
-    ]);
+    ];
+    if !cfg.hub_mcp_resources.is_empty() {
+        let script = container_path(&cwd, ".aria/dsh/agenthub_mcp_bridge.py");
+        let patch = container_path(&cwd, ".aria/dsh/mcp.patch.yml");
+        if let Some(tar) = hub_mcp_bridge_tar(&script) {
+            sandbox
+                .sandbox
+                .copy_in(handle, &aria_dir, tar)
+                .await
+                .map_err(|e| CoreError::Config(format!("dsh sandbox agenthub MCP bridge: {e}")))?;
+            args.push("--patch".to_string());
+            args.push(patch);
+        } else {
+            tracing::warn!("cannot pack the agenthub MCP bridge for dsh");
+        }
+    }
+    let mut attached = AttachedSpec::command(args);
     attached.workdir = Some(cwd);
     sandbox
         .sandbox
@@ -1128,10 +1182,10 @@ mod tests {
             .unwrap();
         let record = stub.snapshot();
         let (target, tar) = record.copies.first().expect("uploaded");
-        assert_eq!(target, "/aria/session/cwd/.aria");
+        assert_eq!(target, "/aria/session/cwd");
         assert!(
-            tar.windows(7).any(|w| w == b"skills/"),
-            "tar has no skills/"
+            tar.windows(12).any(|w| w == b".dsh/skills/"),
+            "tar has no .dsh/skills/"
         );
         drop(record);
         runtime.shutdown().await.unwrap();

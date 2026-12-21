@@ -137,6 +137,9 @@ pub struct DshConfig {
     /// `skills` tool family and RSI's sink use); tests and non-standard
     /// deployments pin it explicitly.
     pub skills: Option<PathBuf>,
+    /// MCP resource ids exposed to dsh through the agenthub bridge. Empty means
+    /// no bridge files are generated and the child starts unchanged.
+    pub hub_mcp_resources: Vec<String>,
     /// PEM bundle trusted by the harness (intranet / private-CA gateways).
     ///
     /// Host mode forwards it as `NODE_EXTRA_CA_CERTS`; sandbox mode uploads the
@@ -175,6 +178,7 @@ impl DshConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             extra_env: Vec::new(),
             skills: None,
+            hub_mcp_resources: Vec::new(),
             ca_cert: ca_cert_from_env(),
             session_root: root.to_path_buf(),
             session: session.to_string(),
@@ -229,6 +233,13 @@ impl DshConfig {
     /// Append an environment entry passed to the child.
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Bind agenthub MCP resources into this dsh session through the bridge.
+    /// An empty list leaves the child's tool table untouched.
+    pub fn with_hub_mcp_resources(mut self, resources: Vec<String>) -> Self {
+        self.hub_mcp_resources = resources;
         self
     }
 
@@ -314,7 +325,7 @@ impl DshConfig {
     ///
     /// One catalog for every consumer: `FilesystemSkills` reads it, RSI's sink
     /// writes it, and [`link_skill_catalog`] mirrors it into the workspace at
-    /// `<cwd>/.aria/skills` where dsh looks. Resolution lives in
+    /// `<cwd>/.dsh/skills` where dsh looks. Resolution lives in
     /// [`agent_core::seams::shared_skill_catalog`] so the three cannot drift
     /// apart (ADR-0026).
     pub fn skill_catalog(&self) -> PathBuf {
@@ -392,9 +403,10 @@ impl DshConfig {
 ///
 /// Best effort by design: a session must still start when the catalog cannot be
 /// linked, because a missing skill degrades capability rather than invalidating a
-/// turn. dsh resolves skills from `<cwd>/.aria/skills`, so mirroring the shared
-/// catalog there is the whole integration — aria's own tool family reads the
-/// catalog directly and needs no link.
+/// turn. dsh 0.3 discovers project skills from `<cwd>/.dsh/skills` (and
+/// `<cwd>/.agents/skills`), so mirroring the shared catalog there is the whole
+/// integration — aria's own tool family reads the catalog directly and needs no
+/// link.
 fn link_skill_catalog(cfg: &DshConfig) {
     let catalog = cfg.skill_catalog();
     if !catalog.is_dir() {
@@ -402,7 +414,7 @@ fn link_skill_catalog(cfg: &DshConfig) {
         // `skill_list` look configured when it is not.
         return;
     }
-    let parent = cfg.cwd.join(".aria");
+    let parent = cfg.cwd.join(".dsh");
     let link = parent.join("skills");
     if std::fs::symlink_metadata(&link).is_ok() {
         return;
@@ -503,6 +515,31 @@ impl DshRuntime {
     }
 }
 
+/// Write the agenthub MCP bridge into the host-mode workspace. Returns the
+/// patch path dsh must load; `None` means no resources are bound to this agent.
+fn prepare_hub_mcp_bridge(cfg: &DshConfig) -> Option<PathBuf> {
+    if cfg.hub_mcp_resources.is_empty() {
+        return None;
+    }
+    let dir = cfg.cwd.join(".aria").join("dsh");
+    let script = dir.join("agenthub_mcp_bridge.py");
+    let patch = dir.join("mcp.patch.yml");
+    if std::fs::create_dir_all(&dir).is_err() {
+        tracing::warn!(dir = %dir.display(), "cannot create the agenthub MCP bridge directory");
+        return None;
+    }
+    if std::fs::write(&script, crate::sandbox::HUB_MCP_BRIDGE_SCRIPT).is_err() {
+        tracing::warn!(path = %script.display(), "cannot write the agenthub MCP bridge");
+        return None;
+    }
+    let body = crate::sandbox::hub_mcp_patch(&script.to_string_lossy());
+    if std::fs::write(&patch, body).is_err() {
+        tracing::warn!(path = %patch.display(), "cannot write the agenthub MCP profile patch");
+        return None;
+    }
+    Some(patch)
+}
+
 /// Host transport: a real child process in a workspace this process owns.
 fn host_transport(cfg: &DshConfig) -> Result<StdioTransport, CoreError> {
     std::fs::create_dir_all(&cfg.home).map_err(|e| {
@@ -520,7 +557,11 @@ fn host_transport(cfg: &DshConfig) -> Result<StdioTransport, CoreError> {
     // dsh runs tools in its own workspace, so a skill distilled by RSI has to
     // be visible *there*, not only in the aria sandbox root.
     link_skill_catalog(cfg);
-    let args = vec!["--profile".to_string(), SDK_PROFILE.to_string()];
+    let mut args = vec!["--profile".to_string(), SDK_PROFILE.to_string()];
+    if let Some(patch) = prepare_hub_mcp_bridge(cfg) {
+        args.push("--patch".to_string());
+        args.push(patch.to_string_lossy().to_string());
+    }
     StdioTransport::spawn(
         &cfg.bin,
         &args,
@@ -1136,15 +1177,15 @@ mod tests {
     #[test]
     fn a_distilled_skill_reaches_the_dsh_workspace() {
         let dir = tempfile::tempdir().unwrap();
-        let catalog = dir.path().join(".aria/skills/rsi-retry-storm-shell");
+        let catalog = dir.path().join(".dsh/skills/rsi-retry-storm-shell");
         std::fs::create_dir_all(&catalog).unwrap();
         std::fs::write(catalog.join("SKILL.md"), "# stop retrying").unwrap();
 
         let cfg = DshConfig::for_session(dir.path(), "s1", "m")
-            .with_skills_catalog(dir.path().join(".aria/skills"));
+            .with_skills_catalog(dir.path().join(".dsh/skills"));
         std::fs::create_dir_all(&cfg.cwd).unwrap();
         link_skill_catalog(&cfg);
-        let shared = cfg.cwd.join(".aria/skills");
+        let shared = cfg.cwd.join(".dsh/skills");
         assert!(shared.is_dir());
         assert_eq!(
             std::fs::read_to_string(shared.join("rsi-retry-storm-shell/SKILL.md")).unwrap(),
@@ -1163,17 +1204,17 @@ mod tests {
             .with_skills_catalog(empty.path().join("missing"));
         std::fs::create_dir_all(&cfg.cwd).unwrap();
         link_skill_catalog(&cfg);
-        assert!(!cfg.cwd.join(".aria/skills").exists());
+        assert!(!cfg.cwd.join(".dsh/skills").exists());
 
-        // A `.aria` file blocks the directory: the failure is logged, not fatal.
+        // A `.dsh` file blocks the directory: the failure is logged, not fatal.
         let blocked = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(blocked.path().join(".aria/skills")).unwrap();
+        std::fs::create_dir_all(blocked.path().join(".dsh/skills")).unwrap();
         let cfg = DshConfig::for_session(blocked.path(), "s1", "m")
-            .with_skills_catalog(blocked.path().join(".aria/skills"));
+            .with_skills_catalog(blocked.path().join(".dsh/skills"));
         std::fs::create_dir_all(&cfg.cwd).unwrap();
-        std::fs::write(cfg.cwd.join(".aria"), "not a directory").unwrap();
+        std::fs::write(cfg.cwd.join(".dsh"), "not a directory").unwrap();
         link_skill_catalog(&cfg);
-        assert!(cfg.cwd.join(".aria").is_file());
+        assert!(cfg.cwd.join(".dsh").is_file());
     }
 
     #[test]

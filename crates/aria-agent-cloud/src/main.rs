@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::seams::{
-    shared_skill_catalog, ApprovalBroker, AutoAllow, DenyAll, NoQuestions, PermissionPreset,
-    PlaybookStore, RsiConfig, RsiScope,
+    is_placeholder_secret, shared_skill_catalog, ApprovalBroker, AutoAllow, DenyAll, NoQuestions,
+    PermissionPreset, PlaybookStore, RsiConfig, RsiScope,
 };
 use agent_core::{gateway_api_key, gateway_base_url, gateway_model, ModelClient, OpenAiModel};
 use agent_sandbox::Sandbox;
@@ -586,6 +586,43 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         let a2a_runtime = a2a_runtime.clone();
         let sandbox_backend = sandbox_backend.clone();
         let reclaimer = dsh_reclaimer.clone();
+        // Resources bound through agenthub are also handed to the dsh child as
+        // an MCP server. The native loop has its own handlers; without this the
+        // dsh loop only sees its 32 built-in tools and never calls agentmem.
+        let hub_bridge_resources: Vec<String> = std::env::var("AGENTHUB_MCP_RESOURCES")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hub_bridge_base = std::env::var("AGENTHUB_MCP_BRIDGE_BASE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("AGENTHUB_BASE_URL").ok().map(|s| {
+                    s.trim()
+                        .trim_end_matches('/')
+                        .replace("host.docker.internal", "172.17.0.1")
+                })
+            })
+            .unwrap_or_default();
+        let hub_bridge_key = std::env::var("AGENTHUB_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !is_placeholder_secret(s))
+            .or_else(|| {
+                std::env::var("AGENTHUB_API_KEY_FILE")
+                    .ok()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && !is_placeholder_secret(s))
+            })
+            .unwrap_or_default();
         Some(Arc::new(move |principal, cfg| {
             let tenant = principal.id.clone();
             let mut registry = pools.lock().expect("dsh pool registry poisoned");
@@ -631,6 +668,13 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 // `initialize` / `session/prompt`, so what actually decides is
                 // the approval broker above — keep both in step (ADR-0029).
                 .with_permission_mode(dsh_permission_mode(preset));
+                if !hub_bridge_resources.is_empty() {
+                    dsh = dsh
+                        .with_hub_mcp_resources(hub_bridge_resources.clone())
+                        .with_env("AGENTHUB_MCP_BASE_URL", &hub_bridge_base)
+                        .with_env("AGENTHUB_MCP_API_KEY", &hub_bridge_key)
+                        .with_env("AGENTHUB_MCP_RESOURCES", hub_bridge_resources.join(","));
+                }
                 if let Some(bin) = &bin {
                     dsh = dsh.with_bin(bin.clone());
                 }

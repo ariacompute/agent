@@ -255,6 +255,11 @@ RUN if [ -n "${CARGO_MIRROR}" ]; then \
             "${CARGO_MIRROR}" >> /usr/local/cargo/config.toml; \
     fi
 
+# Release version embedded by `option_env!("ARIA_AGENT_VERSION")` in version.rs.
+# The release workflow passes the tag without its leading `v`; an empty value
+# keeps the crate-version fallback for local builds.
+ARG ARIA_AGENT_VERSION=
+
 WORKDIR /src
 
 # Copy manifests + source (only workspace members needed for the cloud build).
@@ -272,6 +277,8 @@ COPY migrations ./migrations
 # Build just the cloud binary (pulls in its deps only) in release mode.
 # `--features web` is explicit even though the crate defaults to it: the shipped
 # binary must carry the `web_*` family (v8 N3), and a default is easy to flip.
+# The compile-time env must be visible to rustc/option_env! during this layer.
+ENV ARIA_AGENT_VERSION=${ARIA_AGENT_VERSION}
 RUN cargo build -p aria-agent-cloud --release --locked --features web \
     && cp target/release/aria-agent /usr/local/bin/aria-agent
 

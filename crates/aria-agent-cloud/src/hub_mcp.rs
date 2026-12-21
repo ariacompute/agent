@@ -342,7 +342,9 @@ impl HubMcp {
                         "kind": "message",
                         "role": "user",
                         "messageId": new_id(),
-                        "parts": [{"kind": "text", "text": route.tool}],
+                        // agenthub decodes A2A params with DisallowUnknownFields
+                        // and calls the discriminator `type`, not `kind`.
+                        "parts": [{"type": "text", "text": route.tool}],
                     },
                     "metadata": {
                         "resourceId": route.resource,

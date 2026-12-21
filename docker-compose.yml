@@ -81,6 +81,8 @@ services:
         # Sparse crates.io mirror; empty = index.crates.io (see Dockerfile).
         CARGO_MIRROR: ${CARGO_MIRROR:-}
         DOCKER_GID: ${DOCKER_GID:-998}
+        # Same compile-time version the release workflow injects from the tag.
+        ARIA_AGENT_VERSION: ${ARIA_AGENT_VERSION:-}
     depends_on:
       postgres:
         condition: service_healthy

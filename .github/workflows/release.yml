@@ -265,6 +265,7 @@ jobs:
             context: .
             file: Dockerfile
             target: ""
+            stamp_version: true
             build_args: |
               APT_MIRROR=
               PIP_INDEX_URL=
@@ -336,6 +337,7 @@ jobs:
 
           {
             echo "tag=${TAG_NAME}"
+            echo "version=${TAG_NAME#v}"
             echo "commit=$(git rev-parse --short=7 HEAD)"
             echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_OUTPUT"
@@ -375,7 +377,9 @@ jobs:
           # Per-image list (see the matrix): the service images blank the Aliyun
           # mirrors so GitHub runners use deb.debian.org / pypi.org, the three
           # Playwright variants pick their engine here.
-          build-args: ${{ matrix.image.build_args }}
+          build-args: |
+            ${{ matrix.image.build_args }}
+            ${{ matrix.image.stamp_version && format('ARIA_AGENT_VERSION={0}', steps.meta.outputs.version) || '' }}
           push: true
           cache-from: type=gha,scope=${{ matrix.image.repository }}-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image.repository }}-${{ matrix.arch }}
