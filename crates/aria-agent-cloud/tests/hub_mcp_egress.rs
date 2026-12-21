@@ -95,8 +95,11 @@ async fn a_proxy_in_the_environment_does_not_capture_the_hub_client() {
     );
     assert_eq!(
         direct.targets.lock().unwrap().clone(),
-        vec!["/api/resources/agentmem/mcp/tools".to_string()],
-        "the request must go straight to agenthub"
+        vec![
+            "/api/resources?kind=mcp".to_string(),
+            "/api/resources/agentmem/mcp/tools".to_string(),
+        ],
+        "every agenthub request must go straight to agenthub"
     );
     let proxied = proxy.targets.lock().unwrap().clone();
     assert!(

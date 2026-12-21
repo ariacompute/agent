@@ -733,6 +733,13 @@ mod tests {
         }
     }
 
+    fn cfg_with_resources(base: &str, resources: &[&str]) -> HubMcpConfig {
+        HubMcpConfig {
+            resources: resources.iter().map(|id| (*id).to_string()).collect(),
+            ..cfg(base)
+        }
+    }
+
     // `from_env` reads process-global variables; serialize the tests that set
     // them and restore every name afterwards so no sibling test observes a
     // half-written configuration.
@@ -1089,7 +1096,7 @@ mod tests {
     #[tokio::test]
     async fn specs_skips_dead_bindings_and_enforces_the_table_limits() {
         let (base, server) = spawn(false).await;
-        let hub = HubMcp::new(cfg(&base));
+        let hub = HubMcp::new(cfg_with_resources(&base, &["agentmem"]));
 
         let (tools, _) = hub
             .specs(
@@ -1138,7 +1145,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_tool_table_stops_fetching_later_resources() {
         let (base, server, seen) = spawn_logged(false).await;
-        let hub = HubMcp::new(cfg(&base));
+        let hub = HubMcp::new(cfg_with_resources(&base, &["many"]));
         let (tools, _) = hub
             .specs(
                 &["many".into(), "agentmem".into()],
@@ -1233,7 +1240,7 @@ mod tests {
     #[tokio::test]
     async fn registers_read_and_write_tools_with_approval() {
         let (base, server) = spawn(false).await;
-        let hub = HubMcp::new(cfg(&base));
+        let hub = HubMcp::new(cfg_with_resources(&base, &["agentmem"]));
         let (tools, handler) = hub
             .specs(
                 &["agentmem".into()],
@@ -1325,7 +1332,7 @@ mod tests {
     #[tokio::test]
     async fn read_only_preset_hides_write_tools() {
         let (base, server) = spawn(false).await;
-        let hub = HubMcp::new(cfg(&base));
+        let hub = HubMcp::new(cfg_with_resources(&base, &["agentmem"]));
         let (tools, _) = hub
             .specs(&["agentmem".into()], None, PermissionPreset::ReadOnly, "s1")
             .await;
