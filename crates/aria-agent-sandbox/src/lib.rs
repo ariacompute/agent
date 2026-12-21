@@ -194,6 +194,11 @@ pub fn build_host_config(
         // `internal` network has no route out, which is what makes the egress
         // proxy the only way to reach the internet (ADR-0024).
         network_mode: spec.network.clone(),
+        extra_hosts: if spec.extra_hosts.is_empty() {
+            None
+        } else {
+            Some(spec.extra_hosts.clone())
+        },
         mounts: mounts_to_docker(&spec.mounts),
         cap_drop: if hardening.cap_drop.is_empty() {
             None
@@ -309,6 +314,9 @@ pub struct ExecSpec {
     /// Docker network to attach to. `Some(internal_network)` removes the default
     /// route, so the only reachable peer is the egress proxy (ADR-0024).
     pub network: Option<String>,
+    /// Extra `/etc/hosts` entries (`host:ip`) for the container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_hosts: Vec<String>,
     /// Container labels. `aria.tenant_id` / `aria.session_id` are how the proxy
     /// resolves a source IP to a tenant; they are written by the control plane
     /// and never by the sandbox user.
@@ -335,6 +343,7 @@ impl ExecSpec {
             env: Vec::new(),
             timeout_ms: 60_000,
             network: None,
+            extra_hosts: Vec::new(),
             labels: Vec::new(),
             mounts: Vec::new(),
             hardening: SandboxHardening::default(),

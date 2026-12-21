@@ -599,16 +599,17 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                     .collect()
             })
             .unwrap_or_default();
+        // Keep `host.docker.internal` as-is: Compose maps it on the container
+        // that runs the bridge, and the bridge client bypasses HTTP proxies.
         let hub_bridge_base = std::env::var("AGENTHUB_MCP_BRIDGE_BASE_URL")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                std::env::var("AGENTHUB_BASE_URL").ok().map(|s| {
-                    s.trim()
-                        .trim_end_matches('/')
-                        .replace("host.docker.internal", "172.17.0.1")
-                })
+                std::env::var("AGENTHUB_BASE_URL")
+                    .ok()
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
             })
             .unwrap_or_default();
         let hub_bridge_key = std::env::var("AGENTHUB_API_KEY")

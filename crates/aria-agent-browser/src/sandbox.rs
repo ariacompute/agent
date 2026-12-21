@@ -227,6 +227,7 @@ impl BrowserSandbox {
             // network enforcement is on. Writing values here would override the
             // deployment's choice, so the wrapper stays the single source.
             network: None,
+            extra_hosts: Vec::new(),
             labels: Vec::new(),
             mounts: Vec::new(),
             hardening: agent_sandbox::SandboxHardening::default(),

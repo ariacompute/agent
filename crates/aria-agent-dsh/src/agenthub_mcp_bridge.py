@@ -8,7 +8,7 @@ contract: the child never holds the agentmem credential, and only read-only
 tools are advertised.
 
 Environment (all injected by the dsh profile patch):
-  AGENTHUB_MCP_BASE_URL    agenthub base URL, e.g. http://172.17.0.1:3500
+  AGENTHUB_MCP_BASE_URL    agenthub base URL, e.g. http://host.docker.internal:3500
   AGENTHUB_MCP_API_KEY     agenthub API key used for the resource calls
   AGENTHUB_MCP_RESOURCES   comma-separated MCP resource ids
 """
