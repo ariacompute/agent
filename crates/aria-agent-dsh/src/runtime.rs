@@ -540,6 +540,17 @@ fn prepare_hub_mcp_bridge(cfg: &DshConfig) -> Option<PathBuf> {
     Some(patch)
 }
 
+/// Host-mode argv. A prepared bridge patch is appended as a dsh profile
+/// overlay; without one the child starts with the bare `sdk` profile.
+fn dsh_host_args(patch: Option<PathBuf>) -> Vec<String> {
+    let mut args = vec!["--profile".to_string(), SDK_PROFILE.to_string()];
+    if let Some(patch) = patch {
+        args.push("--patch".to_string());
+        args.push(patch.to_string_lossy().to_string());
+    }
+    args
+}
+
 /// Host transport: a real child process in a workspace this process owns.
 fn host_transport(cfg: &DshConfig) -> Result<StdioTransport, CoreError> {
     std::fs::create_dir_all(&cfg.home).map_err(|e| {
@@ -557,11 +568,7 @@ fn host_transport(cfg: &DshConfig) -> Result<StdioTransport, CoreError> {
     // dsh runs tools in its own workspace, so a skill distilled by RSI has to
     // be visible *there*, not only in the aria sandbox root.
     link_skill_catalog(cfg);
-    let mut args = vec!["--profile".to_string(), SDK_PROFILE.to_string()];
-    if let Some(patch) = prepare_hub_mcp_bridge(cfg) {
-        args.push("--patch".to_string());
-        args.push(patch.to_string_lossy().to_string());
-    }
+    let args = dsh_host_args(prepare_hub_mcp_bridge(cfg));
     StdioTransport::spawn(
         &cfg.bin,
         &args,
@@ -1215,6 +1222,76 @@ mod tests {
         std::fs::write(cfg.cwd.join(".dsh"), "not a directory").unwrap();
         link_skill_catalog(&cfg);
         assert!(cfg.cwd.join(".dsh").is_file());
+    }
+
+    #[test]
+    fn a_bound_resource_writes_the_bridge_and_patch_into_the_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = DshConfig::for_session(temp.path(), "s1", "m")
+            .with_hub_mcp_resources(vec!["r1".into(), "r2".into()]);
+        let patch = prepare_hub_mcp_bridge(&cfg).expect("bridge prepared");
+        let dir = cfg.cwd.join(".aria").join("dsh");
+        assert_eq!(patch, dir.join("mcp.patch.yml"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("agenthub_mcp_bridge.py")).unwrap(),
+            crate::sandbox::HUB_MCP_BRIDGE_SCRIPT
+        );
+        let text = std::fs::read_to_string(&patch).unwrap();
+        assert!(
+            text.contains("process.env.AGENTHUB_MCP_RESOURCES"),
+            "{text}"
+        );
+        let script = patch.parent().unwrap().join("agenthub_mcp_bridge.py");
+        assert!(
+            text.contains(script.to_string_lossy().as_ref()),
+            "the patch must point at the written bridge: {text}"
+        );
+    }
+
+    #[test]
+    fn bridge_preparation_fails_closed_on_unwritable_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = DshConfig::for_session(temp.path(), "s1", "m")
+            .with_hub_mcp_resources(vec!["r1".into()]);
+        std::fs::create_dir_all(&cfg.cwd).unwrap();
+        std::fs::write(cfg.cwd.join(".aria"), "not a directory").unwrap();
+        assert!(prepare_hub_mcp_bridge(&cfg).is_none(), "blocked .aria");
+
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = DshConfig::for_session(temp.path(), "s1", "m")
+            .with_hub_mcp_resources(vec!["r1".into()]);
+        let dir = cfg.cwd.join(".aria").join("dsh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(dir.join("agenthub_mcp_bridge.py")).unwrap();
+        assert!(prepare_hub_mcp_bridge(&cfg).is_none(), "blocked script");
+
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = DshConfig::for_session(temp.path(), "s1", "m")
+            .with_hub_mcp_resources(vec!["r1".into()]);
+        let dir = cfg.cwd.join(".aria").join("dsh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agenthub_mcp_bridge.py"),
+            crate::sandbox::HUB_MCP_BRIDGE_SCRIPT,
+        )
+        .unwrap();
+        std::fs::create_dir(dir.join("mcp.patch.yml")).unwrap();
+        assert!(prepare_hub_mcp_bridge(&cfg).is_none(), "blocked patch");
+    }
+
+    #[test]
+    fn host_argv_adds_the_bridge_patch_only_when_one_was_prepared() {
+        let patch = PathBuf::from("/srv/.aria/dsh/mcp.patch.yml");
+        assert_eq!(dsh_host_args(None), vec!["--profile", SDK_PROFILE]);
+        assert_eq!(
+            dsh_host_args(Some(patch)),
+            vec![
+                "--profile",
+                SDK_PROFILE,
+                "--patch",
+                "/srv/.aria/dsh/mcp.patch.yml"
+            ]
+        );
     }
 
     #[test]
