@@ -93,10 +93,12 @@ const READ_ONLY_PREFIXES: &[&str] = &[
 ];
 
 /// Read-only agentmem tools that the agentskill manuals rely on, as advertised
-/// through the agenthub MCP bridge. Bridge names are `hub__<resource>__<tool>`,
-/// and the resource segment varies with the deployment namespace, so the check
-/// uses the trailing tool name only. Never add `hub__` itself as a prefix: that
-/// would also auto-approve the mutating bridge tools under a write preset.
+/// through the agenthub MCP bridge. Bridge names are `hub__<resource>__<tool>`;
+/// the tool name is only admitted together with an agentmem resource, so a
+/// mutating tool from another resource that happens to share a short name like
+/// `query` cannot inherit read-only status. Never add `hub__` itself as a
+/// prefix: that would also auto-approve the mutating bridge tools under a write
+/// preset.
 const READ_ONLY_HUB_MCP_TOOLS: &[&str] = &[
     "search_terms",
     "graph_retrieve",
@@ -106,6 +108,28 @@ const READ_ONLY_HUB_MCP_TOOLS: &[&str] = &[
     "path",
     "check_answerable",
 ];
+
+/// Resources whose read-only tools are admitted by [`READ_ONLY_HUB_MCP_TOOLS`].
+/// The bridge escapes punctuation in the resource id (`-` → `_d`, `_` → `_u`,
+/// `.` → `_p`) and deployments may prefix a namespace, so the resource segment
+/// matches the id itself or a namespace separator followed by it.
+const READ_ONLY_HUB_MCP_RESOURCES: &[&str] = &["agentmem"];
+
+fn is_read_only_hub_mcp_resource(resource: &str) -> bool {
+    READ_ONLY_HUB_MCP_RESOURCES.iter().any(|id| {
+        resource == *id
+            || resource.strip_suffix(id).is_some_and(|prefix| {
+                !prefix.is_empty()
+                    && ["_", "_u", "_d", "_p"]
+                        .iter()
+                        .any(|sep| prefix.ends_with(sep))
+            })
+    })
+}
+
+fn is_read_only_hub_mcp_tool(resource: &str, tool: &str) -> bool {
+    is_read_only_hub_mcp_resource(resource) && READ_ONLY_HUB_MCP_TOOLS.contains(&tool)
+}
 
 /// The single source of truth for mode + root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,15 +262,15 @@ pub fn is_read_only_tool(tool: &str) -> bool {
     if listed {
         return true;
     }
-    // agenthub MCP tools arrive as `hub__<resource>__<tool>`; the resource
-    // segment depends on the namespace, so match only the tool name. Require
-    // exactly two segments so a crafted name with an extra `__` cannot smuggle
-    // a mutating tool past the check.
+    // agenthub MCP tools arrive as `hub__<resource>__<tool>`. Require exactly
+    // two segments and match the `(resource, tool)` pair so a crafted name or a
+    // same-named tool published by another resource cannot smuggle a mutating
+    // tool past the check.
     if let Some(rest) = tool.strip_prefix("hub__") {
         let mut parts = rest.split("__");
-        if let (Some(_resource), Some(name)) = (parts.next(), parts.next()) {
+        if let (Some(resource), Some(name)) = (parts.next(), parts.next()) {
             if parts.next().is_none() {
-                return READ_ONLY_HUB_MCP_TOOLS.contains(&name);
+                return is_read_only_hub_mcp_tool(resource, name);
             }
         }
     }
@@ -388,8 +412,8 @@ mod tests {
         assert!(!is_read_only_tool("team_complete"));
         assert!(!is_read_only_tool("subagent_run"));
         assert!(!is_read_only_tool("schedule_add"));
-        // agenthub MCP tools: only the seven agentskill read-only tools are
-        // admitted, regardless of the resource prefix (namespace-dependent).
+        // agenthub MCP tools: only the seven agentskill read-only tools on an
+        // agentmem resource are admitted (namespace prefixes included).
         for tool in [
             "search_terms",
             "graph_retrieve",
@@ -404,11 +428,29 @@ mod tests {
                 "{}",
                 tool
             );
-            assert!(
-                is_read_only_tool(&format!("hub__ns_d_mcp_d_agentmem__{tool}")),
-                "{}",
-                tool
-            );
+            for resource in [
+                "ns_d_mcp_d_agentmem",
+                "ns_dmcp_dagentmem",
+                "ns_umcp_uagentmem",
+                "ns_pmcp_pagentmem",
+            ] {
+                assert!(
+                    is_read_only_tool(&format!("hub__{resource}__{tool}")),
+                    "{} on {}",
+                    tool,
+                    resource
+                );
+            }
+        }
+        // A same-named tool on another resource must not inherit read-only
+        // status (no approval bypass by short-name collision).
+        for resource in ["other", "evilagentmem", "agentmemdb"] {
+            for tool in ["query", "search_terms", "path"] {
+                assert!(
+                    !is_read_only_tool(&format!("hub__{resource}__{tool}")),
+                    "{tool} on {resource} must need approval"
+                );
+            }
         }
         // Mutating bridge tools must stay non-read-only (no approval bypass).
         for tool in [

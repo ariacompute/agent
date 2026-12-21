@@ -4,12 +4,14 @@
 
 v1.21.0 lets the seven read-only agentmem tools called by the agentskill
 manuals run under every permission preset. They reach the agent as
-`hub__<resource>__<tool>` MCP tools, and the sandbox policy now classifies them
-by the trailing tool name so the namespace-dependent resource prefix does not
-matter.
+`hub__<resource>__<tool>` MCP tools, and the sandbox policy matches the
+`(agentmem resource, tool name)` pair, so the namespace-dependent resource
+prefix does not matter while a same-named tool from another resource cannot
+inherit read-only status.
 
 - **Read-only admission without widening the policy** — `is_read_only_tool`
-  admits `hub__<resource>__<tool>` only when the tool name is one of
+  admits `hub__<resource>__<tool>` only when the resource is an agentmem
+  resource (plain or namespace-prefixed) and the tool name is one of
   `search_terms`, `graph_retrieve`, `read_knowledge`, `query`, `neighbors`,
   `path` or `check_answerable`, and requires exactly two `__` segments so a
   crafted name cannot smuggle a mutating tool past the check. Under `read_only`
@@ -19,8 +21,16 @@ matter.
   `append_graph_edge`, `run_computation` and `rebuild_graph_index` remain
   non-read-only, still requiring a write preset and approval; no `hub__` prefix
   is whitelisted as a whole. Regression tests cover the seven admitted tools
-  (including a namespace-prefixed resource), the five mutating tools and
-  crafted names with an extra `__`.
+  (including a namespace-prefixed resource), same-named tools on other
+  resources, the five mutating tools and crafted names with an extra `__`.
+- **Shipped templates agree on egress** — `docker-compose.yml` now defaults
+  `AGENT_EGRESS_ENFORCEMENT` to `off` with `AGENT_ALLOW_UNENFORCED_EGRESS=1`,
+  matching `.env.example`, so both `cp .env.example .env` and a bare
+  `docker compose up` boot without a local sidecar image; set `network`
+  explicitly to enforce governed egress.
+- **Browser images publish versioned merged tags** — `release.yml` now merges
+  `<tag>` + `latest` for all four browser images, and an `images-smoke` job
+  spawns each published image to verify the runner protocol handshake.
 
 ## dsh pools stretch with host load and reclaim idle sandboxes and orphaned volumes
 

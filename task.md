@@ -2001,11 +2001,44 @@ Verified：`python3 -m unittest discover -s tests -p 'test_maven_central.py'`
 臆造；真验证失败仍走旧路径）。发布侧要等 2027-01-01 配额重置（或升级 Sonatype
 套餐）才能成功，闸门现在会直接给出这个结论，而不是让人继续改 bundle / 发补丁。
 
+## M59 — v23 复核四项（N23-3 / N23-4 / N23-6 / N23-7）
+
+按 v23 评估报告修复四项：
+
+- **N23-3（模板默认出网姿态收敛）**：`docker-compose.yml` 的
+  `AGENT_EGRESS_ENFORCEMENT` 默认改为 `off`，并默认
+  `AGENT_ALLOW_UNENFORCED_EGRESS=1`，与 `.env.example` 完全一致；需要强制受控
+  出网时仍显式设 `network`。`.env.example` 的注释同步说明两个模板默认都是
+  `off`。约定测试 `the_shipped_templates_share_the_default_egress_mode` 锁定两份
+  模板默认值一致以及 `off` 的显式确认默认值。
+- **N23-4（覆盖率文档可复现）**：`docs/coverage.md` 的观测数字刷新为本次两遍
+  门禁实测（`43804/43841` measured，37 个 closing-delimiter artifacts，
+  `43804/43804` included），并给出脚本实际打印的 12 个文件逐行号分解（包含
+  `core/seams/policy.rs:275` 与 `dsh/sandbox.rs:238, 239, 526, 718`）。
+- **N23-6（浏览器镜像版本化合并标签 + CI 拉起）**：`release.yml` 的
+  `images-merge` 不再对四个浏览器镜像只写 `latest`，而是与服务镜像一样每个
+  镜像都合并 `<tag>` 与 `latest`；新增 `images-smoke` 任务在合并后拉取并
+  `docker run` 四个已发布镜像，跑 runner 的 `version` 协议握手并校验
+  `"ok":true` 与 `"protocol":1`。约定测试同步断言浏览器 merge 行发布版本化标签
+  且 smoke 矩阵覆盖四个引擎。
+- **N23-7（只读 MCP 工具按资源+工具成对匹配）**：`is_read_only_tool` 的
+  `hub__<resource>__<tool>` 分支现在要求资源是 agentmem（精确 `agentmem` 或
+  `_` / `_u` / `_d` / `_p` 命名空间分隔前缀，兼容 `resource_prefix` 转义）且
+  工具名在 7 个只读短名单内；其它资源上的同名 `query` / `search_terms` / `path`
+  不再继承只读状态。回归测试覆盖命名空间形式、同源写工具、其它资源同名工具与
+  多段 `__` 构造名。
+
+Verified：`cargo test -p aria-agent-core seams::policy`（9/9）、
+`cargo test -p agent-tests --test conventions`（23/23）、
+`cargo test -p agent-tests --test e2e_compose`（2/2）、
+`./scripts/coverage.sh` 两遍 `lines included: 100.00%`。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.
-* Exercise the published browser images from CI: `release.yml` builds and pushes
-  all four, but nothing spawns one — a live `browser_*` run is only covered
-  locally. Runtime orchestration itself is tested without a daemon.
+* Exercise a live `browser_*` navigation run from CI: `release.yml`'s
+  `images-smoke` now spawns each published browser image and checks the runner
+  protocol handshake, but a full browser navigation is still covered locally.
+  Runtime orchestration itself is tested without a daemon.
 * Downstream migrations (not in this repo): `docs/followups/playground-migration.md`,
   `docs/followups/serve-copy-migration.md`, `docs/followups/cockpit-client-migration.md`.

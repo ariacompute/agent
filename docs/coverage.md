@@ -44,9 +44,9 @@ statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
 opt-outs (see below). One recorded run with no opt-outs read:
 
 ```
-lines measured: 43541/43577 (99.92%)
-closing-delimiter artifacts (this run): 36 (no statement; not counted)
-lines included: 43541/43541 (100.00%)
+lines measured: 43804/43841 (99.92%)
+closing-delimiter artifacts (this run): 37 (no statement; not counted)
+lines included: 43804/43804 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 
@@ -54,12 +54,25 @@ Those numbers are an **observation of that run**, not a fixed property of this
 tree. The artifact count and the per-file line numbers move with branch hits and
 with the llvm-cov version; `just cov-check` prints the count together with a
 per-file breakdown on every pass, and that local output is authoritative. The
-same run attributed its 36 artifacts to nine in the agenthub bridge
-`hub_mcp.rs`, five in `a2a/`, four in `rsi/`, four in `dsh/sandbox.rs`, four in
-the DSH pool `runtime.rs`, four in `cloud/dsh_pool_sizing.rs`, three in
-`cloud/dsh_reclaim.rs`, two in `governance/proxy.rs`, and one in
-`core/seams/tools.rs`. The script prints the exact file:line list, so the
-breakdown can be checked at the point of use instead of trusted from a document.
+same run attributed its 37 artifacts to:
+
+```text
+crates/aria-agent-cloud/src/a2a/executor.rs: 348, 510, 671
+crates/aria-agent-cloud/src/a2a/rpc.rs: 212, 328
+crates/aria-agent-cloud/src/dsh_pool_sizing.rs: 370, 371, 383, 872
+crates/aria-agent-cloud/src/dsh_reclaim.rs: 261, 334, 364
+crates/aria-agent-cloud/src/hub_mcp.rs: 135, 207, 209, 248, 395, 396, 538, 539, 642
+crates/aria-agent-core/src/seams/policy.rs: 275
+crates/aria-agent-core/src/seams/tools.rs: 716
+crates/aria-agent-dsh/src/runtime.rs: 615, 741, 772, 901
+crates/aria-agent-dsh/src/sandbox.rs: 238, 239, 526, 718
+crates/aria-agent-governance/src/proxy.rs: 545, 1152
+crates/aria-agent-rsi/src/ledger.rs: 122, 148
+crates/aria-agent-rsi/src/validate.rs: 181, 212
+```
+
+The script prints the exact file:line list, so the breakdown can be checked at
+the point of use instead of trusted from a document.
 
 The set is not fixed: extending the E2E suite to cancel a live run made
 `a2a/executor.rs:673` and `:696` report hits without touching their code, which

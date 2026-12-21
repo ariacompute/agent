@@ -91,9 +91,9 @@ Rust / Swift / Kotlin SDK 都是薄 HTTP 客户端，不在端侧内嵌运行时
   凭据只留在进程环境（`AGENTHUB_API_KEY` 或每次重读的 key 文件，字面值优先），原始
   key 从不进入跨进程的分发包；key 必须对每个资源有授权，否则未授权资源回 `404`、
   agent 发现不到工具。写工具在 `read_only` 下不注册，其余预设仍过审批接缝。沙箱策略
-  按末尾工具名放行 agentskill 所需的 7 个只读工具（`search_terms`、
-  `graph_retrieve`、`read_knowledge`、`query`、`neighbors`、`path`、
-  `check_answerable`），其余工具仍需预设与审批。
+  按 `(agentmem 资源, 工具名)` 成对匹配放行 agentskill 所需的 7 个只读工具
+  （`search_terms`、`graph_retrieve`、`read_knowledge`、`query`、`neighbors`、
+  `path`、`check_answerable`），其它资源上的同名工具与其余工具仍需预设与审批。
 - 🧠 **递归自我改进**：`SessionEvent` 账本折成带证据的具名病症 → 确定性提案 → 历史重放
   打分 → 人工闸门 → 版本手册 / 共享技能；真实重跑默认关闭，且超时 / 无回执不算通过。
 - 🌍 **浏览器工具族**：obscura / chromium / camoufox / lightpanda 四引擎，浏览器容器

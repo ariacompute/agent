@@ -146,14 +146,19 @@ services:
       # above and configure BOTH harnesses (`dsh` and `native`). The dsh
       # child-process bridge maps them to the names dsh expects; nothing is
       # inherited from the rest of the environment.
-      # Governed egress (ADR-0025/0024). `network` is the default enforced mode:
+      # Governed egress (ADR-0025/0024). Both shipped templates default to
+      # `off` (unintercepted, audited as `unenforced_egress`) so copying either
+      # one boots without a local sidecar image. Set `network` to enforce:
       # on boot this service creates the `aria-egress` internal network and
       # starts the proxy container itself (so the proxy is NOT a compose
       # service), then runs every sandbox on that network. The proxy image must
       # exist locally: just egress-proxy-image. `proxy` injects only an external
       # proxy URL and now fails boot unless that proxy is reachable; `off`
       # requires AGENT_ALLOW_UNENFORCED_EGRESS=1.
-      AGENT_EGRESS_ENFORCEMENT: ${AGENT_EGRESS_ENFORCEMENT:-network}
+      AGENT_EGRESS_ENFORCEMENT: ${AGENT_EGRESS_ENFORCEMENT:-off}
+      # Explicit acknowledgement paired with the `off` default above (same
+      # default as `.env.example`); remove it only together with `network`.
+      AGENT_ALLOW_UNENFORCED_EGRESS: ${AGENT_ALLOW_UNENFORCED_EGRESS:-1}
       EGRESS_PROXY_IMAGE: ${EGRESS_PROXY_IMAGE:-ariacompute/agent-egress-proxy:local}
       AGENT_EGRESS_NETWORK: ${AGENT_EGRESS_NETWORK:-}
       # Address the proxy container uses to reach this service (the proxy is

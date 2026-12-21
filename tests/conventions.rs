@@ -673,9 +673,13 @@ fn the_browser_images_are_published_agent_names() {
         assert!(
             merge.iter().any(|row| {
                 row.get("repository").map(String::as_str) == Some(repository.as_str())
-                    && row.get("tag").map(String::as_str) == Some("latest")
+                    && row.get("tag").map(String::as_str).unwrap_or("").is_empty()
             }),
-            "`{repository}` has no `images-merge` row publishing `latest`"
+            "`{repository}` has no `images-merge` row publishing the release tag + `latest`"
+        );
+        assert!(
+            workflow_job(&release, "images-smoke").contains(kind),
+            "`release.yml` has no `images-smoke` matrix entry that spawns `{kind}`"
         );
     }
 
@@ -1058,6 +1062,49 @@ fn a_container_host_alias_in_the_template_is_mapped_by_compose() {
          to the `cloud` service in docker-compose.yml.",
         targeted[0]
     );
+}
+
+/// Both shipped templates must give the same default egress posture: copying
+/// `.env.example` and running `docker compose up` cannot land on different
+/// enforcement modes (v23 N23-3).
+#[test]
+fn the_shipped_templates_share_the_default_egress_mode() {
+    let env = read(".env.example");
+    let compose = read("docker-compose.yml");
+    let env_value = env
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .find_map(|line| line.strip_prefix("AGENT_EGRESS_ENFORCEMENT="))
+        .map(|value| value.trim().to_string())
+        .expect(".env.example has no AGENT_EGRESS_ENFORCEMENT= assignment");
+    let cloud = compose_service(&compose, "cloud");
+    let line = cloud
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("AGENT_EGRESS_ENFORCEMENT:"))
+        .expect("docker-compose.yml cloud service has no AGENT_EGRESS_ENFORCEMENT");
+    let compose_default = line
+        .split_once(":-")
+        .and_then(|(_, rest)| rest.strip_suffix('}'))
+        .expect("compose must default AGENT_EGRESS_ENFORCEMENT with ${VAR:-value}");
+    assert_eq!(
+        compose_default, env_value,
+        "the .env template and the compose template must ship the same default egress mode"
+    );
+    if env_value == "off" {
+        assert!(
+            env.lines()
+                .any(|line| line.trim() == "AGENT_ALLOW_UNENFORCED_EGRESS=1"),
+            ".env.example defaults to off but does not acknowledge it"
+        );
+        assert!(
+            cloud.lines().map(str::trim).any(|line| {
+                line.starts_with("AGENT_ALLOW_UNENFORCED_EGRESS:") && line.contains(":-1}")
+            }),
+            "docker-compose.yml defaults to off but does not default AGENT_ALLOW_UNENFORCED_EGRESS to 1"
+        );
+    }
 }
 
 /// The body of one compose service (its `  <name>:` header excluded), stopping
