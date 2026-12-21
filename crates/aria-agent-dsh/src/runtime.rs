@@ -138,8 +138,11 @@ pub struct DshConfig {
     /// deployments pin it explicitly.
     pub skills: Option<PathBuf>,
     /// MCP resource ids exposed to dsh through the agenthub bridge. Empty means
-    /// no bridge files are generated and the child starts unchanged.
+    /// discover every MCP resource agenthub exposes to the configured key.
     pub hub_mcp_resources: Vec<String>,
+    /// Whether the agenthub bridge is active. Set by `with_hub_mcp_resources`;
+    /// an empty list with this flag on still discovers resources at runtime.
+    pub hub_mcp_enabled: bool,
     /// PEM bundle trusted by the harness (intranet / private-CA gateways).
     ///
     /// Host mode forwards it as `NODE_EXTRA_CA_CERTS`; sandbox mode uploads the
@@ -179,6 +182,7 @@ impl DshConfig {
             extra_env: Vec::new(),
             skills: None,
             hub_mcp_resources: Vec::new(),
+            hub_mcp_enabled: false,
             ca_cert: ca_cert_from_env(),
             session_root: root.to_path_buf(),
             session: session.to_string(),
@@ -237,9 +241,10 @@ impl DshConfig {
     }
 
     /// Bind agenthub MCP resources into this dsh session through the bridge.
-    /// An empty list leaves the child's tool table untouched.
+    /// An empty list discovers every MCP resource agenthub exposes to the key.
     pub fn with_hub_mcp_resources(mut self, resources: Vec<String>) -> Self {
         self.hub_mcp_resources = resources;
+        self.hub_mcp_enabled = true;
         self
     }
 
@@ -518,7 +523,7 @@ impl DshRuntime {
 /// Write the agenthub MCP bridge into the host-mode workspace. Returns the
 /// patch path dsh must load; `None` means no resources are bound to this agent.
 fn prepare_hub_mcp_bridge(cfg: &DshConfig) -> Option<PathBuf> {
-    if cfg.hub_mcp_resources.is_empty() {
+    if !cfg.hub_mcp_enabled {
         return None;
     }
     let dir = cfg.cwd.join(".aria").join("dsh");

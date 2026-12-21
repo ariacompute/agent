@@ -149,6 +149,7 @@ pub struct HubMcp {
     cfg: HubMcpConfig,
     http: reqwest::Client,
     cache: Arc<RwLock<HashMap<String, CachedTools>>>,
+    discovered_resources: Arc<RwLock<(Instant, Vec<String>)>>,
 }
 
 impl HubMcp {
@@ -181,6 +182,7 @@ impl HubMcp {
             cfg,
             http,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            discovered_resources: Arc::new(RwLock::new((Instant::now(), Vec::new()))),
         }
     }
 
@@ -249,6 +251,61 @@ impl HubMcp {
         Ok(out)
     }
 
+    /// Discover every MCP resource agenthub exposes to this credential.
+    /// An empty configured allow-list means "all resources", not "no bridge".
+    async fn discover_resources(&self) -> Vec<String> {
+        if let Ok(cache) = self.discovered_resources.read() {
+            if !cache.1.is_empty() && cache.0.elapsed() < TOOLS_TTL {
+                return cache.1.clone();
+            }
+        }
+        let url = format!("{}/api/resources?kind=mcp", self.cfg.base_url);
+        let mut req = self.http.get(url);
+        if let Some(key) = self.api_key() {
+            req = req.bearer_auth(key);
+        }
+        let response = match req.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(error = %err, "hub_mcp: resource discovery unreachable");
+                return Vec::new();
+            }
+        };
+        if !response.status().is_success() {
+            tracing::warn!(status = %response.status(), "hub_mcp: resource discovery failed");
+            return Vec::new();
+        }
+        let payload: Value = match response.json().await {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::warn!(error = %err, "hub_mcp: resource discovery invalid JSON");
+                return Vec::new();
+            }
+        };
+        let mut resources = Vec::new();
+        if let Some(rows) = payload.get("resources").and_then(Value::as_array) {
+            for row in rows {
+                if row.get("kind").and_then(Value::as_str) != Some("mcp") {
+                    continue;
+                }
+                let Some(id) = row.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !is_valid_resource_id(id) {
+                    tracing::warn!(resource = %id, "hub_mcp: skipping an invalid discovered MCP resource id");
+                    continue;
+                }
+                if !resources.iter().any(|s| s == id) {
+                    resources.push(id.to_string());
+                }
+            }
+        }
+        if let Ok(mut cache) = self.discovered_resources.write() {
+            *cache = (Instant::now(), resources.clone());
+        }
+        resources
+    }
+
     /// Build the tool table for one run. Resources come from the static config
     /// plus the A2A distribution package, de-duplicated in that order.
     pub async fn specs(
@@ -258,7 +315,11 @@ impl HubMcp {
         preset: PermissionPreset,
         session: &str,
     ) -> (Vec<Tool>, HubMcpHandler) {
-        let mut resources = self.cfg.resources.clone();
+        let mut resources = if self.cfg.resources.is_empty() {
+            self.discover_resources().await
+        } else {
+            self.cfg.resources.clone()
+        };
         for id in extra_resources {
             if !resources.iter().any(|s| s == id) {
                 resources.push(id.clone());
@@ -533,6 +594,16 @@ pub(crate) mod test_support {
         }
     }
 
+    async fn resources() -> Response {
+        Json(json!({"resources":[
+            {"id":"agentmem","kind":"mcp"},
+            {"id":"odd","kind":"mcp"},
+            {"id":"agent","kind":"agent"},
+            {"id":"bad/id","kind":"mcp"}
+        ]}))
+        .into_response()
+    }
+
     async fn tools(State(fx): State<Fixture>, uri: axum::http::Uri) -> Response {
         if let Some(seen) = &fx.seen {
             if let Ok(mut seen) = seen.lock() {
@@ -631,6 +702,7 @@ pub(crate) mod test_support {
     ) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let app = Router::new()
+            .route("/api/resources", get(resources))
             .route("/api/resources/:resource/mcp/tools", get(tools))
             .route("/a2a", post(send))
             .with_state(Fixture {
@@ -1182,6 +1254,21 @@ mod tests {
         let result = handler.run(&call, &ctx, "s1").await;
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.contains("\"tool\":\"graph_stats\""));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_empty_allow_list_discovers_all_mcp_resources() {
+        let (base, server, seen) = spawn_logged(false).await;
+        let hub = HubMcp::new(cfg(&base));
+        let (tools, _) = hub.specs(&[], None, PermissionPreset::ReadOnly, "s1").await;
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"hub__agentmem__graph_stats"));
+        assert!(names.contains(&"hub__odd__generic"));
+        assert!(!names.iter().any(|n| n.contains("hub__agent__")));
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"/api/resources/agentmem/mcp/tools".to_string()));
+        assert!(seen.contains(&"/api/resources/odd/mcp/tools".to_string()));
         server.abort();
     }
 

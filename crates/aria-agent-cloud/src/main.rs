@@ -669,7 +669,7 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 // `initialize` / `session/prompt`, so what actually decides is
                 // the approval broker above — keep both in step (ADR-0029).
                 .with_permission_mode(dsh_permission_mode(preset));
-                if !hub_bridge_resources.is_empty() {
+                if !hub_bridge_base.is_empty() {
                     dsh = dsh
                         .with_hub_mcp_resources(hub_bridge_resources.clone())
                         .with_env("AGENTHUB_MCP_BASE_URL", &hub_bridge_base)

@@ -481,7 +481,7 @@ pub fn session_spec(cfg: &DshConfig, sandbox: &DshSandbox) -> Result<ExecSpec, C
     spec.network = sandbox.network.clone();
     // A dsh sandbox that runs the agenthub MCP bridge must resolve the same
     // host alias the agent-cloud container uses; Compose already maps it there.
-    if !cfg.hub_mcp_resources.is_empty()
+    if cfg.hub_mcp_enabled
         && cfg.extra_env.iter().any(|(key, value)| {
             key == "AGENTHUB_MCP_BASE_URL" && value.contains("host.docker.internal")
         })
@@ -577,7 +577,7 @@ async fn prepare(
         "--profile".to_string(),
         SDK_PROFILE.to_string(),
     ];
-    if !cfg.hub_mcp_resources.is_empty() {
+    if cfg.hub_mcp_enabled {
         let script = container_path(&cwd, ".aria/dsh/agenthub_mcp_bridge.py");
         let patch = container_path(&cwd, ".aria/dsh/mcp.patch.yml");
         if let Some(tar) = hub_mcp_bridge_tar(&script) {

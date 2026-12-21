@@ -10,7 +10,7 @@ tools are advertised.
 Environment (all injected by the dsh profile patch):
   AGENTHUB_MCP_BASE_URL    agenthub base URL, e.g. http://host.docker.internal:3500
   AGENTHUB_MCP_API_KEY     agenthub API key used for the resource calls
-  AGENTHUB_MCP_RESOURCES   comma-separated MCP resource ids
+  AGENTHUB_MCP_RESOURCES   comma-separated MCP resource ids; empty discovers all
 """
 
 import json
@@ -44,6 +44,7 @@ TOOLS = {}
 _ROUTES = {}
 _EXPIRES_AT = 0.0
 TOOL_TTL = 60.0
+BOUND_RESOURCES = list(RESOURCES)
 # agenthub is a local service; never route these calls through HTTP_PROXY.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -60,7 +61,7 @@ def _tool_name(resource, tool):
     clean = _clean(tool)
     # dsh hashes long MCP names. With one bound resource the raw tool name is
     # unambiguous and stays readable (mcp__agenthub__graph_retrieve).
-    if len(RESOURCES) <= 1:
+    if len(BOUND_RESOURCES) <= 1:
         return clean
     return "hub__{}__{}".format(_prefix(resource), clean)
 
@@ -80,13 +81,35 @@ def _request(method, path, payload=None):
         return json.loads(response.read().decode("utf-8"))
 
 
+def _discover_resources():
+    try:
+        payload = _request("GET", "/api/resources?kind=mcp")
+    except Exception as exc:
+        print("agenthub-mcp-bridge: resource discovery failed: {}".format(exc), file=sys.stderr)
+        return []
+    found = []
+    for row in payload.get("resources") or []:
+        if row.get("kind") != "mcp":
+            continue
+        rid = row.get("id")
+        if not isinstance(rid, str) or rid in (".", ".."):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", rid):
+            continue
+        if rid not in found:
+            found.append(rid)
+    return found
+
+
 def _refresh_tools():
-    global TOOLS, _ROUTES, _EXPIRES_AT
+    global TOOLS, _ROUTES, _EXPIRES_AT, BOUND_RESOURCES
     if TOOLS and time.time() < _EXPIRES_AT:
         return
     tools = []
     routes = {}
-    for resource in RESOURCES:
+    resources = RESOURCES or _discover_resources()
+    BOUND_RESOURCES = resources
+    for resource in resources:
         try:
             payload = _request("GET", "/api/resources/{}/mcp/tools".format(resource))
         except Exception as exc:  # an unreachable binding must not kill the bridge
