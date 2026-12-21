@@ -1,5 +1,21 @@
 # 发布说明
 
+## 只读 agentskill MCP 工具通过沙箱策略
+
+v1.21.0 让 agentskill 手册调用的 7 个 agentmem 只读工具在所有权限预设下都可运行。
+它们以 `hub__<资源>__<工具>` 的 MCP 工具形式到达 agent，沙箱策略现在按末尾工具名
+分类，因此不依赖随命名空间变化的资源前缀。
+
+- **只读放行，不扩大策略** —— `is_read_only_tool` 仅在工具名为
+  `search_terms`、`graph_retrieve`、`read_knowledge`、`query`、`neighbors`、`path`
+  或 `check_answerable` 时放行 `hub__<资源>__<工具>`，并要求恰好两段 `__`，避免
+  构造名把写工具混入。`read_only` 下 `check_tool` 放行这些调用，`workspace_write`
+  下也不再需要审批往返。
+- **写工具桥接仍受门禁** —— `put_knowledge`、`put_graph_node`、
+  `append_graph_edge`、`run_computation`、`rebuild_graph_index` 仍非只读，继续
+  要求写预设与审批；不会把 `hub__` 前缀整体加入白名单。回归测试覆盖 7 个放行工具
+  （含带命名空间前缀的资源）、5 个写工具以及带额外 `__` 的构造名。
+
 ## dsh 运行时池随负载伸缩，并回收空闲沙箱与孤儿卷
 
 v1.20.0 让 dsh 运行时池具备弹性，并给沙箱会话加上有界生命周期：每个租户池现在随 CPU

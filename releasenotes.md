@@ -1,5 +1,27 @@
 # Release notes
 
+## Read-only agentskill MCP tools pass the sandbox policy
+
+v1.21.0 lets the seven read-only agentmem tools called by the agentskill
+manuals run under every permission preset. They reach the agent as
+`hub__<resource>__<tool>` MCP tools, and the sandbox policy now classifies them
+by the trailing tool name so the namespace-dependent resource prefix does not
+matter.
+
+- **Read-only admission without widening the policy** — `is_read_only_tool`
+  admits `hub__<resource>__<tool>` only when the tool name is one of
+  `search_terms`, `graph_retrieve`, `read_knowledge`, `query`, `neighbors`,
+  `path` or `check_answerable`, and requires exactly two `__` segments so a
+  crafted name cannot smuggle a mutating tool past the check. Under `read_only`
+  `check_tool` lets these calls through, and under `workspace_write` they no
+  longer need an approval round-trip.
+- **Mutating bridge tools stay gated** — `put_knowledge`, `put_graph_node`,
+  `append_graph_edge`, `run_computation` and `rebuild_graph_index` remain
+  non-read-only, still requiring a write preset and approval; no `hub__` prefix
+  is whitelisted as a whole. Regression tests cover the seven admitted tools
+  (including a namespace-prefixed resource), the five mutating tools and
+  crafted names with an extra `__`.
+
 ## dsh pools stretch with host load and reclaim idle sandboxes and orphaned volumes
 
 v1.20.0 makes dsh runtime pools elastic and gives sandbox sessions a bounded

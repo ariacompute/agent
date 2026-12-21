@@ -92,6 +92,21 @@ const READ_ONLY_PREFIXES: &[&str] = &[
     "ask_user",
 ];
 
+/// Read-only agentmem tools that the agentskill manuals rely on, as advertised
+/// through the agenthub MCP bridge. Bridge names are `hub__<resource>__<tool>`,
+/// and the resource segment varies with the deployment namespace, so the check
+/// uses the trailing tool name only. Never add `hub__` itself as a prefix: that
+/// would also auto-approve the mutating bridge tools under a write preset.
+const READ_ONLY_HUB_MCP_TOOLS: &[&str] = &[
+    "search_terms",
+    "graph_retrieve",
+    "read_knowledge",
+    "query",
+    "neighbors",
+    "path",
+    "check_answerable",
+];
+
 /// The single source of truth for mode + root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxPolicy {
@@ -213,13 +228,29 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// Tool-name based read-only classification (stable tool prefixes, ADR-0016).
 pub fn is_read_only_tool(tool: &str) -> bool {
-    READ_ONLY_PREFIXES.iter().any(|p| {
+    let listed = READ_ONLY_PREFIXES.iter().any(|p| {
         if let Some(stripped) = p.strip_suffix('_') {
             tool == stripped || tool.starts_with(p)
         } else {
             tool == *p
         }
-    })
+    });
+    if listed {
+        return true;
+    }
+    // agenthub MCP tools arrive as `hub__<resource>__<tool>`; the resource
+    // segment depends on the namespace, so match only the tool name. Require
+    // exactly two segments so a crafted name with an extra `__` cannot smuggle
+    // a mutating tool past the check.
+    if let Some(rest) = tool.strip_prefix("hub__") {
+        let mut parts = rest.split("__");
+        if let (Some(_resource), Some(name)) = (parts.next(), parts.next()) {
+            if parts.next().is_none() {
+                return READ_ONLY_HUB_MCP_TOOLS.contains(&name);
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -357,5 +388,44 @@ mod tests {
         assert!(!is_read_only_tool("team_complete"));
         assert!(!is_read_only_tool("subagent_run"));
         assert!(!is_read_only_tool("schedule_add"));
+        // agenthub MCP tools: only the seven agentskill read-only tools are
+        // admitted, regardless of the resource prefix (namespace-dependent).
+        for tool in [
+            "search_terms",
+            "graph_retrieve",
+            "read_knowledge",
+            "query",
+            "neighbors",
+            "path",
+            "check_answerable",
+        ] {
+            assert!(
+                is_read_only_tool(&format!("hub__agentmem__{tool}")),
+                "{}",
+                tool
+            );
+            assert!(
+                is_read_only_tool(&format!("hub__ns_d_mcp_d_agentmem__{tool}")),
+                "{}",
+                tool
+            );
+        }
+        // Mutating bridge tools must stay non-read-only (no approval bypass).
+        for tool in [
+            "put_knowledge",
+            "put_graph_node",
+            "append_graph_edge",
+            "run_computation",
+            "rebuild_graph_index",
+        ] {
+            assert!(
+                !is_read_only_tool(&format!("hub__agentmem__{tool}")),
+                "{}",
+                tool
+            );
+        }
+        // A crafted name with an extra `__` must not be classified as read-only.
+        assert!(!is_read_only_tool("hub__agentmem__put_knowledge__search_terms"));
+        assert!(!is_read_only_tool("hub__agentmem__search_terms_extra"));
     }
 }
