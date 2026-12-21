@@ -894,8 +894,9 @@ async for event in streamed.events:
 
 `GET /v1/admin/runtime-version` 让编排器读取这个实例**实际运行**的版本，而不是依赖构建时的
 戳记。这是管理员专用的运维路由：需带 `Authorization: Bearer <AGENT_CLOUD_API_KEY>`
-（或具管理员权限的发放密钥）；其他密钥返回 `403`，未认证请求返回 `401`。
-`AGENT_CLOUD_API_KEY` 留空时服务处于开放模式，此时该路由无需密钥即可访问。
+（或具管理员权限的发放密钥）；其他密钥返回 `403`，配置了引导密钥时未认证请求返回 `401`。
+开放模式（`AGENT_CLOUD_API_KEY` 留空）的默认租户不是管理员，因此无凭据访问该路由返回 `403`；
+此时需发送具管理员权限的发放密钥。
 
 ```json
 { "agent_version": "1.20.0", "dsh_version": "0.2.2-rc.2" }

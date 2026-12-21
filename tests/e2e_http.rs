@@ -29,6 +29,7 @@ use aria_agent_cloud::a2a::push::{
 use aria_agent_cloud::context::{ensure_pgvector, PgContextStore};
 use aria_agent_cloud::governance::{global_store, usage_record};
 use aria_agent_cloud::store::PgStore;
+use aria_agent_cloud::version::AGENT_VERSION;
 use aria_agent_cloud::{
     agent_from_request, build_router, hash_key, AgentStore, ApiKeyStore, AppState, KeyCache,
     MakeModel, MakeSandbox, MemoryStore, NewApiKeyRow, Principal,
@@ -698,6 +699,153 @@ async fn beta_agents_lifecycle_over_a_real_socket() {
         )
         .await;
     assert_eq!(gone, StatusCode::NOT_FOUND);
+}
+
+#[cfg(unix)]
+static RUNTIME_VERSION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn runtime_version_endpoint_is_admin_only_over_a_real_socket() {
+    #[cfg(unix)]
+    let _exec = RUNTIME_VERSION_LOCK.lock().await;
+    let h = a2a_harness(stub_model(), stub_sandbox()).await;
+    let tag = uuid::Uuid::new_v4();
+    let admin_key = format!("runtime-admin-{tag}");
+    issue_key(&h, &admin_key, &format!("runtime-admin-{tag}"), &["admin"]).await;
+    let reader_key = format!("runtime-reader-{tag}");
+    issue_key(&h, &reader_key, &format!("runtime-reader-{tag}"), &["read"]).await;
+
+    // A minted admin key works in both auth modes, so the success path runs
+    // even when the deployment has no bootstrap key configured.
+    let (status, runtime) = h
+        .api
+        .send(
+            Method::GET,
+            "/v1/admin/runtime-version",
+            Some(&admin_key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{runtime}");
+    assert_eq!(runtime["agent_version"], AGENT_VERSION);
+    assert!(
+        runtime.get("dsh_version").is_some(),
+        "dsh_version is present even when it is null: {runtime}"
+    );
+    assert!(
+        runtime["dsh_version"].is_null()
+            || runtime["dsh_version"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty()),
+        "{runtime}"
+    );
+
+    let (status, body) = h
+        .api
+        .send(
+            Method::GET,
+            "/v1/admin/runtime-version",
+            Some(&reader_key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = h
+        .api
+        .send(
+            Method::GET,
+            "/v1/admin/runtime-version",
+            Some("not-a-key"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // Anonymous access is rejected by auth when a bootstrap key is configured
+    // and by the admin check (default tenant) in open mode.
+    let (status, body) = h
+        .api
+        .send(Method::GET, "/v1/admin/runtime-version", None, None)
+        .await;
+    assert_eq!(
+        status,
+        if bootstrap_token().is_some() {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        },
+        "{body}"
+    );
+    if let Some(token) = bootstrap_token() {
+        let (status, body) = h
+            .api
+            .send(Method::GET, "/v1/admin/runtime-version", Some(&token), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["agent_version"], AGENT_VERSION);
+    }
+
+    // The public A2A card and the runtime endpoint share one compiled version.
+    let (status, card_text) = h
+        .api
+        .call(Method::GET, "/.well-known/agent-card.json", None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{card_text}");
+    let card: Value = serde_json::from_str(&card_text).expect("the card is JSON");
+    assert_eq!(card["version"], runtime["agent_version"]);
+    assert_eq!(card["version"], AGENT_VERSION);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_version_endpoint_reads_the_live_dsh_over_a_real_socket() {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Restore(Option<OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("DSH_BIN", value),
+                None => std::env::remove_var("DSH_BIN"),
+            }
+        }
+    }
+
+    // Serialise write-then-spawn across this test binary (ETXTBSY hazard).
+    let _exec = RUNTIME_VERSION_LOCK.lock().await;
+    let _restore = Restore(std::env::var_os("DSH_BIN"));
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("dsh");
+    std::fs::write(&bin, "#!/bin/sh\nprintf 'dsh v7.8.9-rc.1\\n'\n").unwrap();
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+    std::env::set_var("DSH_BIN", &bin);
+
+    let h = memory_harness(stub_model(), stub_sandbox()).await;
+    let tag = uuid::Uuid::new_v4();
+    let admin_key = format!("runtime-dsh-admin-{tag}");
+    issue_key(
+        &h,
+        &admin_key,
+        &format!("runtime-dsh-admin-{tag}"),
+        &["admin"],
+    )
+    .await;
+    let (status, body) = h
+        .api
+        .send(
+            Method::GET,
+            "/v1/admin/runtime-version",
+            Some(&admin_key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agent_version"], AGENT_VERSION);
+    assert_eq!(body["dsh_version"], "7.8.9-rc.1");
 }
 
 #[tokio::test]
@@ -2287,7 +2435,7 @@ async fn a2a_cards_scope_gates_and_tenancy_over_a_real_socket() {
     assert_eq!(card["capabilities"]["streaming"], true);
     assert_eq!(card["capabilities"]["pushNotifications"], true);
     assert_eq!(card["authentication"]["schemes"][0], "bearer");
-    assert_eq!(card["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(card["version"], AGENT_VERSION);
     for forbidden in ["instructions", "shell", "admin", "sess_"] {
         assert!(
             !card_text.contains(forbidden),

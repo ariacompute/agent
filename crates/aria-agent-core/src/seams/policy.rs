@@ -425,7 +425,9 @@ mod tests {
             );
         }
         // A crafted name with an extra `__` must not be classified as read-only.
-        assert!(!is_read_only_tool("hub__agentmem__put_knowledge__search_terms"));
+        assert!(!is_read_only_tool(
+            "hub__agentmem__put_knowledge__search_terms"
+        ));
         assert!(!is_read_only_tool("hub__agentmem__search_terms_extra"));
     }
 }

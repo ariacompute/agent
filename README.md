@@ -989,8 +989,9 @@ async for event in streamed.events:
 running on this instance instead of trusting a build stamp. It is an
 admin-only maintenance route: send `Authorization: Bearer <AGENT_CLOUD_API_KEY>`
 (or a minted key with admin scope); other keys get `403`, and an unauthenticated
-call gets `401`. An empty `AGENT_CLOUD_API_KEY` puts the server in open mode, so
-the route is available without a key there.
+call gets `401` when a bootstrap key is configured. In open mode (empty
+`AGENT_CLOUD_API_KEY`) the fallback tenant is not an admin, so the route answers
+`403` without credentials; send a minted admin key there.
 
 ```json
 { "agent_version": "1.20.0", "dsh_version": "0.2.2-rc.2" }

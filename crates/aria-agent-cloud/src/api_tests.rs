@@ -25,6 +25,7 @@ use crate::app::{
 use crate::auth::{ApiKeyScopes, KeyCache, Principal, PrincipalKind};
 use crate::dsh_reclaim::{DshReclaimConfig, DshReclaimer};
 use crate::store::MemoryStore;
+use crate::version::AGENT_VERSION;
 use sqlx::postgres::PgPoolOptions;
 
 pub const ADMIN_KEY: &str = "test-admin-key";
@@ -525,6 +526,9 @@ async fn bootstrap_key_resolves_to_admin_and_wrong_keys_are_rejected() {
 async fn runtime_version_is_admin_only_and_reports_the_agent_version() {
     let _env = env_admin().await;
     let h = harness();
+    let (unauth, _) = send(&h.app, "GET", "/v1/admin/runtime-version", None, None).await;
+    assert_eq!(unauth, StatusCode::UNAUTHORIZED);
+
     let (status, body) = send(
         &h.app,
         "GET",
@@ -534,11 +538,17 @@ async fn runtime_version_is_admin_only_and_reports_the_agent_version() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agent_version"], AGENT_VERSION);
     assert!(
-        body["agent_version"]
-            .as_str()
-            .map(|v| !v.is_empty())
-            .unwrap_or(false),
+        body.get("dsh_version").is_some(),
+        "dsh_version is always present (null when unavailable): {body}"
+    );
+    assert!(
+        body["dsh_version"].is_null()
+            || body["dsh_version"]
+                .as_str()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false),
         "{body}"
     );
 
@@ -553,6 +563,38 @@ async fn runtime_version_is_admin_only_and_reports_the_agent_version() {
     let key = created["key"].as_str().unwrap().to_string();
     let (forbidden, _) = send(&h.app, "GET", "/v1/admin/runtime-version", Some(&key), None).await;
     assert_eq!(forbidden, StatusCode::FORBIDDEN);
+
+    let (_, admin_created) = send(
+        &h.app,
+        "POST",
+        "/v1/api-keys",
+        Some(ADMIN_KEY),
+        Some(json!({"principal_id": "tenant-b", "scopes": ["admin"]})),
+    )
+    .await;
+    let admin_key = admin_created["key"].as_str().unwrap().to_string();
+    let (minted, minted_body) = send(
+        &h.app,
+        "GET",
+        "/v1/admin/runtime-version",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(minted, StatusCode::OK, "{minted_body}");
+    assert_eq!(minted_body["agent_version"], AGENT_VERSION);
+}
+
+#[tokio::test]
+async fn runtime_version_stays_admin_only_in_open_mode() {
+    let _env = env_open().await;
+    let h = harness();
+    let (status, body) = send(&h.app, "GET", "/v1/admin/runtime-version", None, None).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the open-mode default tenant is not an admin: {body}"
+    );
 }
 
 #[tokio::test]

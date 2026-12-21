@@ -49,6 +49,7 @@ use crate::api_tests::{
 use crate::app::build_router;
 use crate::auth::{ApiKeyScopes, Principal, PrincipalKind};
 use crate::store::{ItemRow, SessionRow, SessionStore, TurnRow};
+use crate::version::AGENT_VERSION;
 use crate::AppError;
 
 // ------------------------------------------------------------------ helpers
@@ -236,7 +237,7 @@ async fn the_well_known_card_is_public_and_carries_no_secrets() {
     assert_eq!(card["capabilities"]["stateTransitionHistory"], true);
     assert_eq!(card["skills"][0]["id"], "chat");
     assert_eq!(card["authentication"]["schemes"][0], "bearer");
-    assert_eq!(card["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(card["version"], AGENT_VERSION);
     // Never: instructions, tool families, principals or container names.
     let text = String::from_utf8(bytes).unwrap();
     for forbidden in ["instructions", "shell", "browser_", "admin", "sess_"] {
@@ -2963,7 +2964,7 @@ async fn the_card_projection_takes_description_and_skills_from_the_deployment() 
     assert_eq!(card.skills.len(), 1);
     assert_eq!(card.skills[0].id, "billing");
     assert_eq!(card.url, "https://cloud.example.test/v1/agents/agent-1/a2a");
-    assert_eq!(card.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(card.version, AGENT_VERSION);
 
     // Without overrides the neutral projection is used.
     let card = crate::a2a::card::build_card(
