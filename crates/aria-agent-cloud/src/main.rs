@@ -31,7 +31,7 @@ use aria_agent_rsi::{DeterministicReflection, FilesystemSkillSink, RsiLedger, Rs
 use clap::{ArgAction, Args, Parser, Subcommand};
 use sqlx::postgres::PgPoolOptions;
 
-const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+use aria_agent_cloud::version::AGENT_VERSION;
 
 #[derive(Parser)]
 #[command(

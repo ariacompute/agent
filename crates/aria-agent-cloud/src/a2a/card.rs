@@ -51,7 +51,7 @@ pub fn build_card(
         agent_name,
         description,
         AgentCard::endpoint(public_url, path),
-        env!("CARGO_PKG_VERSION"),
+        crate::version::AGENT_VERSION,
     );
     if let Some(skills) = &overrides.skills {
         card.skills = skills.clone();

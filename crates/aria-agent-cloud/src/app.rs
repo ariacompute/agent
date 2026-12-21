@@ -995,6 +995,10 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/admin/dsh-sandboxes/reclaim",
             post(api::dsh_reclaim::reclaim),
         )
+        .route(
+            "/v1/admin/runtime-version",
+            get(api::runtime_version::runtime_version),
+        )
         // --- A2A JSON-RPC + replay (ADR-0028) ---
         // Registered here, before the auth layer, so every method inherits Bearer
         // auth; the agent cards are merged *after* it (like `/healthz`) because a

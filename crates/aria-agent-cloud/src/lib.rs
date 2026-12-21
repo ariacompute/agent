@@ -44,6 +44,7 @@ pub mod store;
 pub mod types;
 pub mod upgrade;
 pub mod util;
+pub mod version;
 
 pub use a2a::{A2aConfig, A2aState};
 pub use app::{

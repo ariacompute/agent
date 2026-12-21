@@ -247,7 +247,7 @@ cp .env.example .env
 | `DSH_BIN` | `/opt/dsh/bin/dsh` | 宿主侧运行时可执行文件，仅在 `DSH_SANDBOX=0` 时使用；沙箱模式在容器内执行 `DSH_SANDBOX_BIN`。缺失即给出可操作报错，绝不降级。 |
 | `DSH_PROVIDER` | `deepseek-official` | dsh 内部的 provider 路由。aria 原样透传；未知路由会在 harness 内失败，而不是被改写。 |
 | `DSH_HOME_ROOT` | `/app/.aria/dsh` | 每租户/每会话 `DSH_HOME` 的根目录（未设置时取 `.aria/dsh`）。 |
-| `DSH_POOL_MAX` | 启动时推导 | 每租户 dsh 运行时硬上限。未设置时启动阶段按宿主在线 CPU 与总内存推导：`max(1, min(floor(在线 CPU 数 / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`。显式正整数覆盖推导值（`0` 钳制为 `1`），非法值告警后回退推导。`container` 作用域的容器配额不会自动缩小这个宿主推导值，需要时应显式设置。运行期间该硬上限不变，实际池上限在下限与该上限之间调整。 |
+| `DSH_POOL_MAX` | 启动时推导 | 每租户 dsh 运行时硬上限。未设置时启动阶段按宿主在线 CPU 与总内存推导：`max(1, min(floor(online_cpus / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`。显式正整数覆盖推导值（`0` 钳制为 `1`），非法值告警后回退推导。`container` 作用域的容器配额不会自动缩小这个宿主推导值，需要时应显式设置。运行期间该硬上限不变，实际池上限在下限与该上限之间调整。 |
 | `DSH_POOL_MIN` | `1` | 动态下限，必须 `>= 1` 且 `<=` 生效的 `DSH_POOL_MAX`。 |
 | `DSH_POOL_RUNTIME_CPU` / `DSH_POOL_RUNTIME_MEMORY` | `1.0` / `1g` | 仅在 `DSH_POOL_MAX` 未设置时用于推导默认上限的单 runtime 预算，不改变 `DSH_SANDBOX_*` 的实际限额。内存预算未显式设置时跟随 `DSH_SANDBOX_MEMORY`，推导出的上限不会超过沙箱真实可用内存。 |
 | `DSH_POOL_DYNAMIC` | `1` | 在硬上限下动态调整池上限，采样 CPU 与内存并应用到每个租户池；`0` 使用静态上限且不启动采样。 |
@@ -890,6 +890,23 @@ async for event in streamed.events:
         print(f"\n[tokens: {event['usage']['total_tokens']}]")
 ```
 
+### 运行时版本端点
+
+`GET /v1/admin/runtime-version` 让编排器读取这个实例**实际运行**的版本，而不是依赖构建时的
+戳记。这是管理员专用的运维路由：需带 `Authorization: Bearer <AGENT_CLOUD_API_KEY>`
+（或具管理员权限的发放密钥）；其他密钥返回 `403`，未认证请求返回 `401`。
+`AGENT_CLOUD_API_KEY` 留空时服务处于开放模式，此时该路由无需密钥即可访问。
+
+```json
+{ "agent_version": "1.20.0", "dsh_version": "0.2.2-rc.2" }
+```
+
+`agent_version` 在 release workflow 构建时取发布 tag（workflow 会导出
+`ARIA_AGENT_VERSION`），否则取 crate 版本；它与 `aria-agent --version` 及 A2A Agent Card
+报告的值一致。`dsh_version` 在请求时通过带显式临时 `DSH_HOME` 的 `dsh --version` 读取；
+dsh 未安装或命令失败时为 `null`。该路由不创建会话、不访问数据库，可安全用于健康检查或
+控制台定期刷新。
+
 ### 默认智能体
 
 `ensure_schema` 会预置一个默认智能体 —— `id: agent-dsh`、
@@ -1095,8 +1112,7 @@ asyncio.run(main())
 
 ### 错误处理与限制
 
-传输层会把失败统一归一化为带类型的 `AriaError`（`kind ∈ {auth, network, api,
-config, unknown}`）：`401/403` → `auth`，其他非 2xx → `api`（携带 HTTP
+传输层会把失败统一归一化为带类型的 `AriaError`（`kind ∈ {auth, network, api, config, unknown}`）：`401/403` → `auth`，其他非 2xx → `api`（携带 HTTP
 `status`），连接失败 → `network`，本地误用（例如非正的 `max_turns`、未知的记忆后端）
 → `config`。一个 `agent.*` 帧都没有的流属于 `unknown` —— 绝不当成空答案。
 请基于 `err.kind` 分支，而不是去匹配错误文案。
@@ -1380,8 +1396,7 @@ fun main() {
    ```
    （仅当 FFI 接口发生变化时，才需要用 `just ffi` 重新生成 Kotlin 绑定。）
 3. 安装 JDK 17 与 Gradle 8.9+（本项目不含 Gradle wrapper，因此 `java` 与
-   `gradle` 都必须在 `PATH` 中）。若提示 `JAVA_HOME is not set and no 'java'
-   command could be found`，请安装 JDK 并导出 `JAVA_HOME`：
+   `gradle` 都必须在 `PATH` 中）。若提示 `JAVA_HOME is not set and no 'java' command could be found`，请安装 JDK 并导出 `JAVA_HOME`：
    ```bash
    # Ubuntu/Debian：OpenJDK 17（AGP 8.5 要求 JDK 17）
    sudo apt install openjdk-17-jdk
@@ -1499,7 +1514,7 @@ docker compose up
 
 身份就是 sandbox 的来源 IP：容器创建时打上 `aria.tenant_id` / `aria.session_id` 标签，代理据此
 询问 `/internal/egress/whoami`。没有标签的来源一律拒绝；请求里声明的 principal 与来源 IP 不
-匹配同样会被拒绝——被攻陷的代理读不到别的租户的策略。结果缓存 10 秒（上限 4096）：Docker 会
+匹配同样会被拒绝——被攻陷的代理读不到别的租户的策略。结果缓存 10s（上限 4096）：Docker 会
 复用 IP，TTL 太长迟早把流量记到错误的租户头上。
 
 覆盖范围与边界：

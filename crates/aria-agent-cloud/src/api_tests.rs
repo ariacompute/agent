@@ -522,6 +522,40 @@ async fn bootstrap_key_resolves_to_admin_and_wrong_keys_are_rejected() {
 }
 
 #[tokio::test]
+async fn runtime_version_is_admin_only_and_reports_the_agent_version() {
+    let _env = env_admin().await;
+    let h = harness();
+    let (status, body) = send(
+        &h.app,
+        "GET",
+        "/v1/admin/runtime-version",
+        Some(ADMIN_KEY),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["agent_version"]
+            .as_str()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false),
+        "{body}"
+    );
+
+    let (_, created) = send(
+        &h.app,
+        "POST",
+        "/v1/api-keys",
+        Some(ADMIN_KEY),
+        Some(json!({"principal_id": "tenant-a", "scopes": ["read"]})),
+    )
+    .await;
+    let key = created["key"].as_str().unwrap().to_string();
+    let (forbidden, _) = send(&h.app, "GET", "/v1/admin/runtime-version", Some(&key), None).await;
+    assert_eq!(forbidden, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn a_published_template_key_cannot_become_bootstrap_admin() {
     let _env = ENV_LOCK.lock().await;
     std::env::set_var("AGENT_CLOUD_API_KEY", "your-api-key");

@@ -13,6 +13,7 @@ pub mod dsh_reclaim;
 pub mod keys;
 pub mod orchestration;
 pub mod rsi;
+pub mod runtime_version;
 pub mod sessions;
 pub mod stubs;
 

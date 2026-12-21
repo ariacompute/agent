@@ -626,9 +626,7 @@ An intranet deployment needs no code changes, but three defaults assume public
 connectivity: the sandbox image is built from apt + PyPI, the thinking filter
 trusts only `webpki-roots`, and egress starts at `deny_all`.
 
-* **Sandbox image** — pull the released image on a connected host (`docker pull
-  ariacompute/agent-dsh-sandbox:latest`), build it with mirrors (`--build-arg
-  APT_MIRROR=…`, `PIP_INDEX_URL=…`, `PIP_TRUSTED_HOST=…`), or pre-build
+* **Sandbox image** — pull the released image on a connected host (`docker pull ariacompute/agent-dsh-sandbox:latest`), build it with mirrors (`--build-arg APT_MIRROR=…`, `PIP_INDEX_URL=…`, `PIP_TRUSTED_HOST=…`), or pre-build
   `Dockerfile.sandbox-base` once and install from local wheels:
   `--build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`.
 * **Private CA** — mount a PEM bundle into the `cloud` container and set
@@ -985,6 +983,27 @@ async for event in streamed.events:
         print(f"\n[tokens: {event['usage']['total_tokens']}]")
 ```
 
+### Runtime version endpoint
+
+`GET /v1/admin/runtime-version` lets an orchestrator read what is actually
+running on this instance instead of trusting a build stamp. It is an
+admin-only maintenance route: send `Authorization: Bearer <AGENT_CLOUD_API_KEY>`
+(or a minted key with admin scope); other keys get `403`, and an unauthenticated
+call gets `401`. An empty `AGENT_CLOUD_API_KEY` puts the server in open mode, so
+the route is available without a key there.
+
+```json
+{ "agent_version": "1.20.0", "dsh_version": "0.2.2-rc.2" }
+```
+
+`agent_version` is the release tag when the binary was built by the release
+workflow (it exports `ARIA_AGENT_VERSION`), otherwise the crate version. It is
+the same value reported by `aria-agent --version` and the A2A Agent Card.
+`dsh_version` is read at request time by running `dsh --version` with an
+explicit temporary `DSH_HOME`; it is `null` when dsh is not installed or the
+command fails. The route starts no session and touches no database, so it is
+safe to poll from a health or console refresh loop.
+
 ### Default agent
 
 `ensure_schema` seeds a default agent — `id: agent-dsh`,
@@ -1213,8 +1232,7 @@ asyncio.run(main())
 
 ### Error handling & limits
 
-Transports normalize failures into a typed `AriaError` (`kind ∈ {auth, network,
-api, config, unknown}`): `401/403` → `auth`, other non-2xx → `api` (with the HTTP
+Transports normalize failures into a typed `AriaError` (`kind ∈ {auth, network, api, config, unknown}`): `401/403` → `auth`, other non-2xx → `api` (with the HTTP
 `status`), a connection failure → `network`, and local misuse (e.g. a non-positive
 `max_turns` or an unknown memory backend) → `config`. A stream that ends without a
 single `agent.*` frame is `unknown` — never an empty answer. Branch on `err.kind`
@@ -1665,17 +1683,11 @@ Coverage and limits:
 `GET /v1/governance/status` reports `enforcement: "network"` plus the proxy's
 container, network, image and boot-time health.
 
-Cloud endpoints (all `principal_id`-scoped): `GET|PUT|PATCH
-/v1/governance/egress-policy` (revision-guarded; stale writes get `409`, and a
-`PUT` without `expected_revision` is create-only — `409` once a row exists), `GET
-/v1/governance/audit`, `GET /v1/governance/audit/export`, `GET
-/v1/governance/usage`, `GET /v1/governance/status`, credential metadata under
+Cloud endpoints (all `principal_id`-scoped): `GET|PUT|PATCH /v1/governance/egress-policy` (revision-guarded; stale writes get `409`, and a `PUT` without `expected_revision` is create-only — `409` once a row exists), `GET /v1/governance/audit`, `GET /v1/governance/audit/export`, `GET /v1/governance/usage`, `GET /v1/governance/status`, credential metadata under
 `/v1/governance/credentials`, and checkpoints under `/v1/governance/checkpoints`
 (restore derives a new sandbox and passes the same quota gate as creation).
 
-Migration note: the four governance tables (`egress_policies`, `audit_events`,
-`usage_events`, `sandbox_checkpoints`) are created with `CREATE TABLE IF NOT
-EXISTS` in `ensure_schema`, so an existing database needs no manual step. An
+Migration note: the four governance tables (`egress_policies`, `audit_events`, `usage_events`, `sandbox_checkpoints`) are created with `CREATE TABLE IF NOT EXISTS` in `ensure_schema`, so an existing database needs no manual step. An
 `allowlist` policy with no hosts boots fine but denies every request — use
 `deny_all` to say that on purpose.
 
