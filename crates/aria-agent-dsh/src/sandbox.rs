@@ -300,7 +300,11 @@ pub fn hub_mcp_patch(script_path: &str) -> String {
 }
 
 /// Pack the bridge script and its patch as a tar extracted into `<cwd>/.aria`.
-pub fn hub_mcp_bridge_tar(script_path: &str) -> Option<Vec<u8>> {
+///
+/// Both entry paths are compile-time constants and the writer is a `Vec`, so a
+/// failure here would mean a broken standard library rather than a deployment
+/// condition. Keeping the panic local removes error branches no test can reach.
+pub fn hub_mcp_bridge_tar(script_path: &str) -> Vec<u8> {
     let patch = hub_mcp_patch(script_path);
     let mut builder = tar::Builder::new(Vec::new());
     for (path, bytes) in [
@@ -311,17 +315,13 @@ pub fn hub_mcp_bridge_tar(script_path: &str) -> Option<Vec<u8>> {
         ("dsh/mcp.patch.yml", patch.as_bytes()),
     ] {
         let mut header = tar::Header::new_gnu();
-        if header.set_path(path).is_err() {
-            return None;
-        }
+        header.set_path(path).expect("fixed tar entry path");
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
         header.set_cksum();
-        if builder.append(&header, bytes).is_err() {
-            return None;
-        }
+        builder.append(&header, bytes).expect("in-memory tar");
     }
-    builder.into_inner().ok()
+    builder.into_inner().expect("in-memory tar")
 }
 
 /// Pack a PEM bundle as a tar whose single entry is `ca.pem`.
@@ -580,17 +580,14 @@ async fn prepare(
     if cfg.hub_mcp_enabled {
         let script = container_path(&cwd, ".aria/dsh/agenthub_mcp_bridge.py");
         let patch = container_path(&cwd, ".aria/dsh/mcp.patch.yml");
-        if let Some(tar) = hub_mcp_bridge_tar(&script) {
-            sandbox
-                .sandbox
-                .copy_in(handle, &aria_dir, tar)
-                .await
-                .map_err(|e| CoreError::Config(format!("dsh sandbox agenthub MCP bridge: {e}")))?;
-            args.push("--patch".to_string());
-            args.push(patch);
-        } else {
-            tracing::warn!("cannot pack the agenthub MCP bridge for dsh");
-        }
+        let tar = hub_mcp_bridge_tar(&script);
+        sandbox
+            .sandbox
+            .copy_in(handle, &aria_dir, tar)
+            .await
+            .map_err(|e| CoreError::Config(format!("dsh sandbox agenthub MCP bridge: {e}")))?;
+        args.push("--patch".to_string());
+        args.push(patch);
     }
     let mut attached = AttachedSpec::command(args);
     attached.workdir = Some(cwd);
@@ -972,6 +969,37 @@ mod tests {
     }
 
     #[test]
+    fn the_hub_mcp_patch_uses_env_seams_and_embeds_no_credential() {
+        let patch = hub_mcp_patch("/aria/session/cwd/.aria/dsh/agenthub_mcp_bridge.py");
+        assert!(patch.contains("'@deepseek-ai/dsh-mcp-manager/server'"));
+        assert!(patch.contains("args: ['/aria/session/cwd/.aria/dsh/agenthub_mcp_bridge.py']"));
+        for key in [
+            "AGENTHUB_MCP_BASE_URL",
+            "AGENTHUB_MCP_API_KEY",
+            "AGENTHUB_MCP_RESOURCES",
+        ] {
+            assert!(
+                patch.contains(&format!("{key}: !!js process.env.{key}")),
+                "missing env seam for {key}: {patch}"
+            );
+        }
+        assert!(
+            !patch.contains("sk-"),
+            "a key must not be written to the patch"
+        );
+    }
+
+    #[test]
+    fn the_hub_mcp_bridge_tar_carries_the_script_and_patch() {
+        let bytes = hub_mcp_bridge_tar("/aria/session/cwd/.aria/dsh/agenthub_mcp_bridge.py");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("dsh/agenthub_mcp_bridge.py"));
+        assert!(text.contains("dsh/mcp.patch.yml"));
+        assert!(text.contains("AGENTHUB_MCP_BASE_URL"));
+        assert!(text.contains("tools/list"));
+    }
+
+    #[test]
     fn container_paths_never_take_the_host_separator() {
         assert_eq!(container_path("/aria/session", "dsh"), "/aria/session/dsh");
         assert_eq!(
@@ -1226,6 +1254,61 @@ mod tests {
     fn a_missing_catalog_produces_no_archive() {
         let temp = tempfile::tempdir().unwrap();
         assert!(skill_catalog_tar(&temp.path().join("absent")).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_agenthub_mcp_bridge_is_uploaded_and_patched_in_sandbox() {
+        let temp = tempfile::tempdir().unwrap();
+        let stub = Arc::new(StubSandbox::with_answer());
+        let cfg = sandbox_cfg(stub.clone(), temp.path())
+            .with_hub_mcp_resources(vec!["agenticops-demo-mcp-agentmem".into()]);
+        let runtime = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .unwrap();
+        let record = stub.snapshot();
+        let (target, tar) = record
+            .copies
+            .iter()
+            .find(|(target, _)| target.ends_with("/.aria"))
+            .expect("the bridge tar is uploaded to the aria directory");
+        assert!(target.ends_with("/.aria"), "{target}");
+        let text = String::from_utf8_lossy(tar);
+        assert!(text.contains("dsh/mcp.patch.yml"), "patch is in the tar");
+        let spec = record.attaches.first().expect("attached harness");
+        assert!(
+            spec.command.iter().any(|arg| arg == "--patch"),
+            "{:?}",
+            spec.command
+        );
+        assert!(
+            spec.command
+                .iter()
+                .any(|arg| arg.ends_with(".aria/dsh/mcp.patch.yml")),
+            "{:?}",
+            spec.command
+        );
+        drop(record);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_bridge_upload_fails_the_session_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let stub = Arc::new(StubSandbox {
+            copy_fail: true,
+            ..StubSandbox::with_answer()
+        });
+        let cfg = sandbox_cfg(stub, temp.path())
+            .with_skills_catalog(temp.path().join("no-such-catalog"))
+            .with_hub_mcp_resources(vec!["agenticops-demo-mcp-agentmem".into()]);
+        let err = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .err()
+            .expect("the bridge upload must fail the session");
+        assert!(
+            err.to_string().contains("agenthub MCP bridge"),
+            "the upload error must name the bridge: {err}"
+        );
     }
 
     #[tokio::test]

@@ -2576,6 +2576,13 @@ mod tests {
             build_host_config(&res, None, &governed).network_mode,
             Some("aria-egress".to_string())
         );
+
+        let mut aliased = ExecSpec::command(vec!["true".into()]);
+        aliased.extra_hosts = vec!["host.docker.internal:host-gateway".into()];
+        assert_eq!(
+            build_host_config(&res, None, &aliased).extra_hosts,
+            Some(vec!["host.docker.internal:host-gateway".to_string()])
+        );
     }
 
     #[test]

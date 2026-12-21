@@ -570,11 +570,23 @@ pub(crate) mod test_support {
     use axum::Router;
     use tokio::net::TcpListener;
 
+    /// Controls the `/api/resources` response so discovery error branches can
+    /// be exercised without a real agenthub.
+    #[derive(Clone, Default)]
+    pub(crate) enum ResourcesMode {
+        #[default]
+        Normal,
+        Status500,
+        InvalidJson,
+        NoId,
+    }
+
     #[derive(Clone, Default)]
     pub(crate) struct Fixture {
         pub(crate) fail_write: bool,
         /// Request paths in arrival order, when the caller asked to see them.
         pub(crate) seen: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+        pub(crate) resources_mode: ResourcesMode,
     }
 
     fn task(state: TaskState, message: Option<Message>, artifacts: Vec<Artifact>) -> Task {
@@ -594,14 +606,28 @@ pub(crate) mod test_support {
         }
     }
 
-    async fn resources() -> Response {
-        Json(json!({"resources":[
-            {"id":"agentmem","kind":"mcp"},
-            {"id":"odd","kind":"mcp"},
-            {"id":"agent","kind":"agent"},
-            {"id":"bad/id","kind":"mcp"}
-        ]}))
-        .into_response()
+    async fn resources(State(fx): State<Fixture>, uri: axum::http::Uri) -> Response {
+        if let Some(seen) = &fx.seen {
+            if let Ok(mut seen) = seen.lock() {
+                seen.push(uri.path().to_string());
+            }
+        }
+        match fx.resources_mode {
+            ResourcesMode::Normal => Json(json!({"resources":[
+                {"id":"agentmem","kind":"mcp"},
+                {"id":"odd","kind":"mcp"},
+                {"id":"agent","kind":"agent"},
+                {"id":"bad/id","kind":"mcp"}
+            ]}))
+            .into_response(),
+            ResourcesMode::Status500 => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            ResourcesMode::InvalidJson => (StatusCode::OK, "not json").into_response(),
+            ResourcesMode::NoId => Json(json!({"resources":[
+                {"kind":"mcp"},
+                {"id":"agentmem","kind":"mcp"}
+            ]}))
+            .into_response(),
+        }
     }
 
     async fn tools(State(fx): State<Fixture>, uri: axum::http::Uri) -> Response {
@@ -687,7 +713,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) async fn spawn(fail_write: bool) -> (String, tokio::task::JoinHandle<()>) {
-        let (base, handle, _) = spawn_logged(fail_write).await;
+        let (base, handle, _) = spawn_with(fail_write, ResourcesMode::Normal).await;
         (base, handle)
     }
 
@@ -695,6 +721,30 @@ pub(crate) mod test_support {
     /// caller. A rejected binding must never appear here.
     pub(crate) async fn spawn_logged(
         fail_write: bool,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        spawn_with(fail_write, ResourcesMode::Normal).await
+    }
+
+    /// A fixture whose resource-discovery response is scripted, for the
+    /// `discover_resources` failure branches that cannot be reached with the
+    /// normal well-formed response.
+    pub(crate) async fn spawn_with_resources(
+        mode: ResourcesMode,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        spawn_with(false, mode).await
+    }
+
+    async fn spawn_with(
+        fail_write: bool,
+        resources_mode: ResourcesMode,
     ) -> (
         String,
         tokio::task::JoinHandle<()>,
@@ -708,6 +758,7 @@ pub(crate) mod test_support {
             .with_state(Fixture {
                 fail_write,
                 seen: Some(seen.clone()),
+                resources_mode,
             });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -720,7 +771,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{spawn, spawn_logged};
+    use super::test_support::{spawn, spawn_logged, spawn_with_resources, ResourcesMode};
     use super::*;
     use agent_core::seams::DenyAll;
     use std::sync::Mutex;
@@ -1276,6 +1327,83 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&"/api/resources/agentmem/mcp/tools".to_string()));
         assert!(seen.contains(&"/api/resources/odd/mcp/tools".to_string()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovered_resources_are_cached_until_the_ttl() {
+        let (base, server, seen) = spawn_logged(false).await;
+        let hub = HubMcp::new(cfg(&base));
+        hub.specs(&[], None, PermissionPreset::ReadOnly, "s1").await;
+        hub.specs(&[], None, PermissionPreset::ReadOnly, "s1").await;
+        let discoveries = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.as_str() == "/api/resources")
+            .count();
+        assert_eq!(discoveries, 1, "the second specs call must use the cache");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovery_sends_the_configured_api_key() {
+        let (base, server, seen) = spawn_logged(false).await;
+        let hub = HubMcp::new(HubMcpConfig {
+            api_key: Some("sk-livekey123".into()),
+            ..cfg(&base)
+        });
+        let (tools, _) = hub.specs(&[], None, PermissionPreset::ReadOnly, "s1").await;
+        assert!(
+            tools.iter().any(|t| t.name == "hub__agentmem__graph_stats"),
+            "discovery with a key must still find the tools"
+        );
+        assert!(seen.lock().unwrap().contains(&"/api/resources".to_string()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unreachable_agenthub_yields_no_discovered_resources() {
+        let hub = HubMcp::new(cfg("http://127.0.0.1:1"));
+        let (tools, _) = hub.specs(&[], None, PermissionPreset::ReadOnly, "s1").await;
+        assert!(
+            tools.is_empty(),
+            "an unreachable hub must not fabricate tools"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_resource_discovery_yields_no_resources() {
+        let (base, server, _) = spawn_with_resources(ResourcesMode::Status500).await;
+        let hub = HubMcp::new(cfg(&base));
+        let (tools, _) = hub.specs(&[], None, PermissionPreset::ReadOnly, "s1").await;
+        assert!(
+            tools.is_empty(),
+            "a failed discovery must not register tools"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn invalid_discovery_json_yields_no_resources() {
+        let (base, server, _) = spawn_with_resources(ResourcesMode::InvalidJson).await;
+        let hub = HubMcp::new(cfg(&base));
+        let (tools, _) = hub.specs(&[], None, PermissionPreset::ReadOnly, "s1").await;
+        assert!(
+            tools.is_empty(),
+            "malformed discovery JSON must fail closed"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovery_skips_rows_without_an_id() {
+        let (base, server, _) = spawn_with_resources(ResourcesMode::NoId).await;
+        let hub = HubMcp::new(cfg(&base));
+        let (tools, _) = hub.specs(&[], None, PermissionPreset::ReadOnly, "s1").await;
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"hub__agentmem__graph_stats"));
+        assert_eq!(names.len(), 1, "the id-less MCP row must be skipped");
         server.abort();
     }
 
