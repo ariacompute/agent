@@ -154,6 +154,10 @@ sdk-py-test:
 maven-gate-test:
     python3 -m unittest discover -s tests -p 'test_maven_central.py'
 
+# Run the dsh agenthub MCP bridge tests (real stdio subprocess against a stub).
+bridge-test:
+    python3 -m unittest discover -s tests -p 'test_agenthub_mcp_bridge.py'
+
 fmt:
     cargo fmt --all
 

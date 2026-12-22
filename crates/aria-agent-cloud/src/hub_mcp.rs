@@ -570,6 +570,54 @@ pub(crate) mod test_support {
     use axum::Router;
     use tokio::net::TcpListener;
 
+    /// agenthub's A2A params decoder: `DisallowUnknownFields` with `type` as the
+    /// part discriminator. The fixture decodes every `/a2a` body into this shape
+    /// before dispatching, so a wrong discriminator (the v1.21.0 `"kind"`) is
+    /// rejected with 400 instead of being treated as a successful tool call
+    /// (v25 N25-1).
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct HubA2aRequest {
+        pub(super) jsonrpc: String,
+        pub(super) id: Value,
+        pub(super) method: String,
+        pub(super) params: HubA2aParams,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct HubA2aParams {
+        pub(super) message: HubA2aMessage,
+        pub(super) metadata: HubA2aMetadata,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct HubA2aMessage {
+        pub(super) kind: String,
+        pub(super) role: String,
+        pub(super) message_id: String,
+        pub(super) parts: Vec<HubA2aPart>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct HubA2aPart {
+        #[serde(rename = "type")]
+        pub(super) part_type: String,
+        pub(super) text: String,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct HubA2aMetadata {
+        pub(super) resource_id: String,
+        pub(super) mcp_tool: String,
+        pub(super) mcp_args: Value,
+    }
+
     /// Controls the `/api/resources` response so discovery error branches can
     /// be exercised without a real agenthub.
     #[derive(Clone, Default)]
@@ -586,6 +634,8 @@ pub(crate) mod test_support {
         pub(crate) fail_write: bool,
         /// Request paths in arrival order, when the caller asked to see them.
         pub(crate) seen: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+        /// Every raw `/a2a` body received, whether accepted or rejected.
+        pub(crate) a2a: Option<Arc<std::sync::Mutex<Vec<Value>>>>,
         pub(crate) resources_mode: ResourcesMode,
     }
 
@@ -662,13 +712,46 @@ pub(crate) mod test_support {
         }
     }
 
-    async fn send(State(fx): State<Fixture>, Json(req): Json<Value>) -> Response {
-        let tool = req
-            .get("params")
-            .and_then(|p| p.get("metadata"))
-            .and_then(|m| m.get("mcpTool"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+    /// Decode `/a2a` exactly the way agenthub's A2A params decoder does.
+    pub(super) fn decode_agenthub_a2a(body: &[u8]) -> Result<HubA2aRequest, String> {
+        let req: HubA2aRequest =
+            serde_json::from_slice(body).map_err(|e| format!("invalid A2A params: {e}"))?;
+        if req.jsonrpc != "2.0" || req.method != "message/send" || req.id.is_null() {
+            return Err("expected jsonrpc 2.0 message/send".into());
+        }
+        let msg = &req.params.message;
+        if msg.kind != "message" || msg.role != "user" || msg.message_id.is_empty() {
+            return Err("invalid A2A message".into());
+        }
+        if msg.parts.len() != 1 || msg.parts[0].part_type != "text" || msg.parts[0].text.is_empty()
+        {
+            return Err("invalid A2A part discriminator".into());
+        }
+        if req.params.metadata.resource_id.is_empty() {
+            return Err("missing resourceId".into());
+        }
+        Ok(req)
+    }
+
+    async fn send(State(fx): State<Fixture>, body: axum::body::Bytes) -> Response {
+        if let Some(a2a) = &fx.a2a {
+            if let Ok(mut a2a) = a2a.lock() {
+                if let Ok(value) = serde_json::from_slice(&body) {
+                    a2a.push(value);
+                }
+            }
+        }
+        let req = match decode_agenthub_a2a(&body) {
+            Ok(req) => req,
+            Err(reason) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"code":-32600,"message":reason}})),
+                )
+                    .into_response()
+            }
+        };
+        let tool = req.params.metadata.mcp_tool.as_str();
         let result = match tool {
             "status500" => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             "garbage" => return (StatusCode::OK, "not json").into_response(),
@@ -702,9 +785,11 @@ pub(crate) mod test_support {
                 None,
                 vec![Artifact {
                     name: Some("mcp.call".into()),
-                    parts: vec![Part::Data(
-                        json!({"tool": tool, "result": {"ok": true, "tool": tool}}),
-                    )],
+                    parts: vec![Part::Data(json!({
+                        "tool": tool,
+                        "args": req.params.metadata.mcp_args,
+                        "result": {"ok": true, "tool": tool}
+                    }))],
                     ..Artifact::default()
                 }],
             ),
@@ -713,7 +798,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) async fn spawn(fail_write: bool) -> (String, tokio::task::JoinHandle<()>) {
-        let (base, handle, _) = spawn_with(fail_write, ResourcesMode::Normal).await;
+        let (base, handle, _, _) = spawn_with(fail_write, ResourcesMode::Normal).await;
         (base, handle)
     }
 
@@ -726,7 +811,19 @@ pub(crate) mod test_support {
         tokio::task::JoinHandle<()>,
         Arc<std::sync::Mutex<Vec<String>>>,
     ) {
-        spawn_with(fail_write, ResourcesMode::Normal).await
+        let (base, handle, seen, _) = spawn_with(fail_write, ResourcesMode::Normal).await;
+        (base, handle, seen)
+    }
+
+    /// The same fixture, also returning every raw `/a2a` body for payload
+    /// contract assertions.
+    pub(crate) async fn spawn_contract() -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        spawn_with(false, ResourcesMode::Normal).await
     }
 
     /// A fixture whose resource-discovery response is scripted, for the
@@ -739,7 +836,8 @@ pub(crate) mod test_support {
         tokio::task::JoinHandle<()>,
         Arc<std::sync::Mutex<Vec<String>>>,
     ) {
-        spawn_with(false, mode).await
+        let (base, handle, seen, _) = spawn_with(false, mode).await;
+        (base, handle, seen)
     }
 
     async fn spawn_with(
@@ -749,8 +847,10 @@ pub(crate) mod test_support {
         String,
         tokio::task::JoinHandle<()>,
         Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::Mutex<Vec<Value>>>,
     ) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let a2a = Arc::new(std::sync::Mutex::new(Vec::new()));
         let app = Router::new()
             .route("/api/resources", get(resources))
             .route("/api/resources/:resource/mcp/tools", get(tools))
@@ -758,6 +858,7 @@ pub(crate) mod test_support {
             .with_state(Fixture {
                 fail_write,
                 seen: Some(seen.clone()),
+                a2a: Some(a2a.clone()),
                 resources_mode,
             });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -765,15 +866,19 @@ pub(crate) mod test_support {
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (format!("http://{addr}"), handle, seen)
+        (format!("http://{addr}"), handle, seen, a2a)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{spawn, spawn_logged, spawn_with_resources, ResourcesMode};
+    use super::test_support::{
+        decode_agenthub_a2a, spawn, spawn_contract, spawn_logged, spawn_with_resources,
+        HubA2aRequest, ResourcesMode,
+    };
     use super::*;
     use agent_core::seams::DenyAll;
+    use std::collections::BTreeSet;
     use std::sync::Mutex;
 
     fn cfg(base: &str) -> HubMcpConfig {
@@ -1286,6 +1391,150 @@ mod tests {
             .unwrap_err()
             .contains("unreachable"));
         server.abort();
+    }
+
+    /// The A2A wire contract is agenthub's decoder, not our own stub's
+    /// tolerance: `parts` use `type` as the discriminator and carry no `kind`
+    /// (agenthub decodes A2A params with DisallowUnknownFields). A regression to
+    /// the v1.21.0 `"kind"` payload fails the strict decode in `test_support`
+    /// before any tool result is produced (v25 N25-1).
+    #[tokio::test]
+    async fn a2a_payload_matches_agenthub_strict_decoder() {
+        let (base, server, _, a2a) = spawn_contract().await;
+        let hub = HubMcp::new(cfg_with_resources(&base, &["agentmem"]));
+        let (_, handler) = hub.specs(&[], None, PermissionPreset::ReadOnly, "s1").await;
+        let ctx: Arc<dyn agent_core::context::ContextStore> =
+            agent_core::context::MemoryContextStore::new();
+        let result = handler
+            .run(
+                &ToolCall {
+                    id: "c-contract".into(),
+                    name: "hub__agentmem__graph_stats".into(),
+                    arguments: json!({"q": "x"}),
+                },
+                &ctx,
+                "s1",
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+
+        let old = {
+            let bodies = a2a.lock().unwrap();
+            assert_eq!(bodies.len(), 1, "one A2A call must have reached the wire");
+            let body = &bodies[0];
+            assert_eq!(body["jsonrpc"], "2.0");
+            assert_eq!(body["method"], "message/send");
+            let message = &body["params"]["message"];
+            assert_eq!(message["kind"], "message");
+            assert_eq!(message["role"], "user");
+            assert!(message["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()));
+            let parts = message["parts"].as_array().expect("parts array");
+            assert_eq!(parts.len(), 1);
+            let part = &parts[0];
+            assert_eq!(part.get("type").and_then(Value::as_str), Some("text"));
+            assert!(
+                part.get("kind").is_none(),
+                "agenthub rejects `kind` on a part"
+            );
+            assert_eq!(part["text"], "graph_stats");
+            assert_eq!(
+                part.as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["type", "text"]),
+                "agenthub decodes parts with DisallowUnknownFields"
+            );
+            let meta = &body["params"]["metadata"];
+            assert_eq!(meta["resourceId"], "agentmem");
+            assert_eq!(meta["mcpTool"], "graph_stats");
+            assert_eq!(meta["mcpArgs"], json!({"q": "x"}));
+            // Prove the decoder is not a no-op: the pre-fix `kind` payload fails
+            // to decode, so the fixture would have answered 400 to v1.21.0.
+            let mut old = body.clone();
+            old["params"]["message"]["parts"][0] = json!({"kind": "text", "text": "graph_stats"});
+            assert!(
+                serde_json::from_value::<HubA2aRequest>(old.clone()).is_err(),
+                "the strict decoder must reject the v1.21.0 `kind` part"
+            );
+            old
+        };
+
+        // Confirm the rejection happens on the wire too: posting the v1.21.0
+        // payload to the fixture answers 400, not a successful tool result.
+        let response = reqwest::Client::new()
+            .post(format!("{base}/a2a"))
+            .json(&old)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let body: Value = response.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("invalid A2A params")),
+            "expected a strict-decode rejection: {body}"
+        );
+        server.abort();
+    }
+
+    /// Every field of the strict decoder is enforced, not just the `type` key:
+    /// a wrong envelope, message, part or metadata shape is rejected before
+    /// dispatch (v25 N25-1).
+    #[test]
+    fn strict_a2a_decoder_rejects_every_invalid_shape() {
+        let valid = json!({
+            "jsonrpc": "2.0",
+            "id": "hub-mcp-call",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "kind": "message",
+                    "role": "user",
+                    "messageId": "m1",
+                    "parts": [{"type": "text", "text": "graph_stats"}]
+                },
+                "metadata": {
+                    "resourceId": "agentmem",
+                    "mcpTool": "graph_stats",
+                    "mcpArgs": {}
+                }
+            }
+        });
+        assert!(decode_agenthub_a2a(valid.to_string().as_bytes()).is_ok());
+        let mut bad = valid.clone();
+        bad["method"] = json!("message/stream");
+        assert_eq!(
+            decode_agenthub_a2a(bad.to_string().as_bytes()).unwrap_err(),
+            "expected jsonrpc 2.0 message/send"
+        );
+        let mut bad = valid.clone();
+        bad["params"]["message"]["role"] = json!("agent");
+        assert_eq!(
+            decode_agenthub_a2a(bad.to_string().as_bytes()).unwrap_err(),
+            "invalid A2A message"
+        );
+        let mut bad = valid.clone();
+        bad["params"]["message"]["parts"][0] = json!({"kind": "text", "text": "graph_stats"});
+        assert!(decode_agenthub_a2a(bad.to_string().as_bytes())
+            .unwrap_err()
+            .contains("invalid A2A params"));
+        let mut bad = valid.clone();
+        bad["params"]["message"]["parts"][0] = json!({"type": "data", "text": "graph_stats"});
+        assert_eq!(
+            decode_agenthub_a2a(bad.to_string().as_bytes()).unwrap_err(),
+            "invalid A2A part discriminator"
+        );
+        let mut bad = valid.clone();
+        bad["params"]["metadata"]["resourceId"] = json!("");
+        assert_eq!(
+            decode_agenthub_a2a(bad.to_string().as_bytes()).unwrap_err(),
+            "missing resourceId"
+        );
     }
 
     #[tokio::test]

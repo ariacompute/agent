@@ -117,6 +117,9 @@ jobs:
       - name: Offline deployment bundle tests
         run: python3 -m unittest discover -s tests -p 'test_offline_bundle.py'
 
+      - name: agenthub MCP bridge tests
+        run: python3 -m unittest discover -s tests -p 'test_agenthub_mcp_bridge.py'
+
   browser-runner:
     name: Browser runner unit tests (node)
     runs-on: ubuntu-latest

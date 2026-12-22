@@ -11,6 +11,7 @@
 //! Both answers fail closed ([`PolicyError`]).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 /// Three permission presets, mirroring dsh's `permissionPresets`.
@@ -94,9 +95,9 @@ const READ_ONLY_PREFIXES: &[&str] = &[
 
 /// Read-only agentmem tools that the agentskill manuals rely on, as advertised
 /// through the agenthub MCP bridge. Bridge names are `hub__<resource>__<tool>`;
-/// the tool name is only admitted together with an agentmem resource, so a
-/// mutating tool from another resource that happens to share a short name like
-/// `query` cannot inherit read-only status. Never add `hub__` itself as a
+/// the tool name is only admitted together with a *trusted* agentmem resource,
+/// so a mutating tool from another resource that happens to share a short name
+/// like `query` cannot inherit read-only status. Never add `hub__` itself as a
 /// prefix: that would also auto-approve the mutating bridge tools under a write
 /// preset.
 const READ_ONLY_HUB_MCP_TOOLS: &[&str] = &[
@@ -109,33 +110,27 @@ const READ_ONLY_HUB_MCP_TOOLS: &[&str] = &[
     "check_answerable",
 ];
 
-/// Resources whose read-only tools are admitted by [`READ_ONLY_HUB_MCP_TOOLS`].
-/// The bridge escapes punctuation in the resource id (`-` → `_d`, `_` → `_u`,
-/// `.` → `_p`) and deployments may prefix a namespace, so the resource segment
-/// matches the id itself or a namespace separator followed by it.
-const READ_ONLY_HUB_MCP_RESOURCES: &[&str] = &["agentmem"];
+/// The canonical agentmem resource is always trusted for the shortlist;
+/// namespaced agentmem ids have to be listed explicitly in
+/// `AGENTHUB_MCP_RESOURCES`.
+const CANONICAL_HUB_MCP_RESOURCE: &str = "agentmem";
 
-fn is_read_only_hub_mcp_resource(resource: &str) -> bool {
-    READ_ONLY_HUB_MCP_RESOURCES.iter().any(|id| {
-        resource == *id
-            || resource.strip_suffix(id).is_some_and(|prefix| {
-                !prefix.is_empty()
-                    && ["_", "_u", "_d", "_p"]
-                        .iter()
-                        .any(|sep| prefix.ends_with(sep))
-            })
-    })
+/// The bridge escapes punctuation in resource ids when forming tool names
+/// (`-` → `_d`, `_` → `_u`, `.` → `_p`); keep the trust set in the same space.
+fn escape_hub_mcp_resource(id: &str) -> String {
+    id.replace('_', "_u").replace('-', "_d").replace('.', "_p")
 }
 
-fn is_read_only_hub_mcp_tool(resource: &str, tool: &str) -> bool {
-    is_read_only_hub_mcp_resource(resource) && READ_ONLY_HUB_MCP_TOOLS.contains(&tool)
+fn is_read_only_hub_mcp_tool(resource: &str, tool: &str, trusted: &BTreeSet<String>) -> bool {
+    trusted.contains(resource) && READ_ONLY_HUB_MCP_TOOLS.contains(&tool)
 }
 
-/// The single source of truth for mode + root.
+/// The single source of truth for mode + root + trusted hub MCP resources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxPolicy {
     root: PathBuf,
     preset: PermissionPreset,
+    trusted_hub_mcp_resources: BTreeSet<String>,
 }
 
 impl Default for SandboxPolicy {
@@ -144,6 +139,7 @@ impl Default for SandboxPolicy {
         Self {
             root,
             preset: PermissionPreset::default(),
+            trusted_hub_mcp_resources: BTreeSet::from([CANONICAL_HUB_MCP_RESOURCE.to_string()]),
         }
     }
 }
@@ -166,12 +162,45 @@ impl SandboxPolicy {
         Ok(Self {
             root: canonical,
             preset,
+            trusted_hub_mcp_resources: BTreeSet::from([CANONICAL_HUB_MCP_RESOURCE.to_string()]),
         })
     }
 
     /// Convenience: a workspace-write policy rooted at `root`.
     pub fn workspace(root: impl AsRef<Path>) -> Result<Self, PolicyError> {
         Self::new(root, PermissionPreset::WorkspaceWrite)
+    }
+
+    /// Add explicitly configured MCP resource ids to the read-only shortlist's
+    /// trust set. Both the raw id and its escaped tool-name segment are added,
+    /// so a namespaced deployment can opt its own `agentmem` resource in.
+    /// Resources learned from `/api/resources?kind=mcp` or A2A message metadata
+    /// are **not** trusted: an empty allow-list widens the tool surface, never
+    /// the approval bypass (v24 N24-3, v25 N25-4).
+    pub fn with_hub_mcp_resources(mut self, resources: impl IntoIterator<Item = String>) -> Self {
+        for id in resources {
+            self.trusted_hub_mcp_resources.insert(id.clone());
+            self.trusted_hub_mcp_resources
+                .insert(escape_hub_mcp_resource(&id));
+        }
+        self
+    }
+
+    /// Read `AGENTHUB_MCP_RESOURCES` as the explicit trust set. An empty value
+    /// means discovery is open, but does not extend read-only status to
+    /// discovered resources.
+    pub fn with_hub_mcp_resources_from_env(self) -> Self {
+        let ids = std::env::var("AGENTHUB_MCP_RESOURCES")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.with_hub_mcp_resources(ids)
     }
 
     pub fn root(&self) -> &Path {
@@ -182,9 +211,36 @@ impl SandboxPolicy {
         self.preset
     }
 
+    /// Read-only classification with this policy's trusted resource set.
+    pub fn is_read_only_tool(&self, tool: &str) -> bool {
+        let listed = READ_ONLY_PREFIXES.iter().any(|p| {
+            if let Some(stripped) = p.strip_suffix('_') {
+                tool == stripped || tool.starts_with(p)
+            } else {
+                tool == *p
+            }
+        });
+        if listed {
+            return true;
+        }
+        if let Some(rest) = tool.strip_prefix("hub__") {
+            let mut parts = rest.split("__");
+            if let (Some(resource), Some(name)) = (parts.next(), parts.next()) {
+                if parts.next().is_none() {
+                    return is_read_only_hub_mcp_tool(
+                        resource,
+                        name,
+                        &self.trusted_hub_mcp_resources,
+                    );
+                }
+            }
+        }
+        false
+    }
+
     /// Whether `tool` may run under this preset (no approval involved).
     pub fn check_tool(&self, tool: &str) -> Result<(), PolicyError> {
-        if self.preset.allows_mutation() || is_read_only_tool(tool) {
+        if self.preset.allows_mutation() || self.is_read_only_tool(tool) {
             return Ok(());
         }
         Err(PolicyError::Denied {
@@ -250,7 +306,10 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Tool-name based read-only classification (stable tool prefixes, ADR-0016).
+/// Tool-name based read-only classification (stable tool prefixes, ADR-0016),
+/// trusting only the canonical `agentmem` resource. Callers with a deployment
+/// policy should use [`SandboxPolicy::is_read_only_tool`] so explicit
+/// `AGENTHUB_MCP_RESOURCES` entries are honoured too.
 pub fn is_read_only_tool(tool: &str) -> bool {
     let listed = READ_ONLY_PREFIXES.iter().any(|p| {
         if let Some(stripped) = p.strip_suffix('_') {
@@ -263,14 +322,18 @@ pub fn is_read_only_tool(tool: &str) -> bool {
         return true;
     }
     // agenthub MCP tools arrive as `hub__<resource>__<tool>`. Require exactly
-    // two segments and match the `(resource, tool)` pair so a crafted name or a
-    // same-named tool published by another resource cannot smuggle a mutating
-    // tool past the check.
+    // two segments and match the `(resource, tool)` pair, with the resource
+    // matched exactly (no suffix matching) so a discovered resource ending in
+    // `agentmem` cannot inherit the bypass (v24 N24-3, v25 N25-4).
     if let Some(rest) = tool.strip_prefix("hub__") {
         let mut parts = rest.split("__");
         if let (Some(resource), Some(name)) = (parts.next(), parts.next()) {
             if parts.next().is_none() {
-                return is_read_only_hub_mcp_tool(resource, name);
+                return is_read_only_hub_mcp_tool(
+                    resource,
+                    name,
+                    &BTreeSet::from([CANONICAL_HUB_MCP_RESOURCE.to_string()]),
+                );
             }
         }
     }
@@ -280,6 +343,7 @@ pub fn is_read_only_tool(tool: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn policy() -> SandboxPolicy {
         SandboxPolicy::new(std::env::temp_dir(), PermissionPreset::WorkspaceWrite).unwrap()
@@ -412,8 +476,8 @@ mod tests {
         assert!(!is_read_only_tool("team_complete"));
         assert!(!is_read_only_tool("subagent_run"));
         assert!(!is_read_only_tool("schedule_add"));
-        // agenthub MCP tools: only the seven agentskill read-only tools on an
-        // agentmem resource are admitted (namespace prefixes included).
+        // agenthub MCP tools: only the seven agentskill read-only tools on the
+        // canonical `agentmem` resource are admitted by name alone.
         for tool in [
             "search_terms",
             "graph_retrieve",
@@ -428,23 +492,16 @@ mod tests {
                 "{}",
                 tool
             );
-            for resource in [
-                "ns_d_mcp_d_agentmem",
-                "ns_dmcp_dagentmem",
-                "ns_umcp_uagentmem",
-                "ns_pmcp_pagentmem",
-            ] {
-                assert!(
-                    is_read_only_tool(&format!("hub__{resource}__{tool}")),
-                    "{} on {}",
-                    tool,
-                    resource
-                );
-            }
         }
         // A same-named tool on another resource must not inherit read-only
-        // status (no approval bypass by short-name collision).
-        for resource in ["other", "evilagentmem", "agentmemdb"] {
+        // status (no approval bypass by short-name or suffix collision).
+        for resource in [
+            "other",
+            "evilagentmem",
+            "agentmemdb",
+            "evil_dagentmem",
+            "ns_d_mcp_d_agentmem",
+        ] {
             for tool in ["query", "search_terms", "path"] {
                 assert!(
                     !is_read_only_tool(&format!("hub__{resource}__{tool}")),
@@ -471,5 +528,74 @@ mod tests {
             "hub__agentmem__put_knowledge__search_terms"
         ));
         assert!(!is_read_only_tool("hub__agentmem__search_terms_extra"));
+    }
+
+    /// An empty `AGENTHUB_MCP_RESOURCES` discovers every MCP resource the
+    /// credential can see, but only the canonical `agentmem` id and ids the
+    /// operator listed explicitly may use the read-only shortlist. A suffix
+    /// collision like `evil_dagentmem` (v24 N24-3) must stay denied even when a
+    /// namespaced `agentmem` is explicitly trusted (v25 N25-4).
+    #[test]
+    fn read_only_hub_shortlist_requires_an_explicitly_trusted_resource() {
+        let base = policy();
+        assert!(base.is_read_only_tool("hub__agentmem__query"));
+        assert!(
+            !base.is_read_only_tool("hub__ns_d_mcp_d_agentmem__query"),
+            "a discovered namespaced resource cannot self-grant the bypass"
+        );
+        let read_only =
+            SandboxPolicy::new(std::env::temp_dir(), PermissionPreset::ReadOnly).unwrap();
+        assert!(read_only.check_tool("hub__agentmem__query").is_ok());
+        assert!(
+            read_only.check_tool("hub__evil_dagentmem__query").is_err(),
+            "suffix collision must be denied under read-only"
+        );
+
+        let trusted = base
+            .clone()
+            .with_hub_mcp_resources(["ns-mcp-agentmem".to_string()]);
+        assert!(trusted.is_read_only_tool("hub__ns_dmcp_dagentmem__query"));
+        assert!(
+            !trusted.is_read_only_tool("hub__evil_dagentmem__query"),
+            "suffix collision must not be admitted implicitly"
+        );
+        assert!(
+            !trusted.is_read_only_tool("hub__ns_dmcp_dagentmem__put_knowledge"),
+            "mutating tools never join the shortlist"
+        );
+        assert_eq!(escape_hub_mcp_resource("a.b_c-d"), "a_pb_uc_dd");
+    }
+
+    /// The deployment policy reads the same `AGENTHUB_MCP_RESOURCES` allow-list
+    /// as the bridge: listed ids gain the shortlist, discovered ones do not.
+    #[test]
+    fn env_hub_resources_extend_the_trust_set() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        fn with_hub_env(value: &str, f: impl FnOnce()) {
+            let saved = std::env::var("AGENTHUB_MCP_RESOURCES").ok();
+            std::env::set_var("AGENTHUB_MCP_RESOURCES", value);
+            f();
+            match saved {
+                Some(value) => std::env::set_var("AGENTHUB_MCP_RESOURCES", value),
+                None => std::env::remove_var("AGENTHUB_MCP_RESOURCES"),
+            }
+        }
+        // Nest two values so both the `Some` and `None` restore arms run
+        // regardless of the ambient environment.
+        std::env::remove_var("AGENTHUB_MCP_RESOURCES");
+        with_hub_env("sentinel", || {
+            let unrelated = SandboxPolicy::new(std::env::temp_dir(), PermissionPreset::ReadOnly)
+                .unwrap()
+                .with_hub_mcp_resources_from_env();
+            assert!(!unrelated.is_read_only_tool("hub__ns_dmcp_dagentmem__query"));
+            with_hub_env(" ns-mcp-agentmem , other ", || {
+                let policy = SandboxPolicy::new(std::env::temp_dir(), PermissionPreset::ReadOnly)
+                    .unwrap()
+                    .with_hub_mcp_resources_from_env();
+                assert!(policy.is_read_only_tool("hub__ns_dmcp_dagentmem__query"));
+                assert!(!policy.is_read_only_tool("hub__evil_dagentmem__query"));
+            });
+        });
     }
 }

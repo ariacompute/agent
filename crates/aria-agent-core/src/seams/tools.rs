@@ -261,7 +261,14 @@ impl ToolExecutionPipeline {
             }
         }
         // Read-only calls need no round-trip; a trusted preset skips it too.
-        if super::policy::is_read_only_tool(&call.name) || preset.auto_approves_mutation() {
+        // When a policy is attached, honour its explicit hub MCP resource trust
+        // set instead of classifying by tool name alone (v25 N25-4).
+        let read_only = self
+            .policy
+            .as_ref()
+            .map(|p| p.is_read_only_tool(&call.name))
+            .unwrap_or_else(|| super::policy::is_read_only_tool(&call.name));
+        if read_only || preset.auto_approves_mutation() {
             return Authz::Allowed { approval: None };
         }
         let req = ApprovalRequest::new(call.name.clone(), session, call.arguments.clone())

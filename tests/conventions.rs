@@ -1509,3 +1509,57 @@ fn documented_v1_path_reader_handles_placeholders_queries_and_families() {
     assert!(is_non_route_reference("/v1/publisher/status?id=dep-1"));
     assert!(!is_non_route_reference("/v1/governance/policy"));
 }
+
+/// Extract the quoted identifiers inside a single `NAME = ...` initializer.
+fn quoted_strings(block: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for quote in ['"', '\''] {
+        let mut rest = block;
+        while let Some(start) = rest.find(quote) {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find(quote) else {
+                break;
+            };
+            let item = &after[..end];
+            if !item.is_empty() {
+                out.insert(item.to_string());
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    out
+}
+
+fn initializer_body(source: &str, start_marker: &str, end_marker: &str) -> String {
+    let start = source
+        .find(start_marker)
+        .unwrap_or_else(|| panic!("no `{start_marker}` in source"));
+    let after = &source[start + start_marker.len()..];
+    let end = after
+        .find(end_marker)
+        .unwrap_or_else(|| panic!("no `{end_marker}` after `{start_marker}`"));
+    after[..end].to_string()
+}
+
+/// The native bridge and the dsh Python bridge each carry a `MUTATING_TOOLS`
+/// blacklist. The dsh path has no approval broker, so a tool missing from the
+/// Python list would bypass approval entirely; compare the two sets directly
+/// instead of relying on the "keep in sync" comment (v25 N25-3).
+#[test]
+fn the_two_bridge_mutating_tool_lists_stay_in_sync() {
+    let rust = read("crates/aria-agent-cloud/src/hub_mcp.rs");
+    let rust_body = initializer_body(&rust, "const MUTATING_TOOLS: &[&str] = &[", "];");
+    let rust_tools = quoted_strings(&rust_body);
+    let python = read("crates/aria-agent-dsh/src/agenthub_mcp_bridge.py");
+    let python_body = initializer_body(&python, "MUTATING_TOOLS = {", "}");
+    let python_tools = quoted_strings(&python_body);
+    assert!(
+        !rust_tools.is_empty(),
+        "the Rust MUTATING_TOOLS reader found no tools"
+    );
+    assert_eq!(
+        rust_tools, python_tools,
+        "hub_mcp.rs::MUTATING_TOOLS and agenthub_mcp_bridge.py::MUTATING_TOOLS drifted; \
+         update both bridges together (the dsh path has no approval broker)"
+    );
+}

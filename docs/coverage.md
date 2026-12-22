@@ -41,44 +41,35 @@ numbers and not the toolchain cannot be reproduced (v19 N3).
 
 "Included" = every measured source line minus the two categories that carry no
 statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
-opt-outs (see below). One recorded run with no opt-outs read:
+opt-outs (see below). One recorded run on this tree with no opt-outs read:
 
 ```
-lines measured: 43804/43841 (99.92%)
-closing-delimiter artifacts (this run): 37 (no statement; not counted)
-lines included: 43804/43804 (100.00%)
+lines measured: 44421/44467 (99.90%)
+closing-delimiter artifacts (this run): 46 (no statement; not counted)
+lines included: 44421/44421 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 
 Those numbers are an **observation of that run**, not a fixed property of this
 tree. The artifact count and the per-file line numbers move with branch hits and
-with the llvm-cov version; `just cov-check` prints the count together with a
-per-file breakdown on every pass, and that local output is authoritative. The
-same run attributed its 37 artifacts to:
-
-```text
-crates/aria-agent-cloud/src/a2a/executor.rs: 348, 510, 671
-crates/aria-agent-cloud/src/a2a/rpc.rs: 212, 328
-crates/aria-agent-cloud/src/dsh_pool_sizing.rs: 370, 371, 383, 872
-crates/aria-agent-cloud/src/dsh_reclaim.rs: 261, 334, 364
-crates/aria-agent-cloud/src/hub_mcp.rs: 135, 207, 209, 248, 395, 396, 538, 539, 642
-crates/aria-agent-core/src/seams/policy.rs: 275
-crates/aria-agent-core/src/seams/tools.rs: 716
-crates/aria-agent-dsh/src/runtime.rs: 615, 741, 772, 901
-crates/aria-agent-dsh/src/sandbox.rs: 238, 239, 526, 718
-crates/aria-agent-governance/src/proxy.rs: 545, 1152
-crates/aria-agent-rsi/src/ledger.rs: 122, 148
-crates/aria-agent-rsi/src/validate.rs: 181, 212
-```
-
-The script prints the exact file:line list, so the breakdown can be checked at
-the point of use instead of trusted from a document.
+with the llvm-cov version; `just cov-check` (and `scripts/coverage.sh`) prints
+the count together with a per-file breakdown on every pass, and that local
+output is authoritative. This document deliberately pins only **the totals, the
+toolchain pair above and the hermetic prerequisites** (isolated
+`XDG_RUNTIME_DIR` and a placeholder `DOCKER_HOST` socket), and no longer embeds
+a per-file line list: a line-by-line snapshot went stale on every code change
+(v24 N24-4, v25 N25-5) even while the gate stayed green.
 
 The set is not fixed: extending the E2E suite to cancel a live run made
 `a2a/executor.rs:673` and `:696` report hits without touching their code, which
 is the clearest evidence these counters belong to the branch, not to a statement.
 They are printed for transparency; no test can enter a delimiter, and replacing
 the construct would change the code being measured rather than cover it.
+
+llvm-cov measures **Rust only**. The 250-line dsh Python bridge
+(`crates/aria-agent-dsh/src/agenthub_mcp_bridge.py`) is outside this gate; its
+tests live in `tests/test_agenthub_mcp_bridge.py` (`just bridge-test`) and run in
+the CI `sdk` job.
 
 There are no per-line opt-outs left. The last one was `HttpPushNotifier::new`:
 `reqwest::ClientBuilder::build` fails only when the TLS backend cannot
@@ -199,7 +190,8 @@ No test reaches the public internet or a live database:
 | Postgres / pgvector | `store/memory.rs` + `context::MemoryContextStore` for the offline suite; a real `pgvector/pgvector:pg16` behind `DATABASE_URL` for `just pg-test` (one pool per test, schema applied once — the shared `pg_testkit` exists because per-test DDL raced into `23505` on `pg_type`) |
 | `aria-memo` CLI | `cli-interop` feature (off by default) — a plain `cargo test` never silently skips |
 | Cloud HTTP API | `tower::ServiceExt::oneshot` against `build_router(state)` |
-| agenthub MCP bridge | loopback axum fixture in `hub_mcp::test_support` serving `tools/list` and A2A `message/send`; the client build is injected through `HubMcp::build`, the dial/JSON/status shapes are selected by the requested tool name, and `from_env` tests serialize behind a local env lock. `crates/aria-agent-cloud/tests/hub_mcp_egress.rs` runs in its own process because it sets `HTTP_PROXY`: it points the variable at a second loopback stub and asserts the request reaches the hub stub directly, which is how `no_proxy()` stays pinned |
+| agenthub MCP bridge | loopback axum fixture in `hub_mcp::test_support` serving `/api/resources`, `tools/list` and A2A `message/send`; `/a2a` decodes the body with agenthub's strict structs (`deny_unknown_fields`, part discriminator `type`, no `kind`) and returns 400 on any other shape, so the A2A payload contract is pinned instead of merely asserting "the call succeeded". The client build is injected through `HubMcp::build`, the dial/JSON/status shapes are selected by the requested tool name, and `from_env` tests serialize behind a local env lock. `crates/aria-agent-cloud/tests/hub_mcp_egress.rs` runs in its own process because it sets `HTTP_PROXY`: it points the variable at a second loopback stub and asserts the request reaches the hub stub directly, which is how `no_proxy()` stays pinned |
+| dsh Python MCP bridge | `tests/test_agenthub_mcp_bridge.py` runs `crates/aria-agent-dsh/src/agenthub_mcp_bridge.py` as a real stdio subprocess against a `http.server` stub that applies the same strict A2A decoder; this Python bridge is outside llvm-cov's Rust-only measurement, so the unittest is what keeps its 250 lines inside a repo test gate (`just bridge-test`) |
 | Gateway HTTP (thinking-filter proxy) | one-shot loopback gateway, plus `ProxyListener` / reader / writer seams for the `bind`/`local_addr`/`accept` and short-read/short-write branches a real socket cannot be made to produce |
 
 Tests that genuinely need an external binary or database stay gated and are
