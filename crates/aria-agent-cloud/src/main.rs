@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::seams::{
-    is_placeholder_secret, shared_skill_catalog, ApprovalBroker, AutoAllow, DenyAll, NoQuestions,
-    PermissionPreset, PlaybookStore, RsiConfig, RsiScope,
+    shared_skill_catalog, ApprovalBroker, AutoAllow, DenyAll, NoQuestions, PermissionPreset,
+    PlaybookStore, RsiConfig, RsiScope,
 };
 use agent_core::{gateway_api_key, gateway_base_url, gateway_model, ModelClient, OpenAiModel};
 use agent_sandbox::Sandbox;
@@ -612,18 +612,6 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_default();
-        let hub_bridge_key = std::env::var("AGENTHUB_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !is_placeholder_secret(s))
-            .or_else(|| {
-                std::env::var("AGENTHUB_API_KEY_FILE")
-                    .ok()
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty() && !is_placeholder_secret(s))
-            })
-            .unwrap_or_default();
         Some(Arc::new(move |principal, cfg| {
             let tenant = principal.id.clone();
             let mut registry = pools.lock().expect("dsh pool registry poisoned");
@@ -673,7 +661,9 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                     dsh = dsh
                         .with_hub_mcp_resources(hub_bridge_resources.clone())
                         .with_env("AGENTHUB_MCP_BASE_URL", &hub_bridge_base)
-                        .with_env("AGENTHUB_MCP_API_KEY", &hub_bridge_key)
+                        .with_hub_mcp_api_key_provider(
+                            aria_agent_cloud::hub_mcp::hub_bridge_key_from_env,
+                        )
                         .with_env("AGENTHUB_MCP_RESOURCES", hub_bridge_resources.join(","));
                 }
                 if let Some(bin) = &bin {

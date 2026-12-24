@@ -11,7 +11,7 @@
 //! full-access preset is refused before any HTTP request leaves the process.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,36 @@ impl HubMcpConfig {
             timeout_ms,
         })
     }
+}
+
+/// Resolve the raw agenthub credential from the deployment environment.
+///
+/// `AGENTHUB_API_KEY` wins when set; `AGENTHUB_API_KEY_FILE` is re-read on
+/// every call so a deploy script can provision or rotate the key without
+/// restarting the container. Both the native loop and the dsh bridge use this
+/// so late key delivery never silently leaves the MCP bridge with 0 tools.
+pub fn hub_bridge_key_from_env() -> Option<String> {
+    hub_bridge_key_from(
+        std::env::var("AGENTHUB_API_KEY").ok().as_deref(),
+        std::env::var("AGENTHUB_API_KEY_FILE")
+            .ok()
+            .map(PathBuf::from)
+            .as_deref(),
+    )
+}
+
+fn hub_bridge_key_from(inline: Option<&str>, file: Option<&Path>) -> Option<String> {
+    if let Some(key) = inline {
+        let key = key.trim();
+        if !key.is_empty() && !is_placeholder_secret(key) {
+            return Some(key.to_string());
+        }
+    }
+    let path = file?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !is_placeholder_secret(s))
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
@@ -189,16 +219,10 @@ impl HubMcp {
     /// Resolve the raw agenthub credential. The file is read per call so the
     /// deploy script can rotate the key without restarting the container.
     fn api_key(&self) -> Option<String> {
-        if let Some(key) = &self.cfg.api_key {
-            if !key.trim().is_empty() && !is_placeholder_secret(key) {
-                return Some(key.trim().to_string());
-            }
-        }
-        let path = self.cfg.api_key_file.as_ref()?;
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !is_placeholder_secret(s))
+        hub_bridge_key_from(
+            self.cfg.api_key.as_deref(),
+            self.cfg.api_key_file.as_deref(),
+        )
     }
 
     async fn list_tools(&self, resource: &str) -> Result<Vec<ToolSpec>, String> {
@@ -1059,6 +1083,32 @@ mod tests {
             ..cfg("http://hub")
         });
         assert_eq!(hub.api_key(), None, "a blank file is absent");
+    }
+
+    #[test]
+    fn hub_bridge_key_from_env_follows_late_key_delivery_and_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("key");
+        with_hub_env(
+            &[("AGENTHUB_API_KEY_FILE", key_file.to_str().unwrap())],
+            || {
+                assert_eq!(hub_bridge_key_from_env(), None, "absent file");
+                std::fs::write(&key_file, " ahk_first \n").unwrap();
+                assert_eq!(hub_bridge_key_from_env().as_deref(), Some("ahk_first"));
+                std::fs::write(&key_file, "ahk_rotated\n").unwrap();
+                assert_eq!(hub_bridge_key_from_env().as_deref(), Some("ahk_rotated"));
+                std::fs::write(&key_file, "your-agenthub-key\n").unwrap();
+                assert_eq!(hub_bridge_key_from_env(), None, "placeholder filtered");
+                std::env::set_var("AGENTHUB_API_KEY", " ahk_inline ");
+                assert_eq!(hub_bridge_key_from_env().as_deref(), Some("ahk_inline"));
+                std::env::set_var("AGENTHUB_API_KEY", "your-agenthub-key");
+                assert_eq!(
+                    hub_bridge_key_from_env(),
+                    None,
+                    "placeholder inline falls through to file"
+                );
+            },
+        );
     }
 
     #[test]

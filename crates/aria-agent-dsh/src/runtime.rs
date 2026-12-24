@@ -104,6 +104,27 @@ fn initialize_params(cfg: &DshConfig, handler: &dyn ServerRequestHandler) -> Val
     params
 }
 
+/// Live resolver for the agenthub MCP bridge credential. `Debug` is redacted
+/// so a key can never reach a log through `DshConfig`'s derived `Debug`.
+#[derive(Clone)]
+pub struct HubMcpApiKeyProvider(Arc<dyn Fn() -> Option<String> + Send + Sync>);
+
+impl HubMcpApiKeyProvider {
+    pub fn new(provider: impl Fn() -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(provider))
+    }
+
+    pub fn resolve(&self) -> Option<String> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for HubMcpApiKeyProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HubMcpApiKeyProvider(..)")
+    }
+}
+
 /// Everything needed to start one harness runtime.
 #[derive(Debug, Clone)]
 pub struct DshConfig {
@@ -143,6 +164,10 @@ pub struct DshConfig {
     /// Whether the agenthub bridge is active. Set by `with_hub_mcp_resources`;
     /// an empty list with this flag on still discovers resources at runtime.
     pub hub_mcp_enabled: bool,
+    /// Optional per-session resolver for `AGENTHUB_MCP_API_KEY`. Called by
+    /// `for_session_like` so a key provisioned or rotated after startup
+    /// reaches newly connected dsh runtimes without recreating the pool.
+    pub hub_mcp_api_key_provider: Option<HubMcpApiKeyProvider>,
     /// PEM bundle trusted by the harness (intranet / private-CA gateways).
     ///
     /// Host mode forwards it as `NODE_EXTRA_CA_CERTS`; sandbox mode uploads the
@@ -183,6 +208,7 @@ impl DshConfig {
             skills: None,
             hub_mcp_resources: Vec::new(),
             hub_mcp_enabled: false,
+            hub_mcp_api_key_provider: None,
             ca_cert: ca_cert_from_env(),
             session_root: root.to_path_buf(),
             session: session.to_string(),
@@ -211,6 +237,15 @@ impl DshConfig {
                 let leaf = session_dir_name(session);
                 cfg.home = cfg.session_root.join(".aria/dsh").join(&leaf);
                 cfg.cwd = cfg.session_root.join(".aria/dsh-workspaces").join(leaf);
+            }
+        }
+        if let Some(provider) = &cfg.hub_mcp_api_key_provider {
+            let key = provider.resolve();
+            cfg.extra_env
+                .retain(|(name, _)| name != "AGENTHUB_MCP_API_KEY");
+            if let Some(key) = key {
+                cfg.extra_env
+                    .push(("AGENTHUB_MCP_API_KEY".to_string(), key));
             }
         }
         cfg
@@ -245,6 +280,15 @@ impl DshConfig {
     pub fn with_hub_mcp_resources(mut self, resources: Vec<String>) -> Self {
         self.hub_mcp_resources = resources;
         self.hub_mcp_enabled = true;
+        self
+    }
+
+    /// Resolve `AGENTHUB_MCP_API_KEY` for each session from a live source.
+    pub fn with_hub_mcp_api_key_provider(
+        mut self,
+        provider: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.hub_mcp_api_key_provider = Some(HubMcpApiKeyProvider::new(provider));
         self
     }
 
@@ -1297,6 +1341,46 @@ mod tests {
                 "/srv/.aria/dsh/mcp.patch.yml"
             ]
         );
+    }
+
+    #[test]
+    fn for_session_like_re_resolves_the_hub_mcp_api_key_per_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let key = Arc::new(std::sync::Mutex::new(None::<String>));
+        let reader = key.clone();
+        let cfg = DshConfig::for_session(temp.path(), "s0", "m")
+            .with_hub_mcp_resources(Vec::new())
+            .with_env("AGENTHUB_MCP_API_KEY", "")
+            .with_hub_mcp_api_key_provider(move || reader.lock().unwrap().clone());
+        assert!(
+            format!("{cfg:?}").contains("HubMcpApiKeyProvider(..)"),
+            "the provider's debug output stays redacted"
+        );
+        let child_key = |c: &DshConfig| {
+            c.child_env()
+                .into_iter()
+                .find(|(k, _)| k == "AGENTHUB_MCP_API_KEY")
+                .map(|(_, v)| v)
+        };
+        let container_key = |c: &DshConfig| {
+            c.container_env()
+                .into_iter()
+                .find(|(k, _)| k == "AGENTHUB_MCP_API_KEY")
+                .map(|(_, v)| v)
+        };
+
+        assert_eq!(child_key(&cfg.for_session_like("s1")), None);
+        *key.lock().unwrap() = Some("ahk_first".into());
+        let second = cfg.for_session_like("s2");
+        assert_eq!(child_key(&second).as_deref(), Some("ahk_first"));
+        assert_eq!(container_key(&second).as_deref(), Some("ahk_first"));
+        *key.lock().unwrap() = Some("ahk_rotated".into());
+        assert_eq!(
+            child_key(&cfg.for_session_like("s3")).as_deref(),
+            Some("ahk_rotated")
+        );
+        *key.lock().unwrap() = None;
+        assert_eq!(child_key(&cfg.for_session_like("s4")), None);
     }
 
     #[test]
