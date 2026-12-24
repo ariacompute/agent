@@ -219,13 +219,13 @@ PY
 echo "==> pass 1/2: workspace under coverage (default features)"
 cargo llvm-cov --workspace --lcov --output-path lcov.info \
     --ignore-filename-regex "$IGNORE" "${CARGO_ARGS[@]}"
-PASS1="$(check_lcov lcov.info)"
+PASS1="$(check_lcov lcov.info)" || { echo "$PASS1"; exit 1; }
 echo "$PASS1"
 
 echo "==> pass 2/2: workspace with the web feature explicitly on (feature-gated lines)"
 cargo llvm-cov --workspace --features aria-agent-tools/web --lcov \
     --output-path lcov-web.info --ignore-filename-regex "$IGNORE" "${CARGO_ARGS[@]}"
-PASS2="$(check_lcov lcov-web.info)"
+PASS2="$(check_lcov lcov-web.info)" || { echo "$PASS2"; exit 1; }
 echo "$PASS2"
 
 # Only the totals belong in the committed snapshot: the per-file artifact line

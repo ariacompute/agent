@@ -513,17 +513,31 @@ mod tests {
         assert_eq!(dsh_home.1, staging_dir(&dir).to_string_lossy());
         let path = env.iter().find(|(k, _)| k == "PATH").expect("PATH");
         assert!(path.1.starts_with(&format!("{}:", dir.display())));
-        assert!(env.iter().all(|(k, _)| k.starts_with("DSH_")
-            || k == "PATH"
-            || k == "HOME"
-            || k == "NODE_EXTRA_CA_CERTS"
-            || k.ends_with("PROXY")));
         let plain = seed_env_from_process(&dir, None).expect("plain env");
         assert!(plain.iter().any(|(k, _)| k == "DSH_HOME"));
         assert!(seed_env_from_process(&dir, Some("pnpm")).is_err());
         assert!(
             seed_env_from_process(&dir, Some(dir.join("missing").to_str().expect("utf8"))).is_err()
         );
+        // The allow-list assertion must not depend on the runner's environment
+        // (CI has no proxy or CA variables), so inject a complete env view.
+        let env = seed_env_from_lookup(&dir, None, |key| match key {
+            "PATH" => Some("/usr/bin".into()),
+            "HOME" => Some("/home/tester".into()),
+            "DSH_PRIMARY_RUNTIME" => Some("/opt/dsh".into()),
+            "NODE_EXTRA_CA_CERTS" => Some("/etc/aria/ca.pem".into()),
+            "HTTP_PROXY" => Some("http://proxy:8080".into()),
+            "HTTPS_PROXY" => Some("http://proxy:8443".into()),
+            "NO_PROXY" => Some("localhost".into()),
+            _ => None,
+        })
+        .expect("env");
+        assert!(env.iter().all(|(k, _)| k.starts_with("DSH_")
+            || k == "PATH"
+            || k == "HOME"
+            || k == "NODE_EXTRA_CA_CERTS"
+            || k.ends_with("PROXY")));
+        assert_eq!(env.len(), 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -713,21 +727,43 @@ mod tests {
     #[test]
     fn the_process_runner_captures_stdout_stderr_and_exit_status() {
         let runner = ProcessSeedRunner;
-        let env = vec![("DSH_HOME".to_string(), "/tmp".to_string())];
-        let ok = runner
-            .run(
-                "/bin/sh",
-                &["-c".into(), "printf out; printf err >&2".into()],
-                &env,
-                Path::new("/tmp"),
-            )
-            .expect("spawn");
+        let dir = temp_dir("process");
+        #[cfg(unix)]
+        let env = vec![("DSH_HOME".to_string(), dir.to_string_lossy().into_owned())];
+        #[cfg(windows)]
+        let env = vec![
+            ("DSH_HOME".to_string(), dir.to_string_lossy().into_owned()),
+            (
+                "SystemRoot".to_string(),
+                std::env::var("SystemRoot").unwrap_or_default(),
+            ),
+        ];
+        #[cfg(windows)]
+        let shell = std::env::var("SystemRoot")
+            .map(|root| format!("{root}\\System32\\cmd.exe"))
+            .unwrap_or_else(|_| "cmd.exe".to_string());
+        #[cfg(unix)]
+        let (program, args, fail_program, fail_args) = (
+            "/bin/sh",
+            vec!["-c".into(), "printf out; printf err >&2".into()],
+            "/bin/false",
+            vec![],
+        );
+        #[cfg(windows)]
+        let (program, args, fail_program, fail_args) = (
+            shell.as_str(),
+            vec!["/C".into(), "echo out& echo err 1>&2".into()],
+            shell.as_str(),
+            vec!["/C".into(), "exit /b 1".into()],
+        );
+        let ok = runner.run(program, &args, &env, &dir).expect("spawn");
         assert!(ok.success);
-        assert_eq!(ok.stdout, "out");
-        assert_eq!(ok.stderr, "err");
+        assert_eq!(ok.stdout.trim(), "out");
+        assert_eq!(ok.stderr.trim(), "err");
         let failed = runner
-            .run("/bin/false", &[], &env, Path::new("/tmp"))
+            .run(fail_program, &fail_args, &env, &dir)
             .expect("spawn");
         assert!(!failed.success);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
