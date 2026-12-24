@@ -282,7 +282,11 @@ copy `dist/offline/plugins/` into `vendor/dsh-plugins/` before starting compose.
 DSH_PLUGINS="file:/opt/dsh-plugins/my-plugin"`; the cloud stage runs
 `python3 /usr/local/bin/offline_bundle.py dsh-plugin-seed` and writes
 `/app/.aria/dsh/plugin-seed`, which the boot loads automatically when
-`DSH_PLUGINS` is empty.
+`DSH_PLUGINS` is empty and reuses when `DSH_PLUGINS` names the same specs
+(recorded in `plugin-specs.txt`) instead of reinstalling. A boot install is
+likewise reused across restarts while the spec list is unchanged; delete the
+seed directory to force a rebuild. An explicitly set `DSH_PLUGIN_SEED` that does
+not exist fails boot.
 
 **Registry specs** (`@scope/name@1.2.3`) require pnpm for `dsh plugin add`:
 prepare upstream's `DSH_PRIMARY_RUNTIME` payload on a connected build host, put

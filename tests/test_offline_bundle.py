@@ -372,6 +372,38 @@ class OfflineBundleTest(unittest.TestCase):
             )
             self.assertFalse(list(seed_dir.glob(".staging-*")))
 
+    def test_seed_plugins_reuses_matching_seed_and_rebuilds_on_changed_specs(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seed_dir = Path(tmp) / "seed"
+            first = FakeRunner()
+            bundle.seed_plugins(seed_dir=seed_dir, specs=["@scope/a@1"], runner=first)
+            self.assertEqual(len(first.commands()), 2)
+            marker = (seed_dir / "plugin-specs.txt").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(marker), ["@scope/a@1"])
+            reused = FakeRunner()
+            target = bundle.seed_plugins(
+                seed_dir=seed_dir, specs=[" @scope/a@1 ", ""], runner=reused
+            )
+            self.assertEqual(target, seed_dir / "profiles")
+            self.assertEqual(reused.commands(), [])
+            changed = FakeRunner()
+            bundle.seed_plugins(seed_dir=seed_dir, specs=["@scope/b@1"], runner=changed)
+            self.assertEqual(len(changed.commands()), 2)
+            # A matching marker with an incomplete profile rebuilds.
+            (seed_dir / "profiles" / "sdk" / "package.json").unlink()
+            rebuilt = FakeRunner()
+            bundle.seed_plugins(seed_dir=seed_dir, specs=["@scope/b@1"], runner=rebuilt)
+            self.assertEqual(len(rebuilt.commands()), 2)
+            # An unreadable marker also rebuilds instead of trusting the tree.
+            (seed_dir / "plugin-specs.txt").write_text("not json", encoding="utf-8")
+            corrupt = FakeRunner()
+            bundle.seed_plugins(seed_dir=seed_dir, specs=["@scope/b@1"], runner=corrupt)
+            self.assertEqual(len(corrupt.commands()), 2)
+            self.assertFalse(list(seed_dir.glob(".staging-*")))
+            self.assertFalse(list(seed_dir.glob(".trash-*")))
+
     def test_seed_plugins_fails_closed_on_empty_specs_and_bad_pnpm(self) -> None:
         import tempfile
 

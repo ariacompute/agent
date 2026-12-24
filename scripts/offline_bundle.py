@@ -36,6 +36,7 @@ PLUGINS_DIR = "plugins"
 RUNTIME_PACKAGE = "deepseek_harness_runtime"
 RUNTIME_PREFIX = "deepseek-harness-sdk-runtime-"
 SEED_PROFILE = "profiles/sdk"
+SEED_SPECS_FILE = "plugin-specs.txt"
 
 # The images a default deployment needs. `ariacompute/agent-cloud` is built from
 # the workspace, the two dsh images are built locally, and the egress proxy is
@@ -293,6 +294,9 @@ def seed_plugins(
     selected = [part.strip() for raw in specs for part in raw.split(",") if part.strip()]
     if not selected:
         raise BundleError("no dsh plugin specs given")
+    target = seed_dir / "profiles"
+    if _published_seed_specs(seed_dir) == selected and _seed_profile_is_complete(seed_dir):
+        return target
     seed_dir.mkdir(parents=True, exist_ok=True)
     staging = seed_dir / f".staging-{os.getpid()}"
     if staging.exists():
@@ -307,10 +311,10 @@ def seed_plugins(
             raise BundleError(
                 f"dsh profile initialization did not create {SEED_PROFILE}/cordis.patch.yml"
             )
-        target = seed_dir / "profiles"
-        if target.exists():
-            shutil.rmtree(target)
-        (staging / "profiles").rename(target)
+        _publish_seed_profiles(seed_dir, staging)
+        (seed_dir / SEED_SPECS_FILE).write_text(
+            json.dumps(selected, separators=(",", ":")), encoding="utf-8"
+        )
         return target
     except subprocess.CalledProcessError as error:
         detail = (error.stderr or error.stdout or "").strip()
@@ -320,6 +324,41 @@ def seed_plugins(
     finally:
         if staging.exists():
             shutil.rmtree(staging)
+
+
+def _published_seed_specs(seed_dir: Path) -> list[str] | None:
+    """Return the `DSH_PLUGINS` spec list that built the published seed."""
+    try:
+        recorded = json.loads((seed_dir / SEED_SPECS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(recorded, list) or not all(isinstance(item, str) for item in recorded):
+        return None
+    return recorded
+
+
+def _seed_profile_is_complete(seed_dir: Path) -> bool:
+    profile = seed_dir / SEED_PROFILE
+    return (profile / "package.json").is_file() and (profile / "cordis.patch.yml").is_file()
+
+
+def _publish_seed_profiles(seed_dir: Path, staging: Path) -> None:
+    """Move the staging tree into place, restoring the old tree if the swap fails."""
+    target = seed_dir / "profiles"
+    trash = seed_dir / f".trash-{os.getpid()}"
+    if trash.exists():
+        shutil.rmtree(trash)
+    had_previous = target.exists()
+    if had_previous:
+        target.rename(trash)
+    try:
+        (staging / "profiles").rename(target)
+    except OSError:
+        if had_previous:
+            trash.rename(target)
+        raise
+    if had_previous:
+        shutil.rmtree(trash, ignore_errors=True)
 
 
 def collect(

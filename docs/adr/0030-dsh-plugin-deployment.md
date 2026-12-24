@@ -45,11 +45,21 @@ session from it:
 2. `prepare_seed` uses an explicit staging `DSH_HOME`, an allow-listed child
    environment, argv arrays (no shell), and ordered `dsh --profile sdk
    --dump-default-config` / `dsh plugin --profile sdk add <spec>` calls. On
-   success it atomically publishes `<DSH_PLUGIN_SEED>/profiles/sdk`; on failure
-   it removes staging and fails boot — no silent plugin drop.
+   success it publishes `<DSH_PLUGIN_SEED>/profiles/sdk` by moving any existing
+   published tree aside, renaming the staging tree into place, and deleting the
+   moved-aside tree (restoring the old tree if the rename fails); on failure it
+   removes staging and fails boot — no silent plugin drop. The spec list that
+   built the seed is recorded in `<DSH_PLUGIN_SEED>/plugin-specs.txt`; a restart
+   with the same `DSH_PLUGINS` reuses the complete published seed without
+   invoking `dsh`/pnpm again, and a changed spec list rebuilds it. Delete the
+   seed directory to force a reinstall (e.g. after editing a `file:` bundle in
+   place).
 3. `DSH_PLUGIN_SEED` defaults to `<DSH_HOME_ROOT>/plugin-seed`. When `DSH_PLUGINS`
    is empty and that directory exists, the built-in seed is loaded as-is, so an
-   image-baked seed needs no runtime installation or network.
+   image-baked seed needs no runtime installation or network. An **explicitly
+   set** `DSH_PLUGIN_SEED` that does not exist fails boot (a missing explicit
+   seed is a configuration error, not silence); the implicit default path stays
+   silent when absent.
 4. Every `DshConfig` inherits `plugin_seed` (via `for_session_like`). Host mode
    unpacks the seed tar into `<cfg.home>` once when the session's
    `profiles/sdk/cordis.patch.yml` is absent; sandbox mode uploads the same tar

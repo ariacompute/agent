@@ -284,7 +284,9 @@ kept as an explicit `native` fallback (ADR-0019).
      (`DSH_PLUGINS`, `file:` bundles or registry specs) are installed **once** at
      boot into a golden profile seed (`crates/aria-agent-dsh/src/plugins.rs`,
      `DSH_PLUGIN_SEED`) and inherited by every session's own `DSH_HOME`; a failed
-     install fails boot, never a silent drop (ADR-0030). By default (`DSH_THINKING_FILTER=enable`,
+     install fails boot, never a silent drop, a complete seed built from the same
+     spec list is reused across restarts, and an explicitly set missing
+     `DSH_PLUGIN_SEED` fails boot (ADR-0030). By default (`DSH_THINKING_FILTER=enable`,
      set in `.env`) dsh reaches the gateway through the loopback
      `ThinkingFilterProxy`, which strips Anthropic `redacted_thinking` blocks in
      both directions (the bundled adapter cannot replay them) while keeping

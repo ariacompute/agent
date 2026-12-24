@@ -247,8 +247,8 @@ cp .env.example .env
 | `DSH_BIN` | `/opt/dsh/bin/dsh` | 宿主侧运行时可执行文件，仅在 `DSH_SANDBOX=0` 时使用；沙箱模式在容器内执行 `DSH_SANDBOX_BIN`。缺失即给出可操作报错，绝不降级。 |
 | `DSH_PROVIDER` | `deepseek-official` | dsh 内部的 provider 路由。aria 原样透传；未知路由会在 harness 内失败，而不是被改写。 |
 | `DSH_HOME_ROOT` | `/app/.aria/dsh` | 每租户/每会话 `DSH_HOME` 的根目录（未设置时取 `.aria/dsh`）。 |
-| `DSH_PLUGINS` | _（空）_ | 逗号分隔的外部 dsh 插件 spec，启动时一次性安装到 golden profile seed，由所有会话继承（ADR-0030）：`file:/opt/dsh-plugins/my-plugin`（本地离线 bundle）或 registry spec（如 `@scope/name@1.2.3`，需要 pnpm/`DSH_PRIMARY_RUNTIME`）。`file:` 必须为绝对路径。安装失败即启动失败，绝不静默丢弃。 |
-| `DSH_PLUGIN_SEED` | `<DSH_HOME_ROOT>/plugin-seed` | 预装 golden `profiles/sdk` 树的目录。若已存在（例如烘焙进镜像）且 `DSH_PLUGINS` 为空，则直接加载。 |
+| `DSH_PLUGINS` | _（空）_ | 逗号分隔的外部 dsh 插件 spec，启动时一次性安装到 golden profile seed，由所有会话继承（ADR-0030）：`file:/opt/dsh-plugins/my-plugin`（本地离线 bundle）或 registry spec（如 `@scope/name@1.2.3`，需要 pnpm/`DSH_PRIMARY_RUNTIME`）。`file:` 必须为绝对路径。安装失败即启动失败，绝不静默丢弃。由同一 spec 列表构建的完整 seed 会在重启时直接复用，不再重跑 pnpm；删除 seed 目录可强制重装。 |
+| `DSH_PLUGIN_SEED` | `<DSH_HOME_ROOT>/plugin-seed` | 预装 golden `profiles/sdk` 树的目录。若已存在（例如烘焙进镜像）且 `DSH_PLUGINS` 为空，则直接加载；显式设置的路径不存在时启动失败。 |
 | `DSH_PLUGIN_PNPM_COMMAND` | _（空）_ | 离线 pnpm 可执行文件的绝对路径，仅前置到 seed 准备子进程的 `PATH`。上游 `DSH_PRIMARY_RUNTIME` 同样会透传给包管理操作。 |
 | `DSH_POOL_MAX` | 启动时推导 | 每租户 dsh 运行时硬上限。未设置时启动阶段按宿主在线 CPU 与总内存推导：`max(1, min(floor(online_cpus / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`。显式正整数覆盖推导值（`0` 钳制为 `1`），非法值告警后回退推导。`container` 作用域的容器配额不会自动缩小这个宿主推导值，需要时应显式设置。运行期间该硬上限不变，实际池上限在下限与该上限之间调整。 |
 | `DSH_POOL_MIN` | `1` | 动态下限，必须 `>= 1` 且 `<=` 生效的 `DSH_POOL_MAX`。 |

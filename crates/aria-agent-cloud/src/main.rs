@@ -389,11 +389,10 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         // External dsh plugins are installed once into a golden profile seed
         // (ADR-0030): `DSH_PLUGINS` accepts `file:` bundles and registry specs,
         // while `DSH_PLUGIN_SEED` points at a pre-baked seed directory.
-        let plugin_seed_dir = std::env::var("DSH_PLUGIN_SEED")
-            .ok()
-            .map(|raw| PathBuf::from(raw.trim()))
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| PathBuf::from(&dsh_root).join(aria_agent_dsh::DEFAULT_SEED_DIR));
+        let (plugin_seed_dir, plugin_seed_explicit) = aria_agent_dsh::resolve_seed_dir(
+            std::env::var("DSH_PLUGIN_SEED").ok().as_deref(),
+            &PathBuf::from(&dsh_root),
+        );
         let plugin_specs =
             aria_agent_dsh::PluginSpec::parse_list(std::env::var("DSH_PLUGINS").ok().as_deref())
                 .map_err(|e| e.to_string())?;
@@ -415,16 +414,19 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(
                 specs = plugin_specs.len(),
                 dir = %plugin_seed_dir.display(),
-                "dsh plugin seed prepared"
+                "dsh plugin seed ready (installed or reused)"
             );
             Some(seed)
-        } else if plugin_seed_dir.is_dir() {
-            let seed = aria_agent_dsh::PluginSeed::load(&plugin_seed_dir)
-                .map_err(|e| format!("dsh plugin seed: {e}"))?;
-            tracing::info!(dir = %plugin_seed_dir.display(), "dsh plugin seed loaded");
-            Some(seed)
         } else {
-            None
+            match aria_agent_dsh::load_existing_seed(&plugin_seed_dir, plugin_seed_explicit)
+                .map_err(|e| format!("dsh plugin seed: {e}"))?
+            {
+                Some(seed) => {
+                    tracing::info!(dir = %plugin_seed_dir.display(), "dsh plugin seed loaded");
+                    Some(seed)
+                }
+                None => None,
+            }
         };
         // Intranet / private-CA gateways: one PEM bundle covers both the
         // thinking-filter proxy (control plane) and the harness (host or the

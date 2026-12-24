@@ -32,6 +32,42 @@ pub const DEFAULT_SEED_DIR: &str = "plugin-seed";
 pub const PROFILE_DIR: &str = "profiles/sdk";
 /// Marker file proving a profile was initialized.
 pub const PATCH_FILE: &str = "cordis.patch.yml";
+/// Marker file in the seed directory recording the `DSH_PLUGINS` spec list that
+/// built the published tree. A restart (or image-baked seed) with the same spec
+/// list reuses the tree instead of re-running package resolution (v28 N28-3).
+pub const SPECS_FILE: &str = "plugin-specs.txt";
+
+/// Resolve the plugin seed directory from an optional explicit `DSH_PLUGIN_SEED`
+/// value, returning the directory and whether the operator set it explicitly.
+pub fn resolve_seed_dir(explicit: Option<&str>, dsh_root: &Path) -> (PathBuf, bool) {
+    match explicit.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => (PathBuf::from(raw), true),
+        None => (dsh_root.join(DEFAULT_SEED_DIR), false),
+    }
+}
+
+/// Load a pre-baked seed that is already on disk (ADR-0030).
+///
+/// An explicitly configured `DSH_PLUGIN_SEED` that points at a missing
+/// directory fails closed instead of silently booting without plugins; the
+/// implicit default path stays silent so deployments without plugins are
+/// unchanged (v28 N28-1).
+pub fn load_existing_seed(
+    seed_dir: &Path,
+    explicit: bool,
+) -> Result<Option<PluginSeed>, CoreError> {
+    if seed_dir.is_dir() {
+        return PluginSeed::load(seed_dir).map(Some);
+    }
+    if explicit {
+        return Err(CoreError::Config(format!(
+            "DSH_PLUGIN_SEED `{}` does not exist or is not a directory \
+             (unset it or point it at a prepared seed)",
+            seed_dir.display()
+        )));
+    }
+    Ok(None)
+}
 
 /// Map filesystem/tar operation errors to a configuration error through one
 /// shared helper (the same idiom as `agent_core::model_err`), so unreachable
@@ -295,11 +331,13 @@ fn run_seed_step<R: SeedRunner>(
     Ok(())
 }
 
-/// Prepare a golden seed from `specs` and publish it atomically to `seed_dir`.
+/// Prepare a golden seed from `specs` and publish it to `seed_dir`.
 ///
-/// Any failure removes the staging directory and leaves an existing published
-/// seed untouched; a deployment that configured plugins never starts with
-/// silently missing ones.
+/// An already published, complete seed built from the same spec list is reused
+/// as-is (no `dsh`/pnpm invocation); a changed spec list rebuilds it. Any
+/// failure removes the staging directory and restores an existing published
+/// seed; a deployment that configured plugins never starts with silently
+/// missing ones.
 pub fn prepare_seed<R: SeedRunner>(
     specs: &[PluginSpec],
     seed_dir: &Path,
@@ -307,6 +345,12 @@ pub fn prepare_seed<R: SeedRunner>(
     env: &[(String, String)],
     runner: &R,
 ) -> Result<PluginSeed, CoreError> {
+    let args: Vec<String> = specs.iter().map(PluginSpec::as_add_arg).collect();
+    if published_specs(seed_dir).as_deref() == Some(args.as_slice()) {
+        if let Ok(seed) = PluginSeed::load(seed_dir) {
+            return Ok(seed);
+        }
+    }
     let staging = staging_dir(seed_dir);
     std::fs::create_dir_all(seed_dir).map_err(config_err)?;
     if staging.exists() {
@@ -316,19 +360,55 @@ pub fn prepare_seed<R: SeedRunner>(
     let result = build_seed(specs, bin, env, runner, &staging);
     match result {
         Ok(()) => {
-            let target = seed_dir.join("profiles");
-            if target.exists() {
-                std::fs::remove_dir_all(&target).map_err(config_err)?;
-            }
-            std::fs::rename(staging.join("profiles"), &target).map_err(config_err)?;
+            let published = publish_profiles(seed_dir, &staging)
+                .and_then(|()| write_specs_file(seed_dir, &args))
+                .and_then(|()| PluginSeed::load(seed_dir));
             let _ = std::fs::remove_dir_all(&staging);
-            PluginSeed::load(seed_dir)
+            published
         }
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staging);
             Err(e)
         }
     }
+}
+
+/// The spec list recorded alongside a published seed, if it is readable.
+fn published_specs(seed_dir: &Path) -> Option<Vec<String>> {
+    let raw = std::fs::read_to_string(seed_dir.join(SPECS_FILE)).ok()?;
+    serde_json::from_str::<Vec<String>>(&raw).ok()
+}
+
+/// Record the spec list that built the published seed (v28 N28-3).
+fn write_specs_file(seed_dir: &Path, args: &[String]) -> Result<(), CoreError> {
+    let json = serde_json::to_string(args).map_err(config_err)?;
+    std::fs::write(seed_dir.join(SPECS_FILE), json).map_err(config_err)
+}
+
+/// Replace `<seed_dir>/profiles` with the staging tree, moving any published
+/// tree aside first and restoring it if the swap fails. Linux `rename()` cannot
+/// overwrite a non-empty directory, so this is a two-step swap rather than a
+/// single atomic rename (v28 N28-2).
+fn publish_profiles(seed_dir: &Path, staging: &Path) -> Result<(), CoreError> {
+    let target = seed_dir.join("profiles");
+    let trash = seed_dir.join(format!(".trash-{}", std::process::id()));
+    if trash.exists() {
+        std::fs::remove_dir_all(&trash).map_err(config_err)?;
+    }
+    let had_previous = target.exists();
+    if had_previous {
+        std::fs::rename(&target, &trash).map_err(config_err)?;
+    }
+    if let Err(e) = std::fs::rename(staging.join("profiles"), &target) {
+        if had_previous {
+            let _ = std::fs::rename(&trash, &target);
+        }
+        return Err(config_err(e));
+    }
+    if had_previous {
+        let _ = std::fs::remove_dir_all(&trash);
+    }
+    Ok(())
 }
 
 fn build_seed<R: SeedRunner>(
@@ -721,6 +801,119 @@ mod tests {
         let env = seed_env_from_lookup(&dir, None, |key| (key == "DSH_CA_CERT").then(String::new))
             .expect("env");
         assert!(!env.iter().any(|(key, _)| key == "NODE_EXTRA_CA_CERTS"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_seed_dir_uses_an_explicit_value_only_when_non_blank() {
+        let root = Path::new("/app/.aria/dsh");
+        assert_eq!(
+            resolve_seed_dir(Some("  /srv/seed  "), root),
+            (PathBuf::from("/srv/seed"), true)
+        );
+        for blank in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                resolve_seed_dir(blank, root),
+                (root.join(DEFAULT_SEED_DIR), false)
+            );
+        }
+    }
+
+    #[test]
+    fn load_existing_seed_fails_closed_for_an_explicit_missing_dir() {
+        let dir = temp_dir("existing");
+        let missing = dir.join("missing");
+        let err = load_existing_seed(&missing, true).expect_err("explicit missing");
+        assert!(err.to_string().contains("DSH_PLUGIN_SEED"), "{err}");
+        assert!(load_existing_seed(&missing, false)
+            .expect("default")
+            .is_none());
+        write_seed(&missing, "ok");
+        let loaded = load_existing_seed(&missing, true)
+            .expect("explicit existing")
+            .expect("some seed");
+        assert_eq!(loaded.dir, missing);
+        let incomplete = dir.join("incomplete");
+        std::fs::create_dir_all(&incomplete).expect("incomplete dir");
+        let err = load_existing_seed(&incomplete, true).expect_err("incomplete");
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_seed_reuses_a_published_seed_for_the_same_specs() {
+        let dir = temp_dir("reuse");
+        let seed_dir = dir.join("seed");
+        let specs = vec![
+            PluginSpec::Registry("@scope/a@1".into()),
+            PluginSpec::Registry("b@2".into()),
+        ];
+        let first = RecordingRunner::new(None, true);
+        prepare_seed(&specs, &seed_dir, "dsh", &[], &first).expect("first seed");
+        assert_eq!(first.calls().len(), 3);
+        let marker = std::fs::read_to_string(seed_dir.join(SPECS_FILE)).expect("specs marker");
+        assert_eq!(marker, r#"["@scope/a@1","b@2"]"#);
+        let second = RecordingRunner::new(None, true);
+        let reused = prepare_seed(&specs, &seed_dir, "dsh", &[], &second).expect("reused seed");
+        assert!(second.calls().is_empty());
+        assert!(String::from_utf8_lossy(&reused.tar).contains("seeded"));
+        let changed = vec![PluginSpec::Registry("b@2".into())];
+        let third = RecordingRunner::new(None, true);
+        prepare_seed(&changed, &seed_dir, "dsh", &[], &third).expect("changed specs");
+        assert_eq!(third.calls().len(), 2);
+        // A marker that matches but no longer has a loadable profile rebuilds.
+        std::fs::remove_dir_all(seed_dir.join("profiles")).expect("remove profile");
+        let fourth = RecordingRunner::new(None, true);
+        prepare_seed(&changed, &seed_dir, "dsh", &[], &fourth).expect("rebuilt seed");
+        assert_eq!(fourth.calls().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_specs_marker_triggers_a_rebuild() {
+        let dir = temp_dir("bad-marker");
+        let seed_dir = dir.join("seed");
+        write_seed(&seed_dir, "previous");
+        std::fs::write(seed_dir.join(SPECS_FILE), "not json").expect("bad marker");
+        let runner = RecordingRunner::new(None, true);
+        prepare_seed(
+            &[PluginSpec::Registry("pkg@1".into())],
+            &seed_dir,
+            "dsh",
+            &[],
+            &runner,
+        )
+        .expect("rebuilt");
+        assert_eq!(runner.calls().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_profiles_cleans_stale_trash_and_restores_on_failure() {
+        let dir = temp_dir("publish");
+        let seed_dir = dir.join("seed");
+        write_seed(&seed_dir, "previous");
+        let staging = staging_dir(&seed_dir);
+        std::fs::create_dir_all(&staging).expect("staging without profiles");
+        let err = publish_profiles(&seed_dir, &staging).expect_err("missing staging profiles");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(seed_dir.join(PROFILE_DIR).join("plugin.txt"))
+                .expect("previous kept"),
+            "previous"
+        );
+        let trash = seed_dir.join(format!(".trash-{}", std::process::id()));
+        std::fs::create_dir_all(&trash).expect("stale trash");
+        std::fs::write(trash.join("stale.txt"), "stale").expect("stale file");
+        std::fs::create_dir_all(staging.join("profiles/sdk")).expect("staging profiles");
+        std::fs::write(staging.join("profiles/sdk/plugin.txt"), "new").expect("new plugin");
+        publish_profiles(&seed_dir, &staging).expect("published");
+        assert!(!trash.exists());
+        assert_eq!(
+            std::fs::read_to_string(seed_dir.join(PROFILE_DIR).join("plugin.txt"))
+                .expect("new plugin"),
+            "new"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -44,8 +44,8 @@ pub mod transport;
 pub use approval::SeamApprovalBridge;
 pub use event_map::Mapped;
 pub use plugins::{
-    prepare_seed, seed_env_from_process, seed_host_home, PluginSeed, PluginSpec, ProcessSeedRunner,
-    SeedRunner, DEFAULT_SEED_DIR,
+    load_existing_seed, prepare_seed, resolve_seed_dir, seed_env_from_process, seed_host_home,
+    PluginSeed, PluginSpec, ProcessSeedRunner, SeedRunner, DEFAULT_SEED_DIR,
 };
 pub use rpc::{
     RpcClient, ServerRequestHandler, UnsupportedRequests, CODE_METHOD_NOT_FOUND,
