@@ -253,6 +253,9 @@ cp .env.example .env
 | `DSH_BIN` | `/opt/dsh/bin/dsh` | Host harness executable, used only when `DSH_SANDBOX=0`. Sandboxed runs execute `DSH_SANDBOX_BIN` inside the container. Missing binary = actionable error, never a downgrade. |
 | `DSH_PROVIDER` | `deepseek-official` | Provider route inside dsh. Aria passes it through unchanged; an unknown route fails in the harness instead of being remapped. |
 | `DSH_HOME_ROOT` | `/app/.aria/dsh` | Root for per-tenant/per-session `DSH_HOME` directories (unset resolves `.aria/dsh`). |
+| `DSH_PLUGINS` | _(empty)_ | Comma-separated external dsh plugin specs installed once at boot into a golden profile seed inherited by every session (ADR-0030): `file:/opt/dsh-plugins/my-plugin` (local bundle, offline) or a registry spec such as `@scope/name@1.2.3` (needs pnpm/`DSH_PRIMARY_RUNTIME`). `file:` paths must be absolute. Install failures fail boot; no silent drop. |
+| `DSH_PLUGIN_SEED` | `<DSH_HOME_ROOT>/plugin-seed` | Directory holding the prepared golden `profiles/sdk` tree. If it already exists (e.g. baked into the image) and `DSH_PLUGINS` is empty, it is loaded as-is. |
+| `DSH_PLUGIN_PNPM_COMMAND` | _(empty)_ | Absolute path to an offline pnpm executable, prepended to `PATH` of the seed-preparation subprocess only. Upstream's `DSH_PRIMARY_RUNTIME` is also forwarded for package operations. |
 | `DSH_POOL_MAX` | derived at boot | Hard ceiling on live harness runtimes per tenant. When unset, boot derives it from host online CPUs and total memory: `max(1, min(floor(online_cpus / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`. An explicit positive integer overrides it (`0` clamps to `1`); bad values warn and fall back to derivation. Container-scope quotas do not lower this host-derived default — set it explicitly when needed. At runtime the ceiling is unchanged, while the effective pool limit moves between the minimum and this ceiling. |
 | `DSH_POOL_MIN` | `1` | Dynamic lower bound, must be `>= 1` and `<=` the effective `DSH_POOL_MAX`. |
 | `DSH_POOL_RUNTIME_CPU` / `DSH_POOL_RUNTIME_MEMORY` | `1.0` / `1g` | Per-runtime budgets used only to derive an unset `DSH_POOL_MAX`; they do not alter `DSH_SANDBOX_*` limits. When the memory budget is unset it follows `DSH_SANDBOX_MEMORY`, so the derived ceiling never promises more memory than the sandbox containers can consume. |
@@ -1731,6 +1734,7 @@ Detailed design records live under [`docs/adr/`](./docs/adr), written in English
 | [dsh sandbox runtime](./docs/adr/0027-dsh-sandbox-runtime.md) | Containerised harness: keep-alive + attached exec, named-volume session workspace, fail-closed preflight |
 | [A2A server](./docs/adr/0028-a2a-server.md) | The cloud as an A2A remote agent: public cards, JSON-RPC, SSE replay, cancel evicting the runtime |
 | [In-container tool execution](./docs/adr/0029-in-container-tool-execution.md) | `AGENT_PERMISSION_PRESET` decides whether tools run; bwrap rejected as a seccomp relaxation in disguise |
+| [External dsh plugins](./docs/adr/0030-dsh-plugin-deployment.md) | Boot-time golden profile seed inherited by every session; local `file:` bundles and registry specs, no per-session pnpm |
 
 Operational guides live under [`docs/`](./docs):
 
@@ -1794,6 +1798,6 @@ This project is [MIT](./LICENSE) licensed.
 [lastcommit-shield]: https://img.shields.io/github/last-commit/ariacompute/agent?style=flat-square&labelColor=black&color=555
 [sdks-shield]: https://img.shields.io/badge/SDKs-5_languages-555?style=flat-square&labelColor=black
 [tests-shield]: https://img.shields.io/badge/tests-cargo_test--workspace-555?style=flat-square&labelColor=black
-[docs-shield]: https://img.shields.io/badge/docs-26_ADRs-555?style=flat-square&labelColor=black
+[docs-shield]: https://img.shields.io/badge/docs-27_ADRs-555?style=flat-square&labelColor=black
 
 [back-to-top]: https://img.shields.io/badge/-BACK_TO_TOP-151515?style=flat-square

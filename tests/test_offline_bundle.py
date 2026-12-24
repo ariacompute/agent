@@ -35,9 +35,16 @@ class FakeRunner:
         self.ids = ids or {}
         self.fail_on = fail_on
 
-    def __call__(self, argv, *, capture: bool = False):
+    def __call__(self, argv, *, capture: bool = False, env: dict[str, str] | None = None):
         argv = [str(part) for part in argv]
         self.calls.append((argv, capture))
+        if "--dump-default-config" in argv:
+            assert env is not None and "DSH_HOME" in env
+            staging = Path(env["DSH_HOME"])
+            profile = staging / "profiles" / "sdk"
+            profile.mkdir(parents=True, exist_ok=True)
+            (profile / "cordis.patch.yml").write_text("[]\n", encoding="utf-8")
+            (profile / "package.json").write_text('{"dependencies":{}}\n', encoding="utf-8")
         joined = " ".join(argv)
         if self.fail_on and self.fail_on in joined:
             raise subprocess.CalledProcessError(1, argv)
@@ -50,6 +57,8 @@ class FakeRunner:
         if argv[:2] == ["docker", "save"]:
             out = Path(argv[argv.index("-o") + 1])
             out.write_bytes(b"docker archive")
+        if capture and argv[0].endswith("dsh"):
+            return subprocess.CompletedProcess(argv, 0, stdout="")
         if capture:
             ref = argv[-1]
             if ref in self.ids:
@@ -338,6 +347,73 @@ class OfflineBundleTest(unittest.TestCase):
         self.assertIn("COPY vendor/dsh-wheels /opt/wheels", dockerfile)
         self.assertIn("--no-index", dockerfile)
         self.assertTrue((ROOT / "Dockerfile.sandbox-base").is_file())
+
+    def test_seed_plugins_runs_dsh_in_order_and_publishes_the_profile(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = FakeRunner()
+            seed_dir = Path(tmp) / "seed"
+            target = bundle.seed_plugins(
+                seed_dir=seed_dir,
+                specs=["file:/opt/dsh-plugins/a", " @scope/b@1 ", ""],
+                bin="/opt/dsh/bin/dsh",
+                runner=runner,
+            )
+            self.assertEqual(target, seed_dir / "profiles")
+            self.assertTrue((target / "sdk" / "cordis.patch.yml").is_file())
+            self.assertEqual(
+                runner.commands(),
+                [
+                    ["/opt/dsh/bin/dsh", "--profile", "sdk", "--dump-default-config"],
+                    ["/opt/dsh/bin/dsh", "plugin", "--profile", "sdk", "add", "file:/opt/dsh-plugins/a"],
+                    ["/opt/dsh/bin/dsh", "plugin", "--profile", "sdk", "add", "@scope/b@1"],
+                ],
+            )
+            self.assertFalse(list(seed_dir.glob(".staging-*")))
+
+    def test_seed_plugins_fails_closed_on_empty_specs_and_bad_pnpm(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seed_dir = Path(tmp) / "seed"
+            with self.assertRaisesRegex(bundle.BundleError, "no dsh plugin specs"):
+                bundle.seed_plugins(seed_dir=seed_dir, specs=[",", " "], runner=FakeRunner())
+            with self.assertRaisesRegex(bundle.BundleError, "absolute path"):
+                bundle.seed_plugins(
+                    seed_dir=seed_dir, specs=["pkg@1"], pnpm="pnpm", runner=FakeRunner()
+                )
+
+    def test_collect_archives_local_plugin_bundles_with_checksums(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugins = Path(tmp) / "plugins-src"
+            (plugins / "my-plugin").mkdir(parents=True)
+            (plugins / "my-plugin" / "package.json").write_text('{"name":"my-plugin"}\n', encoding="utf-8")
+            bundle_dir = Path(tmp) / "bundle"
+            runner = FakeRunner(ids=default_ids(["ariacompute/agent-cloud"]))
+            manifest = bundle.collect(
+                bundle_dir,
+                images=["ariacompute/agent-cloud"],
+                version="1.2.3",
+                plugins=plugins,
+                runner=runner,
+            )
+            key = "plugins/my-plugin/package.json"
+            self.assertIn(key, manifest["files"])
+            self.assertEqual(bundle.verify(bundle_dir)["files"][key], manifest["files"][key])
+            (bundle_dir / key).write_text("tampered", encoding="utf-8")
+            with self.assertRaisesRegex(bundle.BundleError, "checksum mismatch"):
+                bundle.verify(bundle_dir)
+            with self.assertRaisesRegex(bundle.BundleError, "does not exist"):
+                bundle.collect(
+                    bundle_dir,
+                    images=["ariacompute/agent-cloud"],
+                    version="1.2.3",
+                    plugins=Path(tmp) / "absent",
+                    runner=runner,
+                )
 
 
 if __name__ == "__main__":

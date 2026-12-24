@@ -247,6 +247,9 @@ cp .env.example .env
 | `DSH_BIN` | `/opt/dsh/bin/dsh` | 宿主侧运行时可执行文件，仅在 `DSH_SANDBOX=0` 时使用；沙箱模式在容器内执行 `DSH_SANDBOX_BIN`。缺失即给出可操作报错，绝不降级。 |
 | `DSH_PROVIDER` | `deepseek-official` | dsh 内部的 provider 路由。aria 原样透传；未知路由会在 harness 内失败，而不是被改写。 |
 | `DSH_HOME_ROOT` | `/app/.aria/dsh` | 每租户/每会话 `DSH_HOME` 的根目录（未设置时取 `.aria/dsh`）。 |
+| `DSH_PLUGINS` | _（空）_ | 逗号分隔的外部 dsh 插件 spec，启动时一次性安装到 golden profile seed，由所有会话继承（ADR-0030）：`file:/opt/dsh-plugins/my-plugin`（本地离线 bundle）或 registry spec（如 `@scope/name@1.2.3`，需要 pnpm/`DSH_PRIMARY_RUNTIME`）。`file:` 必须为绝对路径。安装失败即启动失败，绝不静默丢弃。 |
+| `DSH_PLUGIN_SEED` | `<DSH_HOME_ROOT>/plugin-seed` | 预装 golden `profiles/sdk` 树的目录。若已存在（例如烘焙进镜像）且 `DSH_PLUGINS` 为空，则直接加载。 |
+| `DSH_PLUGIN_PNPM_COMMAND` | _（空）_ | 离线 pnpm 可执行文件的绝对路径，仅前置到 seed 准备子进程的 `PATH`。上游 `DSH_PRIMARY_RUNTIME` 同样会透传给包管理操作。 |
 | `DSH_POOL_MAX` | 启动时推导 | 每租户 dsh 运行时硬上限。未设置时启动阶段按宿主在线 CPU 与总内存推导：`max(1, min(floor(online_cpus / DSH_POOL_RUNTIME_CPU), floor(MemTotal / DSH_POOL_RUNTIME_MEMORY)))`。显式正整数覆盖推导值（`0` 钳制为 `1`），非法值告警后回退推导。`container` 作用域的容器配额不会自动缩小这个宿主推导值，需要时应显式设置。运行期间该硬上限不变，实际池上限在下限与该上限之间调整。 |
 | `DSH_POOL_MIN` | `1` | 动态下限，必须 `>= 1` 且 `<=` 生效的 `DSH_POOL_MAX`。 |
 | `DSH_POOL_RUNTIME_CPU` / `DSH_POOL_RUNTIME_MEMORY` | `1.0` / `1g` | 仅在 `DSH_POOL_MAX` 未设置时用于推导默认上限的单 runtime 预算，不改变 `DSH_SANDBOX_*` 的实际限额。内存预算未显式设置时跟随 `DSH_SANDBOX_MEMORY`，推导出的上限不会超过沙箱真实可用内存。 |
@@ -1583,6 +1586,7 @@ docker compose up
 | [dsh 沙箱运行时](./docs/adr/0027-dsh-sandbox-runtime.md) | 容器化 harness：keep-alive + attach exec、命名卷会话工作区、失败即失败的 preflight |
 | [A2A 服务端](./docs/adr/0028-a2a-server.md) | 云端作为 A2A 远端 agent：公开卡、JSON-RPC、SSE 重放、取消时驱逐运行时 |
 | [容器内工具执行](./docs/adr/0029-in-container-tool-execution.md) | 由 `AGENT_PERMISSION_PRESET` 决定工具能否运行；bwrap 实为“用放宽 seccomp 换容器内边界”而被否决 |
+| [外部 dsh 插件](./docs/adr/0030-dsh-plugin-deployment.md) | 启动期预装 golden profile seed 并由所有会话继承；支持本地 `file:` bundle 与 registry spec，无需每会话 pnpm |
 
 运维指南位于 [`docs/`](./docs)：
 
@@ -1646,6 +1650,6 @@ This project is [MIT](./LICENSE) licensed.
 [lastcommit-shield]: https://img.shields.io/github/last-commit/ariacompute/agent?style=flat-square&labelColor=black&color=555
 [sdks-shield]: https://img.shields.io/badge/SDKs-5_languages-555?style=flat-square&labelColor=black
 [tests-shield]: https://img.shields.io/badge/tests-cargo_test--workspace-555?style=flat-square&labelColor=black
-[docs-shield]: https://img.shields.io/badge/docs-26_ADRs-555?style=flat-square&labelColor=black
+[docs-shield]: https://img.shields.io/badge/docs-27_ADRs-555?style=flat-square&labelColor=black
 
 [back-to-top]: https://img.shields.io/badge/-BACK_TO_TOP-151515?style=flat-square

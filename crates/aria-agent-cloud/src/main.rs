@@ -386,6 +386,46 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("dsh pool sizing configuration: {e}"))?;
         let idle = Duration::from_secs(env_u64("DSH_IDLE_TTL_SEC", 900));
         let bin = std::env::var("DSH_BIN").ok();
+        // External dsh plugins are installed once into a golden profile seed
+        // (ADR-0030): `DSH_PLUGINS` accepts `file:` bundles and registry specs,
+        // while `DSH_PLUGIN_SEED` points at a pre-baked seed directory.
+        let plugin_seed_dir = std::env::var("DSH_PLUGIN_SEED")
+            .ok()
+            .map(|raw| PathBuf::from(raw.trim()))
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(&dsh_root).join(aria_agent_dsh::DEFAULT_SEED_DIR));
+        let plugin_specs =
+            aria_agent_dsh::PluginSpec::parse_list(std::env::var("DSH_PLUGINS").ok().as_deref())
+                .map_err(|e| e.to_string())?;
+        let plugin_seed = if !plugin_specs.is_empty() {
+            let seed_bin = bin.clone().unwrap_or_else(|| "dsh".to_string());
+            let pnpm = std::env::var("DSH_PLUGIN_PNPM_COMMAND").ok();
+            let env = aria_agent_dsh::seed_env_from_process(&plugin_seed_dir, pnpm.as_deref())
+                .map_err(|e| e.to_string())?;
+            let seed = aria_agent_dsh::prepare_seed(
+                &plugin_specs,
+                &plugin_seed_dir,
+                &seed_bin,
+                &env,
+                &aria_agent_dsh::ProcessSeedRunner,
+            )
+            .map_err(|e| {
+                format!("{e}; install pnpm or set DSH_PRIMARY_RUNTIME / DSH_PLUGIN_PNPM_COMMAND")
+            })?;
+            tracing::info!(
+                specs = plugin_specs.len(),
+                dir = %plugin_seed_dir.display(),
+                "dsh plugin seed prepared"
+            );
+            Some(seed)
+        } else if plugin_seed_dir.is_dir() {
+            let seed = aria_agent_dsh::PluginSeed::load(&plugin_seed_dir)
+                .map_err(|e| format!("dsh plugin seed: {e}"))?;
+            tracing::info!(dir = %plugin_seed_dir.display(), "dsh plugin seed loaded");
+            Some(seed)
+        } else {
+            None
+        };
         // Intranet / private-CA gateways: one PEM bundle covers both the
         // thinking-filter proxy (control plane) and the harness (host or the
         // uploaded copy inside the sandbox). Fail at boot, not on turn one — and
@@ -612,6 +652,7 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_default();
+        let plugin_seed = plugin_seed.clone();
         Some(Arc::new(move |principal, cfg| {
             let tenant = principal.id.clone();
             let mut registry = pools.lock().expect("dsh pool registry poisoned");
@@ -668,6 +709,9 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(bin) = &bin {
                     dsh = dsh.with_bin(bin.clone());
+                }
+                if let Some(seed) = &plugin_seed {
+                    dsh = dsh.with_plugin_seed(seed.clone());
                 }
                 // The child env is an allow-list: bridge the deployment's
                 // GATEWAY_* values into the names dsh reads, never inheriting

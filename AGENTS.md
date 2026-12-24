@@ -280,7 +280,11 @@ kept as an explicit `native` fallback (ADR-0019).
      question bridging, and the frozen wire envelope. Approvals and questions use
      the installed seams and fail closed. Each session gets its own `DSH_HOME` and
      workspace (`DshConfig::for_session`), the child environment is an allow-list,
-     and `~/.dsh` is never discovered. By default (`DSH_THINKING_FILTER=enable`,
+     and `~/.dsh` is never discovered. External dsh plugin bundles
+     (`DSH_PLUGINS`, `file:` bundles or registry specs) are installed **once** at
+     boot into a golden profile seed (`crates/aria-agent-dsh/src/plugins.rs`,
+     `DSH_PLUGIN_SEED`) and inherited by every session's own `DSH_HOME`; a failed
+     install fails boot, never a silent drop (ADR-0030). By default (`DSH_THINKING_FILTER=enable`,
      set in `.env`) dsh reaches the gateway through the loopback
      `ThinkingFilterProxy`, which strips Anthropic `redacted_thinking` blocks in
      both directions (the bundled adapter cannot replay them) while keeping
@@ -326,8 +330,8 @@ kept as an explicit `native` fallback (ADR-0019).
      the cloud is Docker-out-of-Docker and a bind source resolves on the daemon's
      host; (b) inside the container only container paths exist, so
      `DshConfig::with_sandbox` re-derives `home`/`cwd` and the exec env uses the
-     image's `PATH`, not the host's; (c) the skill catalog is **uploaded** as a
-     tar (`copy_in`), not symlinked; (d) no silent fallback: a missing image, an
+     image's `PATH`, not the host's;      (c) the skill catalog and the external plugin profile seed are **uploaded**
+     as tars (`copy_in`), not symlinked; (d) no silent fallback: a missing image, an
      unprepared workspace, a refused upload, an unattachable harness or a failed
      handshake fails the turn and destroys the container, and boot preflight
      requires the image to exist locally (nothing pulls); (e) the harness
@@ -405,7 +409,10 @@ kept as an explicit `native` fallback (ADR-0019).
      from `DshConfig::validate`, **not** only inside the filter's TLS client, so
      `DSH_THINKING_FILTER=disable` is covered too (v13 F2);
      `NODE_TLS_REJECT_UNAUTHORIZED=0` is never
-     offered. The sandbox image builds offline with
+     offered. Offline external plugins ship as local `file:` bundles in
+     `vendor/dsh-plugins` (or an offline bundle's `plugins/` directory) and are
+     seeded into `DSH_HOME` without network access; registry specs need pnpm or
+     `DSH_PRIMARY_RUNTIME` prepared on a connected host. The sandbox image builds offline with
      `--build-arg DSH_OFFLINE=1 --build-arg DSH_BASE_IMAGE=…` from
      `vendor/dsh-wheels`; `scripts/offline_bundle.py` (`wheels` / `install-dsh` /
      `extract-runtime` / `collect` / `verify` / `load`) packages images and

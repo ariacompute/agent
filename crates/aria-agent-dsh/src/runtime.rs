@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, Mutex};
 
 use agent_core::CoreError;
 
+use crate::plugins::{seed_host_home, PluginSeed};
 use crate::rpc::{
     RpcClient, ServerRequestHandler, UnsupportedRequests, DEFAULT_NOTIFICATION_CAPACITY,
     METHOD_INITIALIZE, METHOD_SESSION_PROMPT,
@@ -195,6 +196,11 @@ pub struct DshConfig {
     pub session: String,
     /// Run the harness in a sandbox container instead of on the host.
     pub sandbox: Option<DshSandbox>,
+    /// Deployment-wide golden profile seed carrying external dsh plugins.
+    ///
+    /// Host mode unpacks it into `home` once; sandbox mode uploads its tar into
+    /// the session volume before starting the harness (ADR-0030).
+    pub plugin_seed: Option<PluginSeed>,
 }
 
 impl std::fmt::Debug for DshConfig {
@@ -263,6 +269,7 @@ impl DshConfig {
             session_root: root.to_path_buf(),
             session: session.to_string(),
             sandbox: None,
+            plugin_seed: None,
         };
         base.for_session_like(session)
     }
@@ -370,6 +377,12 @@ impl DshConfig {
         self
     }
 
+    /// Attach the deployment's pre-installed external plugin profile seed.
+    pub fn with_plugin_seed(mut self, seed: PluginSeed) -> Self {
+        self.plugin_seed = Some(seed);
+        self
+    }
+
     /// Fail closed on anything dsh would reject only after a 30 s handshake.
     pub fn validate(&self) -> Result<(), CoreError> {
         if !PERMISSION_MODES.contains(&self.permission_mode.as_str()) {
@@ -391,6 +404,14 @@ impl DshConfig {
             // `is_file()` accepted an empty, DER or otherwise unparsable bundle;
             // the PEM check lives here so it runs in both filter modes.
             crate::thinking_proxy::validate_ca_bundle(ca)?;
+        }
+        if let Some(seed) = &self.plugin_seed {
+            if seed.tar.is_empty() {
+                return Err(CoreError::Config(format!(
+                    "dsh plugin seed `{}` is empty",
+                    seed.dir.display()
+                )));
+            }
         }
         if let Some(sandbox) = &self.sandbox {
             if sandbox.image.trim().is_empty() {
@@ -667,6 +688,9 @@ fn host_transport(cfg: &DshConfig) -> Result<StdioTransport, CoreError> {
     // dsh runs tools in its own workspace, so a skill distilled by RSI has to
     // be visible *there*, not only in the aria sandbox root.
     link_skill_catalog(cfg);
+    // External plugins are pre-installed once at boot and seeded into each
+    // session's own DSH_HOME; a failure here must not silently drop plugins.
+    seed_host_home(cfg)?;
     let args = dsh_host_args(prepare_hub_mcp_bridge(cfg));
     StdioTransport::spawn(
         &cfg.bin,
@@ -1164,6 +1188,17 @@ mod tests {
         relative.sandbox.as_mut().unwrap().root = "aria/session".into();
         let err = relative.validate().unwrap_err().to_string();
         assert!(err.contains("must be absolute"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_plugin_seed_is_rejected() {
+        let mut cfg = DshConfig::for_session(Path::new("/srv"), "s1", "m");
+        cfg.plugin_seed = Some(crate::plugins::PluginSeed {
+            dir: PathBuf::from("/srv/seed"),
+            tar: Arc::new(Vec::new()),
+        });
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("plugin seed"), "{err}");
     }
 
     #[test]

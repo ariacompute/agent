@@ -34,6 +34,7 @@
 
 pub mod approval;
 pub mod event_map;
+pub mod plugins;
 pub mod rpc;
 pub mod runtime;
 pub mod sandbox;
@@ -42,6 +43,10 @@ pub mod transport;
 
 pub use approval::SeamApprovalBridge;
 pub use event_map::Mapped;
+pub use plugins::{
+    prepare_seed, seed_env_from_process, seed_host_home, PluginSeed, PluginSpec, ProcessSeedRunner,
+    SeedRunner, DEFAULT_SEED_DIR,
+};
 pub use rpc::{
     RpcClient, ServerRequestHandler, UnsupportedRequests, CODE_METHOD_NOT_FOUND,
     DEFAULT_NOTIFICATION_CAPACITY, METHOD_APPROVAL_REQUEST, METHOD_INITIALIZE,

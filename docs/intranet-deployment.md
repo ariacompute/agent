@@ -250,6 +250,47 @@ DSH_THINKING_FILTER_URL=http://172.17.0.1:8787
 The filter URL itself is plain HTTP on the control plane; the CA only secures
 the upstream gateway connection.
 
+## 3b. External dsh plugins (ADR-0030)
+
+External plugins are installed **once** into a golden `profiles/sdk` seed and
+inherited by every dsh session (host or sandbox); no package manager or network
+access is needed at turn time.
+
+**Offline `file:` bundles (recommended).** Place each bundle directory (or
+`.tgz`) under `vendor/dsh-plugins/` and set `DSH_PLUGINS` to its **container**
+path:
+
+```dotenv
+DSH_PLUGINS=file:/opt/dsh-plugins/my-plugin,file:/opt/dsh-plugins/another-plugin
+```
+
+`docker-compose.yml` mounts `./vendor/dsh-plugins` read-only at
+`/opt/dsh-plugins`. To ship the bundles with the offline bundle, pass
+`--plugins` to `collect`:
+
+```bash
+python3 scripts/offline_bundle.py collect --bundle dist/offline \
+  --plugins vendor/dsh-plugins \
+  --platform manylinux_2_28_x86_64 --platform manylinux2014_x86_64 \
+  --python-version 3.11
+```
+
+`verify` checks the SHA-256 of every archived plugin file; on the target host
+copy `dist/offline/plugins/` into `vendor/dsh-plugins/` before starting compose.
+
+**Baking into the image.** Build the cloud image with `--build-arg
+DSH_PLUGINS="file:/opt/dsh-plugins/my-plugin"`; the cloud stage runs
+`python3 /usr/local/bin/offline_bundle.py dsh-plugin-seed` and writes
+`/app/.aria/dsh/plugin-seed`, which the boot loads automatically when
+`DSH_PLUGINS` is empty.
+
+**Registry specs** (`@scope/name@1.2.3`) require pnpm for `dsh plugin add`:
+prepare upstream's `DSH_PRIMARY_RUNTIME` payload on a connected build host, put
+`pnpm` on `PATH`, or set `DSH_PLUGIN_PNPM_COMMAND` to an absolute offline pnpm
+executable. `DSH_CA_CERT` is also exported as `NODE_EXTRA_CA_CERTS` for a
+private npm registry. A failed installation fails boot — there is no silent
+fallback to a profile without the plugin.
+
 ## 4. Egress policy
 
 The default `AGENT_EGRESS_MODE=deny_all` blocks every outbound request from a

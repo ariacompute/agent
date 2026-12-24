@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -31,8 +32,10 @@ from typing import Callable, Iterable, Sequence
 MANIFEST_NAME = "manifest.json"
 IMAGES_TAR = "images.tar"
 WHEELS_DIR = "wheels"
+PLUGINS_DIR = "plugins"
 RUNTIME_PACKAGE = "deepseek_harness_runtime"
 RUNTIME_PREFIX = "deepseek-harness-sdk-runtime-"
+SEED_PROFILE = "profiles/sdk"
 
 # The images a default deployment needs. `ariacompute/agent-cloud` is built from
 # the workspace, the two dsh images are built locally, and the egress proxy is
@@ -56,12 +59,18 @@ class BundleError(RuntimeError):
     """A delivery error the CLI turns into ``error: ...`` and exit code 1."""
 
 
-def _run(argv: Sequence[str], *, capture: bool = False) -> subprocess.CompletedProcess:
+def _run(
+    argv: Sequence[str],
+    *,
+    capture: bool = False,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         list(argv),
         check=True,
         text=True,
         capture_output=capture,
+        env=env,
     )
 
 
@@ -242,6 +251,77 @@ def extract_runtime(wheels: Path, dest: Path) -> Path:
     return executable
 
 
+def _seed_env(staging: Path, pnpm: str | None) -> dict[str, str]:
+    """Allow-listed environment for `dsh plugin` package operations."""
+    path = os.environ.get("PATH", "")
+    if pnpm is not None:
+        binary = Path(pnpm)
+        if not binary.is_absolute() or not binary.is_file():
+            raise BundleError(
+                f"DSH_PLUGIN_PNPM_COMMAND must be an absolute path to an executable: {pnpm}"
+            )
+        path = f"{binary.parent}:{path}"
+    env = {"DSH_HOME": str(staging), "PATH": path}
+    for key in (
+        "HOME",
+        "DSH_PRIMARY_RUNTIME",
+        "NODE_EXTRA_CA_CERTS",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    ):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    if os.environ.get("DSH_CA_CERT") and "NODE_EXTRA_CA_CERTS" not in env:
+        env["NODE_EXTRA_CA_CERTS"] = os.environ["DSH_CA_CERT"]
+    return env
+
+
+def seed_plugins(
+    *,
+    seed_dir: Path,
+    specs: Iterable[str],
+    bin: str = "dsh",
+    pnpm: str | None = None,
+    runner: Runner = _run,
+) -> Path:
+    """Prepare a golden dsh `sdk` profile seed with external plugins (ADR-0030).
+
+    Mirrors the Rust `prepare_seed` contract used by agent-cloud at boot, so an
+    image build can bake the same seed into `/app/.aria/dsh-plugin-seed`.
+    """
+    selected = [part.strip() for raw in specs for part in raw.split(",") if part.strip()]
+    if not selected:
+        raise BundleError("no dsh plugin specs given")
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    staging = seed_dir / f".staging-{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    try:
+        env = _seed_env(staging, pnpm)
+        runner([bin, "--profile", "sdk", "--dump-default-config"], capture=True, env=env)
+        for spec in selected:
+            runner([bin, "plugin", "--profile", "sdk", "add", spec], capture=True, env=env)
+        if not (staging / SEED_PROFILE / "cordis.patch.yml").is_file():
+            raise BundleError(
+                f"dsh profile initialization did not create {SEED_PROFILE}/cordis.patch.yml"
+            )
+        target = seed_dir / "profiles"
+        if target.exists():
+            shutil.rmtree(target)
+        (staging / "profiles").rename(target)
+        return target
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or "").strip()
+        raise BundleError(f"dsh plugin seed failed: {detail or error}") from error
+    except OSError as error:
+        raise BundleError(f"dsh plugin seed failed: {error}") from error
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
 def collect(
     bundle: Path,
     *,
@@ -251,6 +331,7 @@ def collect(
     python_version: str | None = None,
     version: str | None = None,
     root: Path | None = None,
+    plugins: Path | None = None,
     runner: Runner = _run,
     python: str = sys.executable,
 ) -> dict:
@@ -286,6 +367,24 @@ def collect(
     except subprocess.CalledProcessError as error:
         raise BundleError("docker save failed") from error
 
+    files: dict[str, dict[str, str]] = {IMAGES_TAR: {"sha256": _sha256(archive)}}
+    if plugins is not None:
+        if not plugins.is_dir():
+            raise BundleError(f"dsh plugin bundle directory does not exist: {plugins}")
+        dest = bundle / PLUGINS_DIR
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        for item in sorted(plugins.iterdir()):
+            target = dest / item.name
+            if item.is_dir():
+                shutil.copytree(item, target, symlinks=True)
+            elif item.is_file():
+                shutil.copy2(item, target)
+        for path in sorted(dest.rglob("*")):
+            if path.is_file():
+                files[path.relative_to(bundle).as_posix()] = {"sha256": _sha256(path)}
+
     manifest = {
         "schema": 1,
         "version": version or project_version(root),
@@ -298,7 +397,7 @@ def collect(
         "wheels": [
             {"name": path.name, "sha256": _sha256(path)} for path in wheels
         ],
-        "files": {IMAGES_TAR: {"sha256": _sha256(archive)}},
+        "files": files,
     }
     (bundle / MANIFEST_NAME).write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
@@ -390,6 +489,19 @@ def _parser() -> argparse.ArgumentParser:
     )
     collect_cmd.add_argument("--python-version")
     collect_cmd.add_argument("--version")
+    collect_cmd.add_argument(
+        "--plugins",
+        type=Path,
+        help="directory of local dsh plugin bundles to include in the offline bundle",
+    )
+
+    seed_cmd = sub.add_parser(
+        "dsh-plugin-seed", help="prepare a golden dsh profile seed with external plugins"
+    )
+    seed_cmd.add_argument("--seed-dir", type=Path, required=True)
+    seed_cmd.add_argument("--plugins", required=True, help="comma-separated dsh plugin specs")
+    seed_cmd.add_argument("--bin", default="dsh")
+    seed_cmd.add_argument("--pnpm", help="absolute path to an offline pnpm executable")
 
     for name, help_text in (
         ("verify", "check the bundle checksums"),
@@ -430,12 +542,22 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = _run) -> int:
                 platform=args.platform,
                 python_version=args.python_version,
                 version=args.version,
+                plugins=args.plugins,
                 runner=runner,
             )
             print(
                 f"bundle {args.bundle}: {len(manifest['images'])} images, "
                 f"{len(manifest['wheels'])} wheels"
             )
+        elif args.command == "dsh-plugin-seed":
+            target = seed_plugins(
+                seed_dir=args.seed_dir,
+                specs=args.plugins.split(","),
+                bin=args.bin,
+                pnpm=args.pnpm,
+                runner=runner,
+            )
+            print(f"DSH_PLUGIN_SEED={target}")
         elif args.command == "verify":
             manifest = verify(args.bundle)
             print(f"bundle {args.bundle} is complete ({manifest.get('version')})")

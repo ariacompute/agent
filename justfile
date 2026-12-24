@@ -88,6 +88,12 @@ offline-load:
 dsh-install-offline:
     python3 scripts/offline_bundle.py install-dsh --wheels dist/dsh-wheels-host --venv dist/dsh-venv
 
+# Prepare the golden dsh plugin seed for local verification (ADR-0030).
+# Pass `--plugins "file:/abs/path/to/bundle,@scope/name@version"` and optionally
+# `--seed-dir <dir> --bin <dsh> --pnpm <abs-pnpm>`.
+dsh-plugin-seed *args:
+    python3 scripts/offline_bundle.py dsh-plugin-seed --seed-dir dist/dsh-plugin-seed {{args}}
+
 # DeepSeek Harness in a real container: needs DSH_SANDBOX_IMAGE (or the default
 # `ariacompute/agent-dsh-sandbox:latest`), a reachable GATEWAY_BASE_URL/GATEWAY_API_KEY and a
 # thinking-filter URL the container can reach. Skips loudly when unset.

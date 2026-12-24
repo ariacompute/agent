@@ -343,6 +343,27 @@ ENV DSH_BIN=/opt/dsh/bin/dsh \
     # Per-tenant/per-session homes live under this writable root.
     DSH_HOME_ROOT=/app/.aria/dsh
 
+# Optional external dsh plugins baked into the image (ADR-0030). Place local
+# bundles under `vendor/dsh-plugins` and pass their `file:/opt/dsh-plugins/...`
+# specs (or registry specs on a connected build host with pnpm available) via
+# `--build-arg DSH_PLUGINS=...`. The resulting golden profile seed is copied
+# into every session's DSH_HOME at boot; an empty DSH_PLUGINS skips this layer.
+COPY vendor/dsh-plugins /opt/dsh-plugins
+COPY scripts/offline_bundle.py /usr/local/bin/offline_bundle.py
+ARG DSH_PLUGINS=
+ARG DSH_PLUGIN_PNPM_COMMAND=
+RUN if [ -n "${DSH_PLUGINS}" ]; then \
+        pnpm_arg=; \
+        if [ -n "${DSH_PLUGIN_PNPM_COMMAND}" ]; then \
+            pnpm_arg="--pnpm ${DSH_PLUGIN_PNPM_COMMAND}"; \
+        fi; \
+        python3 /usr/local/bin/offline_bundle.py dsh-plugin-seed \
+            --bin /opt/dsh/bin/dsh \
+            --seed-dir /app/.aria/dsh/plugin-seed \
+            --plugins "${DSH_PLUGINS}" \
+            ${pnpm_arg}; \
+    fi
+
 # Run as a non-root user, but let it talk to the mounted Docker socket by joining
 # a group whose GID matches the host docker group.
 RUN groupadd -g ${DOCKER_GID} docker \

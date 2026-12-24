@@ -542,7 +542,7 @@ async fn prepare(
     let mkdir = vec![
         "mkdir".to_string(),
         "-p".to_string(),
-        home,
+        home.clone(),
         cwd.clone(),
         aria_dir.clone(),
     ];
@@ -556,6 +556,15 @@ async fn prepare(
             "dsh sandbox cannot prepare {}: exit={} stderr={}",
             sandbox.root, prepared.exit_code, prepared.stderr
         )));
+    }
+    // External dsh plugins are pre-installed once by the control plane and
+    // uploaded as a tar into this session's own DSH_HOME on the volume.
+    if let Some(seed) = &cfg.plugin_seed {
+        sandbox
+            .sandbox
+            .copy_in(handle, &home, seed.tar.as_ref().clone())
+            .await
+            .map_err(|e| CoreError::Config(format!("dsh sandbox plugin seed: {e}")))?;
     }
     if let Some(ca) = &cfg.ca_cert {
         let tar = ca_bundle_tar(ca)?;
@@ -1254,6 +1263,56 @@ mod tests {
     fn a_missing_catalog_produces_no_archive() {
         let temp = tempfile::tempdir().unwrap();
         assert!(skill_catalog_tar(&temp.path().join("absent")).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_plugin_seed_is_uploaded_to_the_session_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let seed_dir = temp.path().join("seed");
+        let profile = seed_dir.join(crate::plugins::PROFILE_DIR);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+        std::fs::write(profile.join(crate::plugins::PATCH_FILE), "[]\n").unwrap();
+        let seed = crate::plugins::PluginSeed::load(&seed_dir).unwrap();
+        let stub = Arc::new(StubSandbox::with_answer());
+        let cfg = sandbox_cfg(stub.clone(), temp.path()).with_plugin_seed(seed);
+        let runtime = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .unwrap();
+        let record = stub.snapshot();
+        let (target, tar) = record
+            .copies
+            .iter()
+            .find(|(target, _)| target == "/aria/session/dsh")
+            .expect("the plugin seed tar is uploaded to DSH_HOME");
+        assert_eq!(target, "/aria/session/dsh");
+        assert!(String::from_utf8_lossy(tar).contains("profiles/sdk/cordis.patch.yml"));
+        drop(record);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_plugin_seed_upload_fails_the_session_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let seed_dir = temp.path().join("seed");
+        let profile = seed_dir.join(crate::plugins::PROFILE_DIR);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("package.json"), r#"{"dependencies":{}}"#).unwrap();
+        std::fs::write(profile.join(crate::plugins::PATCH_FILE), "[]\n").unwrap();
+        let seed = crate::plugins::PluginSeed::load(&seed_dir).unwrap();
+        let stub = Arc::new(StubSandbox {
+            copy_fail: true,
+            ..StubSandbox::with_answer()
+        });
+        let cfg = sandbox_cfg(stub.clone(), temp.path())
+            .with_skills_catalog(temp.path().join("no-such-catalog"))
+            .with_plugin_seed(seed);
+        let err = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .err()
+            .expect("the seed upload must fail the session");
+        assert!(err.to_string().contains("dsh sandbox plugin seed"), "{err}");
+        assert_eq!(stub.snapshot().destroys, 1);
     }
 
     #[tokio::test]

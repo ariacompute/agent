@@ -99,6 +99,12 @@ services:
       AGENT_HARNESS: ${AGENT_HARNESS:-dsh}
       DSH_BIN: ${DSH_BIN:-/opt/dsh/bin/dsh}
       DSH_HOME_ROOT: ${DSH_HOME_ROOT:-/app/.aria/dsh}
+      # External dsh plugins installed once into a golden profile seed (ADR-0030).
+      # `file:` bundles are resolved inside this container (see the read-only
+      # mount below); registry specs need pnpm or DSH_PRIMARY_RUNTIME at boot.
+      DSH_PLUGINS: ${DSH_PLUGINS:-}
+      DSH_PLUGIN_SEED: ${DSH_PLUGIN_SEED:-}
+      DSH_PLUGIN_PNPM_COMMAND: ${DSH_PLUGIN_PNPM_COMMAND:-}
       # DSH_POOL_MAX is intentionally NOT defaulted here. When absent from
       # .env, boot derives the ceiling from host online CPUs + total memory;
       # an explicit .env value is passed by env_file above. The other
@@ -184,6 +190,8 @@ services:
       - ~/.ariacompute/skills:/app/.aria/skills
       # Encrypted credential store (owner must be uid 10001 inside the image).
       - credentials:/app/.aria/credentials
+      # Local external dsh plugin bundles for `DSH_PLUGINS=file:/opt/dsh-plugins/<name>`.
+      - ./vendor/dsh-plugins:/opt/dsh-plugins:ro
       # Private-CA gateway: uncomment together with DSH_CA_CERT above.
       # - ./certs/intranet-ca.pem:/etc/aria/ca.pem:ro
     # Direct access to the cloud API (debug / when nginx is not needed). Bound
