@@ -120,6 +120,12 @@ jobs:
       - name: agenthub MCP bridge tests
         run: python3 -m unittest discover -s tests -p 'test_agenthub_mcp_bridge.py'
 
+      - name: Coverage snapshot contract tests
+        run: python3 -m unittest discover -s tests -p 'test_cov_snapshot.py'
+
+      - name: Release body contract tests
+        run: python3 -m unittest discover -s tests -p 'test_release_body.py'
+
   browser-runner:
     name: Browser runner unit tests (node)
     runs-on: ubuntu-latest
@@ -173,7 +179,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: coverage
-        run: ./scripts/coverage.sh
+        # Also fails when the generated snapshot in docs/coverage.md is stale.
+        run: ./scripts/coverage.sh --check-snapshot
 
       - name: upload lcov
         if: always()

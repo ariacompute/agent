@@ -224,6 +224,18 @@ jobs:
           cd ../..
           echo "FFI_ASSET_PATH=$ARCHIVE_NAME" >> "$GITHUB_ENV"
 
+      # GitHub's auto-generated release body is a bare "Full Changelog" link.
+      # Populate it from releasenotes.md / the tag's commit subjects so users
+      # can see what actually shipped (v23 N23-5). Runs once on the matrix.
+      - name: Populate release body
+        if: matrix.name == 'linux-x86_64'
+        env:
+          GH_TOKEN: ${{ secrets.ARIACOMPUTE_TOKEN }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          python3 scripts/release_body.py "$TAG_NAME" --out release_body.md
+          gh release edit "$TAG_NAME" --notes-file release_body.md
+
       - name: Upload release asset
         uses: softprops/action-gh-release@v2
         with:

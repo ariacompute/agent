@@ -286,6 +286,36 @@ class BridgeTest(unittest.TestCase):
         part = self.server.a2a_bodies[0]["params"]["message"]["parts"][0]
         self.assertEqual(part, {"type": "text", "text": "search_terms"})
 
+    def test_failure_diagnostics_are_visible_when_the_bridge_is_unreachable(self):
+        """An empty tools/list carries a reason on stderr and in _meta (v27 N27-3)."""
+        closed = ThreadingHTTPServer(("127.0.0.1", 0), HubStub)
+        dead_base = "http://127.0.0.1:{}".format(closed.server_address[1])
+        closed.server_close()
+        env = dict(os.environ)
+        env.update(
+            {
+                "AGENTHUB_MCP_BASE_URL": dead_base,
+                "AGENTHUB_MCP_API_KEY": "test-key",
+                "AGENTHUB_MCP_RESOURCES": "agentmem",
+            }
+        )
+        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE)],
+            input=line,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("agenthub-mcp-bridge: WARNING: tools/list failed for agentmem", proc.stderr)
+        self.assertIn("agenthub-mcp-bridge: WARNING: no MCP tools available", proc.stderr)
+        response = json.loads(proc.stdout.strip())
+        self.assertEqual(response["result"]["tools"], [])
+        errors = response["result"]["_meta"]["agenthubBridgeErrors"]
+        self.assertTrue(any("tools/list failed for agentmem" in err for err in errors))
+
     def test_protocol_edges_are_handled(self):
         responses = self.run_bridge(
             [

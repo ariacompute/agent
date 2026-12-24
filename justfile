@@ -119,6 +119,11 @@ cov:
 cov-check:
     ./scripts/coverage.sh
 
+# Refresh the generated snapshot in docs/coverage.md from the two-pass gate.
+# CI runs `./scripts/coverage.sh --check-snapshot` to catch a stale snapshot.
+cov-snapshot:
+    ./scripts/coverage.sh --snapshot
+
 # Postgres/pgvector backends against a real database. Without DATABASE_URL every
 # DB test returns early, which proves nothing; start one first, e.g.
 #   docker run -d --rm -p 55432:5432 -e POSTGRES_PASSWORD=postgres \

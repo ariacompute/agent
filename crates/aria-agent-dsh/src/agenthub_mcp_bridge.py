@@ -42,11 +42,20 @@ MUTATING_TOOLS = {
 
 TOOLS = {}
 _ROUTES = {}
+_FAILURES = []
 _EXPIRES_AT = 0.0
 TOOL_TTL = 60.0
 BOUND_RESOURCES = list(RESOURCES)
 # agenthub is a local service; never route these calls through HTTP_PROXY.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _warn(message, record=True):
+    """Record a bridge failure on stderr and in the tools/list diagnostics."""
+    line = "agenthub-mcp-bridge: WARNING: {}".format(message)
+    print(line, file=sys.stderr)
+    if record and len(_FAILURES) < 5:
+        _FAILURES.append(line)
 
 
 def _clean(value):
@@ -85,7 +94,7 @@ def _discover_resources():
     try:
         payload = _request("GET", "/api/resources?kind=mcp")
     except Exception as exc:
-        print("agenthub-mcp-bridge: resource discovery failed: {}".format(exc), file=sys.stderr)
+        _warn("resource discovery failed: {}".format(exc))
         return []
     found = []
     for row in payload.get("resources") or []:
@@ -102,9 +111,10 @@ def _discover_resources():
 
 
 def _refresh_tools():
-    global TOOLS, _ROUTES, _EXPIRES_AT, BOUND_RESOURCES
+    global TOOLS, _ROUTES, _FAILURES, _EXPIRES_AT, BOUND_RESOURCES
     if TOOLS and time.time() < _EXPIRES_AT:
         return
+    _FAILURES = []
     tools = []
     routes = {}
     resources = RESOURCES or _discover_resources()
@@ -113,7 +123,7 @@ def _refresh_tools():
         try:
             payload = _request("GET", "/api/resources/{}/mcp/tools".format(resource))
         except Exception as exc:  # an unreachable binding must not kill the bridge
-            print("agenthub-mcp-bridge: tools/list failed for {}: {}".format(resource, exc), file=sys.stderr)
+            _warn("tools/list failed for {}: {}".format(resource, exc))
             continue
         for raw in payload.get("tools") or []:
             name = raw.get("name")
@@ -220,7 +230,15 @@ def main():
             continue
         if method == "tools/list":
             _refresh_tools()
-            _send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": list(TOOLS.values())}})
+            result = {"tools": list(TOOLS.values())}
+            if _FAILURES:
+                # An empty tool list is otherwise indistinguishable from an
+                # agenthub with no MCP resources; surface the reason to callers
+                # and to the operator log (v27 N27-3).
+                if not TOOLS:
+                    _warn("no MCP tools available: {}".format("; ".join(_FAILURES[:3])), record=False)
+                result["_meta"] = {"agenthubBridgeErrors": list(_FAILURES)}
+            _send({"jsonrpc": "2.0", "id": request_id, "result": result})
             continue
         if method == "tools/call":
             params = request.get("params") if isinstance(request.get("params"), dict) else {}

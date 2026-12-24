@@ -105,7 +105,8 @@ fn initialize_params(cfg: &DshConfig, handler: &dyn ServerRequestHandler) -> Val
 }
 
 /// Live resolver for the agenthub MCP bridge credential. `Debug` is redacted
-/// so a key can never reach a log through `DshConfig`'s derived `Debug`.
+/// and `DshConfig`'s own `Debug` redacts credential-bearing `extra_env` entries,
+/// so neither the resolver nor a resolved key can reach a log.
 #[derive(Clone)]
 pub struct HubMcpApiKeyProvider(Arc<dyn Fn() -> Option<String> + Send + Sync>);
 
@@ -125,8 +126,18 @@ impl std::fmt::Debug for HubMcpApiKeyProvider {
     }
 }
 
+/// Whether an environment entry carries a credential that must never appear in
+/// `DshConfig`'s `Debug` output.
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "AGENTHUB_MCP_API_KEY"
+        || ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
+            .iter()
+            .any(|part| upper.contains(part))
+}
+
 /// Everything needed to start one harness runtime.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DshConfig {
     /// Executable (defaults to `DSH_BIN`, else `dsh` on `PATH`).
     pub bin: String,
@@ -184,6 +195,45 @@ pub struct DshConfig {
     pub session: String,
     /// Run the harness in a sandbox container instead of on the host.
     pub sandbox: Option<DshSandbox>,
+}
+
+impl std::fmt::Debug for DshConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let extra_env: Vec<(&str, &str)> = self
+            .extra_env
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str(),
+                    if is_secret_env_name(name) {
+                        "[redacted]"
+                    } else {
+                        value.as_str()
+                    },
+                )
+            })
+            .collect();
+        f.debug_struct("DshConfig")
+            .field("bin", &self.bin)
+            .field("home", &self.home)
+            .field("cwd", &self.cwd)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("permission_mode", &self.permission_mode)
+            .field("init_timeout", &self.init_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("extra_env", &extra_env)
+            .field("skills", &self.skills)
+            .field("hub_mcp_resources", &self.hub_mcp_resources)
+            .field("hub_mcp_enabled", &self.hub_mcp_enabled)
+            .field("hub_mcp_api_key_provider", &self.hub_mcp_api_key_provider)
+            .field("ca_cert", &self.ca_cert)
+            .field("session_root", &self.session_root)
+            .field("session", &self.session)
+            .field("sandbox", &self.sandbox)
+            .finish()
+    }
 }
 
 impl DshConfig {
@@ -1374,6 +1424,10 @@ mod tests {
         let second = cfg.for_session_like("s2");
         assert_eq!(child_key(&second).as_deref(), Some("ahk_first"));
         assert_eq!(container_key(&second).as_deref(), Some("ahk_first"));
+        assert!(
+            !format!("{second:?}").contains("ahk_first"),
+            "the resolved key must not leak through DshConfig's Debug"
+        );
         *key.lock().unwrap() = Some("ahk_rotated".into());
         assert_eq!(
             child_key(&cfg.for_session_like("s3")).as_deref(),
@@ -1381,6 +1435,26 @@ mod tests {
         );
         *key.lock().unwrap() = None;
         assert_eq!(child_key(&cfg.for_session_like("s4")), None);
+    }
+
+    #[test]
+    fn dsh_config_debug_redacts_credential_env_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = DshConfig::for_session(temp.path(), "s0", "m")
+            .with_env("DSH_VISIBLE_FLAG", "keep-me")
+            .with_env("DEEPSEEK_API_KEY", "sk_model_secret")
+            .with_hub_mcp_api_key_provider(|| Some("ahk_resolved_secret".into()))
+            .for_session_like("s1");
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains("keep-me"), "non-secret env stays visible");
+        assert!(debug.contains("[redacted]"));
+        for secret in ["ahk_resolved_secret", "sk_model_secret"] {
+            assert!(!debug.contains(secret), "{secret} leaked into Debug");
+        }
+        assert!(cfg
+            .child_env()
+            .iter()
+            .any(|(k, v)| k == "AGENTHUB_MCP_API_KEY" && v == "ahk_resolved_secret"));
     }
 
     #[test]

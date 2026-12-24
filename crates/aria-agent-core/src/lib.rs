@@ -1322,8 +1322,9 @@ pub fn build_policy(config: &AgentConfig) -> Result<Option<Arc<seams::SandboxPol
     };
     let policy = seams::SandboxPolicy::new(root, preset)
         .map_err(|e| CoreError::Config(format!("sandbox policy: {e}")))?
-        // Only explicitly listed resource ids extend the read-only hub MCP
-        // shortlist; a dynamic discovery result cannot widen the bypass (v25 N25-4).
+        // Only explicitly listed agentmem resource ids contribute `(resource,
+        // tool)` shortlist pairs; a dynamic discovery result or a listed
+        // non-agentmem id cannot widen the bypass (v25 N25-4, v26 N26-1).
         .with_hub_mcp_resources_from_env();
     Ok(Some(Arc::new(policy)))
 }

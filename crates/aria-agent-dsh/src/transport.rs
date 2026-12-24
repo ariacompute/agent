@@ -8,9 +8,11 @@
 //!
 //! * a single frame is capped ([`DEFAULT_MAX_FRAME_BYTES`]); a runtime that
 //!   streams an oversized line is a protocol error, not a memory blow-up;
-//! * stderr is always drained (a full pipe would block the child) but only
-//!   sampled into `tracing` at debug level, truncated — never the model output
-//!   or credentials.
+//! * stderr is always drained (a full pipe would block the child) and sampled
+//!   into `tracing` at debug level, truncated — never the model output or
+//!   credentials. The agenthub MCP bridge's diagnostic lines are the one
+//!   exception: they are surfaced at `warn` so an empty tool list caused by a
+//!   bad credential or unreachable agenthub is visible under `RUST_LOG=info`.
 
 use async_trait::async_trait;
 use std::path::Path;
@@ -26,6 +28,19 @@ pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Bytes of child stderr kept for diagnostics.
 const STDERR_SAMPLE_BYTES: usize = 2 * 1024;
+
+/// Marker emitted by `agenthub_mcp_bridge.py` on failure.
+const BRIDGE_DIAGNOSTIC_MARKER: &str = "agenthub-mcp-bridge:";
+
+/// Surface only the bridge's own failure lines above `debug` (v27 N27-3).
+fn bridge_diagnostic_lines(sample: &str) -> Vec<&str> {
+    sample
+        .lines()
+        .filter(|line| line.contains(BRIDGE_DIAGNOSTIC_MARKER))
+        .map(str::trim)
+        .take(5)
+        .collect()
+}
 
 /// One bidirectional line channel to the runtime.
 #[async_trait]
@@ -117,10 +132,11 @@ impl StdioTransport {
                     }
                 }
                 if !sample.is_empty() {
-                    tracing::debug!(
-                        stderr = %String::from_utf8_lossy(&sample),
-                        "dsh runtime stderr"
-                    );
+                    let text = String::from_utf8_lossy(&sample);
+                    for line in bridge_diagnostic_lines(&text) {
+                        tracing::warn!(message = %line, "dsh agenthub MCP bridge diagnostic");
+                    }
+                    tracing::debug!(stderr = %text, "dsh runtime stderr");
                 }
             });
         }
@@ -209,6 +225,24 @@ fn no_proxy_with_loopback(explicit: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_diagnostics_are_isolated_from_other_stderr() {
+        let sample = concat!(
+            "ordinary dsh stderr line\n",
+            "agenthub-mcp-bridge: WARNING: resource discovery failed: refused\n",
+            "agenthub-mcp-bridge: WARNING: no MCP tools available\n",
+            "another ordinary line\n"
+        );
+        assert_eq!(
+            bridge_diagnostic_lines(sample),
+            vec![
+                "agenthub-mcp-bridge: WARNING: resource discovery failed: refused",
+                "agenthub-mcp-bridge: WARNING: no MCP tools available",
+            ]
+        );
+        assert!(bridge_diagnostic_lines("only ordinary stderr\n").is_empty());
+    }
 
     #[test]
     fn no_proxy_always_exempts_loopback() {

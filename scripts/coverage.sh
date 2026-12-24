@@ -41,10 +41,24 @@
 # object files and fail at report time with "No filenames specified!" — after the
 # tests already ran, which makes the failure look unrelated to the tool version.
 #
-# Usage: ./scripts/coverage.sh [extra cargo-llvm-cov args]
+# Usage: ./scripts/coverage.sh [--snapshot|--check-snapshot] [extra cargo-llvm-cov args]
+#
+# `--snapshot` rewrites the marked block in docs/coverage.md from the two-pass
+# summary; `--check-snapshot` fails when that block is stale (CI runs this).
+# Either way the numbers come from this script's own lcov check, not from memory
+# (v25 N25-5, v27 N27-2).
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+SNAPSHOT_MODE=""
+CARGO_ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --snapshot|--check-snapshot) SNAPSHOT_MODE="$arg" ;;
+        *) CARGO_ARGS+=("$arg") ;;
+    esac
+done
 
 # --- tool version gate ------------------------------------------------------
 MIN_LLVM_COV="0.9.0"
@@ -204,10 +218,24 @@ PY
 
 echo "==> pass 1/2: workspace under coverage (default features)"
 cargo llvm-cov --workspace --lcov --output-path lcov.info \
-    --ignore-filename-regex "$IGNORE" "$@"
-check_lcov lcov.info
+    --ignore-filename-regex "$IGNORE" "${CARGO_ARGS[@]}"
+PASS1="$(check_lcov lcov.info)"
+echo "$PASS1"
 
 echo "==> pass 2/2: workspace with the web feature explicitly on (feature-gated lines)"
 cargo llvm-cov --workspace --features aria-agent-tools/web --lcov \
-    --output-path lcov-web.info --ignore-filename-regex "$IGNORE" "$@"
-check_lcov lcov-web.info
+    --output-path lcov-web.info --ignore-filename-regex "$IGNORE" "${CARGO_ARGS[@]}"
+PASS2="$(check_lcov lcov-web.info)"
+echo "$PASS2"
+
+# Only the totals belong in the committed snapshot: the per-file artifact line
+# numbers move with branch hits and would make every unrelated code change dirty
+# the document (v25 N25-5).
+snapshot_totals() {
+    printf '%s\n' "$1" | grep -E '^(lines measured:|excluded by|closing-delimiter artifacts \(this run\):|lines included:|OK:)'
+}
+SNAPSHOT="$(printf '==> pass 1/2: workspace under coverage (default features)\n%s\n==> pass 2/2: workspace with the web feature explicitly on (feature-gated lines)\n%s\n' "$(snapshot_totals "$PASS1")" "$(snapshot_totals "$PASS2")")"
+case "$SNAPSHOT_MODE" in
+    --snapshot) python3 scripts/cov_snapshot.py update docs/coverage.md <<< "$SNAPSHOT" ;;
+    --check-snapshot) python3 scripts/cov_snapshot.py check docs/coverage.md <<< "$SNAPSHOT" ;;
+esac

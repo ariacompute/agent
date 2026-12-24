@@ -41,21 +41,32 @@ numbers and not the toolchain cannot be reproduced (v19 N3).
 
 "Included" = every measured source line minus the two categories that carry no
 statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
-opt-outs (see below). One recorded run on this tree with no opt-outs read:
+opt-outs (see below). The marked block below is a **generated snapshot** of the
+two-pass `scripts/coverage.sh` output, written by `just cov-snapshot` and
+verified by `./scripts/coverage.sh --check-snapshot` in CI. Do not edit its
+numbers by hand: a stale block fails the coverage job (v25 N25-5, v27 N27-2).
 
-```
-lines measured: 44421/44467 (99.90%)
-closing-delimiter artifacts (this run): 46 (no statement; not counted)
-lines included: 44421/44421 (100.00%)
+<!-- coverage-snapshot:start -->
+```text
+==> pass 1/2: workspace under coverage (default features)
+lines measured: 44643/44687 (99.90%)
+closing-delimiter artifacts (this run): 44 (no statement; not counted)
+lines included: 44643/44643 (100.00%)
+OK: every included line is covered (or explicitly excluded).
+==> pass 2/2: workspace with the web feature explicitly on (feature-gated lines)
+lines measured: 44643/44687 (99.90%)
+closing-delimiter artifacts (this run): 44 (no statement; not counted)
+lines included: 44643/44643 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
+<!-- coverage-snapshot:end -->
 
-Those numbers are an **observation of that run**, not a fixed property of this
-tree. The artifact count and the per-file line numbers move with branch hits and
-with the llvm-cov version; `just cov-check` (and `scripts/coverage.sh`) prints
-the count together with a per-file breakdown on every pass, and that local
-output is authoritative. This document deliberately pins only **the totals, the
-toolchain pair above and the hermetic prerequisites** (isolated
+Those numbers are an **observation of the last generated run**, not a fixed
+property of this tree. The artifact count and the per-file line numbers move with
+branch hits and with the llvm-cov version; `just cov-check` (and
+`scripts/coverage.sh`) prints the count together with a per-file breakdown on
+every pass, and that local output is authoritative. This document pins only
+**the toolchain pair above and the hermetic prerequisites** (isolated
 `XDG_RUNTIME_DIR` and a placeholder `DOCKER_HOST` socket), and no longer embeds
 a per-file line list: a line-by-line snapshot went stale on every code change
 (v24 N24-4, v25 N25-5) even while the gate stayed green.
