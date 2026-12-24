@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,7 +18,25 @@ spec.loader.exec_module(release_body)
 
 class ReleaseBodyTest(unittest.TestCase):
     def test_tag_without_release_notes_uses_commit_subjects(self):
-        body = release_body.build_body(ROOT, "v1.22.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True)
+
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+            (root / "file.txt").write_text("one\n", encoding="utf8")
+            git("add", "file.txt")
+            git("commit", "-q", "-m", "previous release commit")
+            git("tag", "v1.21.0")
+            (root / "file.txt").write_text("two\n", encoding="utf8")
+            git("add", "file.txt")
+            git("commit", "-q", "-m", "fix(mcp): close the v25 assessment findings across the agenthub MCP bridge")
+            git("tag", "v1.22.0")
+            body = release_body.build_body(root, "v1.22.0")
+
         self.assertIn("## What's changed in v1.22.0", body)
         self.assertIn("fix(mcp): close the v25 assessment findings across the agenthub MCP bridge", body)
         # The compare link is a footer, not the entire body.
