@@ -746,8 +746,8 @@ mod tests {
         let (program, args, fail_program, fail_args) = (
             "/bin/sh",
             vec!["-c".into(), "printf out; printf err >&2".into()],
-            "/bin/false",
-            vec![],
+            "/bin/sh",
+            vec!["-c".into(), "exit 1".into()],
         );
         #[cfg(windows)]
         let (program, args, fail_program, fail_args) = (
