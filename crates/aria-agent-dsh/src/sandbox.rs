@@ -530,6 +530,69 @@ pub async fn sandbox_transport(
     }
 }
 
+/// Numeric `uid:gid` when the configured sandbox user is decimal.
+fn numeric_owner(user: &str) -> Option<(u64, u64)> {
+    let (uid, gid) = user.trim().split_once(':')?;
+    Some((uid.trim().parse().ok()?, gid.trim().parse().ok()?))
+}
+
+/// Resolve the numeric owner inside the container, falling back to `id` when
+/// the configured user is a name or unset (the image's own user).
+async fn harness_owner(
+    sandbox: &DshSandbox,
+    handle: &SandboxHandle,
+) -> Result<(u64, u64), CoreError> {
+    if let Some(user) = sandbox.hardening.user.as_deref() {
+        if let Some(owner) = numeric_owner(user) {
+            return Ok(owner);
+        }
+    }
+    let uid = container_id(sandbox, handle, "-u").await?;
+    let gid = container_id(sandbox, handle, "-g").await?;
+    Ok((uid, gid))
+}
+
+async fn container_id(
+    sandbox: &DshSandbox,
+    handle: &SandboxHandle,
+    flag: &str,
+) -> Result<u64, CoreError> {
+    let parsed = sandbox
+        .sandbox
+        .exec(handle, &["id".to_string(), flag.to_string()])
+        .await
+        .ok()
+        .filter(|out| out.exit_code == 0)
+        .and_then(|out| out.stdout.trim().parse::<u64>().ok());
+    parsed.ok_or_else(|| {
+        CoreError::Config(format!(
+            "dsh sandbox cannot resolve the harness user (`id {flag}` inside the container)"
+        ))
+    })
+}
+
+/// Rewrite every tar entry's owner to the container harness user.
+///
+/// Docker's archive upload preserves the tar headers' uid/gid, so host-owned
+/// files would land owned by the control-plane uid and be read-only to the
+/// harness — dsh writes its own profile at startup (`profiles/sdk/cordis.yml`).
+fn own_tar(tar: &[u8], uid: u64, gid: u64) -> Result<Vec<u8>, CoreError> {
+    let rewrite = || -> std::io::Result<Vec<u8>> {
+        let mut archive = tar::Archive::new(tar);
+        let mut builder = tar::Builder::new(Vec::with_capacity(tar.len()));
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let mut header = entry.header().clone();
+            header.set_uid(uid);
+            header.set_gid(gid);
+            let path = entry.path()?.into_owned();
+            builder.append_data(&mut header, &path, &mut entry)?;
+        }
+        builder.into_inner()
+    };
+    rewrite().map_err(|e| CoreError::Config(format!("dsh sandbox archive ownership: {e}")))
+}
+
 async fn prepare(
     cfg: &DshConfig,
     sandbox: &DshSandbox,
@@ -543,8 +606,11 @@ async fn prepare(
         "mkdir".to_string(),
         "-p".to_string(),
         home.clone(),
+        container_path(&home, "profiles"),
         cwd.clone(),
+        container_path(&cwd, ".dsh"),
         aria_dir.clone(),
+        container_path(&aria_dir, "dsh"),
     ];
     let prepared = sandbox
         .sandbox
@@ -557,17 +623,19 @@ async fn prepare(
             sandbox.root, prepared.exit_code, prepared.stderr
         )));
     }
+    let (uid, gid) = harness_owner(sandbox, handle).await?;
     // External dsh plugins are pre-installed once by the control plane and
     // uploaded as a tar into this session's own DSH_HOME on the volume.
     if let Some(seed) = &cfg.plugin_seed {
+        let tar = own_tar(seed.tar.as_ref(), uid, gid)?;
         sandbox
             .sandbox
-            .copy_in(handle, &home, seed.tar.as_ref().clone())
+            .copy_in(handle, &home, tar)
             .await
             .map_err(|e| CoreError::Config(format!("dsh sandbox plugin seed: {e}")))?;
     }
     if let Some(ca) = &cfg.ca_cert {
-        let tar = ca_bundle_tar(ca)?;
+        let tar = own_tar(&ca_bundle_tar(ca)?, uid, gid)?;
         sandbox
             .sandbox
             .copy_in(handle, &sandbox.root, tar)
@@ -575,6 +643,7 @@ async fn prepare(
             .map_err(|e| CoreError::Config(format!("dsh sandbox CA bundle: {e}")))?;
     }
     if let Some(tar) = skill_catalog_tar(&cfg.skill_catalog()) {
+        let tar = own_tar(&tar, uid, gid)?;
         sandbox
             .sandbox
             .copy_in(handle, &cwd, tar)
@@ -589,7 +658,7 @@ async fn prepare(
     if cfg.hub_mcp_enabled {
         let script = container_path(&cwd, ".aria/dsh/agenthub_mcp_bridge.py");
         let patch = container_path(&cwd, ".aria/dsh/mcp.patch.yml");
-        let tar = hub_mcp_bridge_tar(&script);
+        let tar = own_tar(&hub_mcp_bridge_tar(&script), uid, gid)?;
         sandbox
             .sandbox
             .copy_in(handle, &aria_dir, tar)
@@ -678,6 +747,7 @@ mod tests {
         destroy_fail: bool,
         volume_fail: bool,
         answer_initialize: bool,
+        bad_id: bool,
     }
 
     impl StubSandbox {
@@ -717,9 +787,18 @@ mod tests {
             if self.exec_fail {
                 return Err(SandboxError::Exec("daemon went away".into()));
             }
+            let stdout = match (
+                cmd.first().map(String::as_str),
+                cmd.get(1).map(String::as_str),
+            ) {
+                (Some("id"), Some("-u")) if !self.bad_id => "10001\n".to_string(),
+                (Some("id"), Some("-g")) if !self.bad_id => "10002\n".to_string(),
+                (Some("id"), _) => "not-a-number\n".to_string(),
+                _ => String::new(),
+            };
             Ok(ExecOutput {
                 exit_code: self.mkdir_exit,
-                stdout: String::new(),
+                stdout,
                 stderr: if self.mkdir_exit == 0 {
                     String::new()
                 } else {
@@ -1140,6 +1219,12 @@ mod tests {
             .execs
             .iter()
             .any(|cmd| cmd[0] == "mkdir" && cmd.contains(&"/aria/session/cwd".to_string())));
+        assert!(record.execs.iter().any(|cmd| {
+            cmd[0] == "mkdir"
+                && cmd.contains(&"/aria/session/dsh/profiles".to_string())
+                && cmd.contains(&"/aria/session/cwd/.dsh".to_string())
+                && cmd.contains(&"/aria/session/cwd/.aria/dsh".to_string())
+        }));
         let attach = record.attaches.first().expect("attached");
         assert_eq!(attach.command, vec![DEFAULT_BIN, "--profile", "sdk"]);
         assert_eq!(attach.workdir.as_deref(), Some("/aria/session/cwd"));
@@ -1287,8 +1372,86 @@ mod tests {
             .expect("the plugin seed tar is uploaded to DSH_HOME");
         assert_eq!(target, "/aria/session/dsh");
         assert!(String::from_utf8_lossy(tar).contains("profiles/sdk/cordis.patch.yml"));
+        let mut archive = tar::Archive::new(tar.as_slice());
+        let mut entries = 0;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(entry.header().uid().unwrap(), 10001);
+            assert_eq!(entry.header().gid().unwrap(), 10001);
+            entries += 1;
+        }
+        assert!(entries > 0, "the seed archive must not be empty");
         drop(record);
         runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_named_harness_user_is_resolved_and_uploads_are_reowned() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog = temp.path().join("skills");
+        std::fs::create_dir_all(catalog.join("ops")).unwrap();
+        std::fs::write(catalog.join("ops/SKILL.md"), b"# ops").unwrap();
+        let stub = Arc::new(StubSandbox::with_answer());
+        let mut cfg = sandbox_cfg(stub.clone(), temp.path());
+        cfg.sandbox.as_mut().unwrap().hardening = SandboxHardening::locked_down().with_user("aria");
+        cfg.skills = Some(catalog);
+        let runtime = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .unwrap();
+        let record = stub.snapshot();
+        assert!(record
+            .execs
+            .iter()
+            .any(|cmd| cmd == &["id".to_string(), "-u".to_string()]));
+        assert!(record
+            .execs
+            .iter()
+            .any(|cmd| cmd == &["id".to_string(), "-g".to_string()]));
+        let (_, tar) = record.copies.first().expect("skills uploaded");
+        let mut archive = tar::Archive::new(tar.as_slice());
+        let mut entries = 0;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(entry.header().uid().unwrap(), 10001);
+            assert_eq!(entry.header().gid().unwrap(), 10002);
+            entries += 1;
+        }
+        assert!(entries > 0, "the skill archive must not be empty");
+        drop(record);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unresolvable_harness_user_fails_the_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let stub = Arc::new(StubSandbox {
+            bad_id: true,
+            ..StubSandbox::with_answer()
+        });
+        let mut cfg = sandbox_cfg(stub.clone(), temp.path());
+        cfg.sandbox.as_mut().unwrap().hardening = SandboxHardening::locked_down().with_user("aria");
+        let err = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .err()
+            .expect("an unresolvable harness user must fail closed");
+        assert!(
+            err.to_string().contains("cannot resolve the harness user"),
+            "{err}"
+        );
+        assert_eq!(stub.snapshot().destroys, 1);
+    }
+
+    #[test]
+    fn own_tar_rejects_a_malformed_archive() {
+        assert!(own_tar(b"not a tar archive", 10001, 10001).is_err());
+        let tar = hub_mcp_bridge_tar("/aria/session/cwd/.aria/dsh/agenthub_mcp_bridge.py");
+        let owned = own_tar(&tar, 41, 42).unwrap();
+        let mut archive = tar::Archive::new(owned.as_slice());
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(entry.header().uid().unwrap(), 41);
+            assert_eq!(entry.header().gid().unwrap(), 42);
+        }
     }
 
     #[tokio::test]

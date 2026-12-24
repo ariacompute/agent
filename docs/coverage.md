@@ -49,14 +49,14 @@ numbers by hand: a stale block fails the coverage job (v25 N25-5, v27 N27-2).
 <!-- coverage-snapshot:start -->
 ```text
 ==> pass 1/2: workspace under coverage (default features)
-lines measured: 45259/45303 (99.90%)
-closing-delimiter artifacts (this run): 44 (no statement; not counted)
-lines included: 45259/45259 (100.00%)
+lines measured: 45384/45429 (99.90%)
+closing-delimiter artifacts (this run): 45 (no statement; not counted)
+lines included: 45384/45384 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ==> pass 2/2: workspace with the web feature explicitly on (feature-gated lines)
-lines measured: 45259/45303 (99.90%)
-closing-delimiter artifacts (this run): 44 (no statement; not counted)
-lines included: 45259/45259 (100.00%)
+lines measured: 45384/45429 (99.90%)
+closing-delimiter artifacts (this run): 45 (no statement; not counted)
+lines included: 45384/45384 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ```
 <!-- coverage-snapshot:end -->
