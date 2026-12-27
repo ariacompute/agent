@@ -473,6 +473,29 @@ impl ThinkingFilterProxy {
         B: FnOnce() -> F,
         F: std::future::Future<Output = io::Result<L>>,
     {
+        Self::start_with_options(upstream_root, ca, bind, || {
+            Ok((
+                parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref())?,
+                parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())?,
+            ))
+        })
+        .await
+    }
+
+    /// [`Self::start_with`] with the env reads injected as a closure, so tests
+    /// can exercise enabled options without mutating process-wide env vars.
+    async fn start_with_options<L, B, F, C>(
+        upstream_root: &str,
+        ca: Option<&Path>,
+        bind: B,
+        config: C,
+    ) -> Result<Self, CoreError>
+    where
+        L: ProxyListener,
+        B: FnOnce() -> F,
+        F: std::future::Future<Output = io::Result<L>>,
+        C: FnOnce() -> Result<(Option<u64>, Option<String>), CoreError>,
+    {
         let upstream_base = dsh_base_url(upstream_root);
         if upstream_base.is_empty() {
             return Err(CoreError::Config(
@@ -480,18 +503,12 @@ impl ThinkingFilterProxy {
             ));
         }
         let client = build_client_with_ca(ca)?;
-        let max_tokens_cap =
-            parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref())?;
+        let (max_tokens_cap, reasoning_effort) = config()?;
         if let Some(cap) = max_tokens_cap {
             tracing::info!(cap, "thinking filter proxy max_tokens cap enabled");
         }
-        let reasoning_effort =
-            parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())?;
         if let Some(effort) = &reasoning_effort {
-            tracing::info!(
-                effort,
-                "thinking filter proxy reasoning_effort override enabled"
-            );
+            tracing::info!(effort, "thinking filter reasoning_effort override enabled");
         }
         let listener = bind()
             .await
@@ -1763,6 +1780,42 @@ mod tests {
         .expect("handled");
         let captured = captured.await.expect("captured request");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            captured.body.contains("\"reasoning_effort\":\"medium\""),
+            "{}",
+            captured.body
+        );
+    }
+
+    /// Exercise the boot path with both knobs enabled: it must log and thread
+    /// the parsed options into the accept loop, not just the direct handler.
+    #[tokio::test]
+    async fn startup_threads_max_tokens_cap_and_reasoning_effort_into_connections() {
+        let (upstream, captured) =
+            spawn_upstream(UpstreamReply::Json(json!({"content":[]}).to_string())).await;
+        let proxy = ThinkingFilterProxy::start_with_options(
+            &format!("http://{upstream}"),
+            None,
+            || TcpListener::bind("127.0.0.1:0"),
+            || Ok((Some(32768), Some("medium".to_string()))),
+        )
+        .await
+        .expect("proxy start");
+        let body = json!({
+            "model": "m",
+            "max_tokens": 256000,
+            "reasoning_effort": "high",
+            "messages": []
+        })
+        .to_string();
+        let response = exchange(&proxy, &post_request("/anthropic/v1/messages", &body)).await;
+        let captured = captured.await.expect("captured request");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            captured.body.contains("\"max_tokens\":32768"),
+            "{}",
+            captured.body
+        );
         assert!(
             captured.body.contains("\"reasoning_effort\":\"medium\""),
             "{}",
