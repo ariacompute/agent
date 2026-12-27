@@ -1535,6 +1535,20 @@ mod tests {
     }
 
     #[test]
+    fn upstream_url_preserves_a_configured_v1_gateway_base() {
+        let base = dsh_base_url("https://tokenhub.tencentmaas.com/v1");
+        assert_eq!(base, "https://tokenhub.tencentmaas.com/v1");
+        assert_eq!(
+            upstream_url(&base, "/anthropic/v1/messages").expect("dsh messages path"),
+            "https://tokenhub.tencentmaas.com/v1/messages"
+        );
+        assert_eq!(
+            upstream_url(&base, "/v1/messages").expect("direct messages path"),
+            "https://tokenhub.tencentmaas.com/v1/messages"
+        );
+    }
+
+    #[test]
     fn response_head_drops_hop_by_hop_and_opaque_headers() {
         let mut headers = HeaderMap::new();
         headers.insert("connection", HeaderValue::from_static("keep-alive"));

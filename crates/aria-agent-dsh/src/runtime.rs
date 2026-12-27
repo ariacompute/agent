@@ -61,11 +61,14 @@ pub(crate) fn dsh_base_url(base_url: &str) -> String {
     if base.is_empty() {
         return String::new();
     }
-    if base.ends_with("/anthropic/v1") {
+    // Gateways expose Anthropic Messages either under a dedicated
+    // `/anthropic/v1` namespace or directly at the shared `/v1` API base
+    // (`/v1/messages`). Keep whichever base the operator configured instead of
+    // turning an explicit `/v1` into `/anthropic/v1`.
+    if base.ends_with("/v1") {
         return base.to_string();
     }
-    let root = base.strip_suffix("/v1").unwrap_or(base);
-    format!("{root}/anthropic/v1")
+    format!("{base}/anthropic/v1")
 }
 
 /// `session/prompt` payload.
@@ -353,7 +356,8 @@ impl DshConfig {
     /// external dsh binary reads in its allow-listed child environment.
     ///
     /// The shared `GATEWAY_BASE_URL` is the gateway root; dsh needs the
-    /// Anthropic Messages prefix while the native loop uses the OpenAI one.
+    /// Anthropic Messages API base (the configured `/v1` base when present,
+    /// otherwise `/anthropic/v1`) while the native loop uses the OpenAI one.
     pub fn with_gateway_env(mut self, base_url: &str, api_key: &str) -> Self {
         let base_url = dsh_base_url(base_url);
         if !base_url.is_empty() {
@@ -1547,7 +1551,7 @@ mod tests {
     }
 
     #[test]
-    fn dsh_base_url_uses_anthropic_prefix() {
+    fn dsh_base_url_keeps_an_explicit_v1_base_and_uses_anthropic_prefix() {
         assert_eq!(dsh_base_url(""), "");
         assert_eq!(
             dsh_base_url("https://gateway.example"),
@@ -1555,7 +1559,11 @@ mod tests {
         );
         assert_eq!(
             dsh_base_url("https://gateway.example/v1/"),
-            "https://gateway.example/anthropic/v1"
+            "https://gateway.example/v1"
+        );
+        assert_eq!(
+            dsh_base_url("https://tokenhub.tencentmaas.com/v1"),
+            "https://tokenhub.tencentmaas.com/v1"
         );
         assert_eq!(
             dsh_base_url("https://gateway.example/anthropic/v1"),
