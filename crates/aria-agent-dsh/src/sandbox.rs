@@ -24,9 +24,12 @@
 //! handshake fails, the session fails and the container is destroyed. There is no
 //! silent fallback to a host process — that would turn "sandboxed" into a claim.
 
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use agent_core::CoreError;
@@ -593,6 +596,130 @@ fn own_tar(tar: &[u8], uid: u64, gid: u64) -> Result<Vec<u8>, CoreError> {
     rewrite().map_err(|e| CoreError::Config(format!("dsh sandbox archive ownership: {e}")))
 }
 
+/// Upper bound on cached ownership-rewritten archives, so a long-lived control
+/// plane cannot grow without bound.
+const OWNED_TAR_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Two independent SipHash keys give a 128-bit content fingerprint without
+/// adding a hashing dependency to this crate. The keys are fixed per process,
+/// which matches the lifetime of the in-process cache.
+static FINGERPRINT_KEYS: OnceLock<(RandomState, RandomState)> = OnceLock::new();
+
+fn tar_fingerprint(tar: &[u8]) -> (u64, u64) {
+    let (first, second) = FINGERPRINT_KEYS.get_or_init(|| (RandomState::new(), RandomState::new()));
+    let mut first = first.build_hasher();
+    let mut second = second.build_hasher();
+    first.write_u64(1);
+    second.write_u64(2);
+    first.write(tar);
+    second.write(tar);
+    (first.finish(), second.finish())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct OwnedTarKey {
+    uid: u64,
+    gid: u64,
+    len: usize,
+    hash_lo: u64,
+    hash_hi: u64,
+}
+
+impl OwnedTarKey {
+    fn new(tar: &[u8], uid: u64, gid: u64) -> Self {
+        let (hash_lo, hash_hi) = tar_fingerprint(tar);
+        Self {
+            uid,
+            gid,
+            len: tar.len(),
+            hash_lo,
+            hash_hi,
+        }
+    }
+}
+
+#[derive(Default)]
+struct OwnedTarCache {
+    entries: HashMap<OwnedTarKey, Arc<Vec<u8>>>,
+    order: VecDeque<OwnedTarKey>,
+    bytes: usize,
+    capacity: usize,
+}
+
+impl OwnedTarCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            ..Self::default()
+        }
+    }
+
+    fn insert(&mut self, key: OwnedTarKey, value: Arc<Vec<u8>>) {
+        let size = value.len();
+        self.entries.insert(key, value);
+        self.order.push_back(key);
+        self.bytes += size;
+        while self.bytes > self.capacity {
+            let oldest = self.order.pop_front().expect("cache order tracks entries");
+            let evicted = self
+                .entries
+                .remove(&oldest)
+                .expect("cache order tracks entries");
+            self.bytes -= evicted.len();
+        }
+    }
+}
+
+static OWNED_TARS: OnceLock<StdMutex<OwnedTarCache>> = OnceLock::new();
+
+/// Return the ownership-rewritten archive, reusing a cached copy when the
+/// source bytes and target owner are unchanged (v29 N29-2).
+fn owned_tar(tar: &[u8], uid: u64, gid: u64) -> Result<Arc<Vec<u8>>, CoreError> {
+    let key = OwnedTarKey::new(tar, uid, gid);
+    let mut cache = OWNED_TARS
+        .get_or_init(|| StdMutex::new(OwnedTarCache::new(OWNED_TAR_CACHE_BYTES)))
+        .lock()
+        .unwrap();
+    if let Some(cached) = cache.entries.get(&key) {
+        return Ok(Arc::clone(cached));
+    }
+    let owned = Arc::new(own_tar(tar, uid, gid)?);
+    if owned.len() <= cache.capacity {
+        cache.insert(key, Arc::clone(&owned));
+    }
+    Ok(owned)
+}
+
+/// Resolve the harness user's numeric id at most once per session, and only
+/// when an upload actually needs its ownership rewritten (v29 N29-1).
+struct ArchiveOwner<'a> {
+    sandbox: &'a DshSandbox,
+    handle: &'a SandboxHandle,
+    resolved: Option<(u64, u64)>,
+}
+
+impl<'a> ArchiveOwner<'a> {
+    fn new(sandbox: &'a DshSandbox, handle: &'a SandboxHandle) -> Self {
+        Self {
+            sandbox,
+            handle,
+            resolved: None,
+        }
+    }
+
+    async fn own(&mut self, tar: &[u8]) -> Result<Arc<Vec<u8>>, CoreError> {
+        let owner = match self.resolved {
+            Some(owner) => owner,
+            None => {
+                let owner = harness_owner(self.sandbox, self.handle).await?;
+                self.resolved = Some(owner);
+                owner
+            }
+        };
+        owned_tar(tar, owner.0, owner.1)
+    }
+}
+
 async fn prepare(
     cfg: &DshConfig,
     sandbox: &DshSandbox,
@@ -623,30 +750,30 @@ async fn prepare(
             sandbox.root, prepared.exit_code, prepared.stderr
         )));
     }
-    let (uid, gid) = harness_owner(sandbox, handle).await?;
+    let mut owner = ArchiveOwner::new(sandbox, handle);
     // External dsh plugins are pre-installed once by the control plane and
     // uploaded as a tar into this session's own DSH_HOME on the volume.
     if let Some(seed) = &cfg.plugin_seed {
-        let tar = own_tar(seed.tar.as_ref(), uid, gid)?;
+        let tar = owner.own(seed.tar.as_ref()).await?;
         sandbox
             .sandbox
-            .copy_in(handle, &home, tar)
+            .copy_in(handle, &home, tar.as_ref().clone())
             .await
             .map_err(|e| CoreError::Config(format!("dsh sandbox plugin seed: {e}")))?;
     }
     if let Some(ca) = &cfg.ca_cert {
-        let tar = own_tar(&ca_bundle_tar(ca)?, uid, gid)?;
+        let tar = owner.own(&ca_bundle_tar(ca)?).await?;
         sandbox
             .sandbox
-            .copy_in(handle, &sandbox.root, tar)
+            .copy_in(handle, &sandbox.root, tar.as_ref().clone())
             .await
             .map_err(|e| CoreError::Config(format!("dsh sandbox CA bundle: {e}")))?;
     }
     if let Some(tar) = skill_catalog_tar(&cfg.skill_catalog()) {
-        let tar = own_tar(&tar, uid, gid)?;
+        let tar = owner.own(&tar).await?;
         sandbox
             .sandbox
-            .copy_in(handle, &cwd, tar)
+            .copy_in(handle, &cwd, tar.as_ref().clone())
             .await
             .map_err(|e| CoreError::Config(format!("dsh sandbox skill catalog: {e}")))?;
     }
@@ -658,10 +785,10 @@ async fn prepare(
     if cfg.hub_mcp_enabled {
         let script = container_path(&cwd, ".aria/dsh/agenthub_mcp_bridge.py");
         let patch = container_path(&cwd, ".aria/dsh/mcp.patch.yml");
-        let tar = own_tar(&hub_mcp_bridge_tar(&script), uid, gid)?;
+        let tar = owner.own(&hub_mcp_bridge_tar(&script)).await?;
         sandbox
             .sandbox
-            .copy_in(handle, &aria_dir, tar)
+            .copy_in(handle, &aria_dir, tar.as_ref().clone())
             .await
             .map_err(|e| CoreError::Config(format!("dsh sandbox agenthub MCP bridge: {e}")))?;
         args.push("--patch".to_string());
@@ -1424,12 +1551,16 @@ mod tests {
     #[tokio::test]
     async fn an_unresolvable_harness_user_fails_the_session() {
         let temp = tempfile::tempdir().unwrap();
+        let catalog = temp.path().join("skills");
+        std::fs::create_dir_all(catalog.join("ops")).unwrap();
+        std::fs::write(catalog.join("ops/SKILL.md"), b"# ops").unwrap();
         let stub = Arc::new(StubSandbox {
             bad_id: true,
             ..StubSandbox::with_answer()
         });
         let mut cfg = sandbox_cfg(stub.clone(), temp.path());
         cfg.sandbox.as_mut().unwrap().hardening = SandboxHardening::locked_down().with_user("aria");
+        cfg.skills = Some(catalog);
         let err = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
             .await
             .err()
@@ -1439,6 +1570,63 @@ mod tests {
             "{err}"
         );
         assert_eq!(stub.snapshot().destroys, 1);
+    }
+
+    #[tokio::test]
+    async fn a_named_harness_user_without_uploads_does_not_need_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let stub = Arc::new(StubSandbox {
+            bad_id: true,
+            ..StubSandbox::with_answer()
+        });
+        let mut cfg = sandbox_cfg(stub.clone(), temp.path());
+        cfg.sandbox.as_mut().unwrap().hardening = SandboxHardening::locked_down().with_user("aria");
+        cfg.skills = Some(temp.path().join("no-such-catalog"));
+        let runtime = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .expect("a session with no uploads must not resolve the harness user");
+        assert!(stub
+            .snapshot()
+            .execs
+            .iter()
+            .all(|cmd| cmd.first().map(String::as_str) != Some("id")));
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_is_resolved_once_for_multiple_uploads() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog = temp.path().join("skills");
+        std::fs::create_dir_all(catalog.join("ops")).unwrap();
+        std::fs::write(catalog.join("ops/SKILL.md"), b"# ops").unwrap();
+        let stub = Arc::new(StubSandbox::with_answer());
+        let mut cfg = sandbox_cfg(stub.clone(), temp.path());
+        cfg.sandbox.as_mut().unwrap().hardening = SandboxHardening::locked_down().with_user("aria");
+        cfg.skills = Some(catalog);
+        cfg = cfg.with_hub_mcp_resources(vec!["agenticops-demo-mcp-agentmem".into()]);
+        let runtime = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .unwrap();
+        let record = stub.snapshot();
+        assert_eq!(
+            record
+                .execs
+                .iter()
+                .filter(|cmd| *cmd == &["id".to_string(), "-u".to_string()])
+                .count(),
+            1
+        );
+        assert_eq!(
+            record
+                .execs
+                .iter()
+                .filter(|cmd| *cmd == &["id".to_string(), "-g".to_string()])
+                .count(),
+            1
+        );
+        assert_eq!(record.copies.len(), 2);
+        drop(record);
+        runtime.shutdown().await.unwrap();
     }
 
     #[test]
@@ -1452,6 +1640,35 @@ mod tests {
             assert_eq!(entry.header().uid().unwrap(), 41);
             assert_eq!(entry.header().gid().unwrap(), 42);
         }
+    }
+
+    #[test]
+    fn owned_tar_reuses_the_rewritten_archive_for_the_same_owner_and_content() {
+        let tar = hub_mcp_bridge_tar("/aria/session/cwd/.aria/dsh/agenthub_mcp_bridge.py");
+        let first = owned_tar(&tar, 10001, 10002).unwrap();
+        let second = owned_tar(&tar, 10001, 10002).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "same owner and tar must hit cache"
+        );
+        let other_owner = owned_tar(&tar, 10001, 10003).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other_owner));
+        let other_tar = hub_mcp_bridge_tar("/aria/other/.aria/dsh/agenthub_mcp_bridge.py");
+        let other_content = owned_tar(&other_tar, 10001, 10002).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other_content));
+    }
+
+    #[test]
+    fn owned_tar_cache_evicts_the_oldest_entries_when_full() {
+        let mut cache = OwnedTarCache::new(4);
+        let key = |tag: u8| OwnedTarKey::new(&[tag; 3], 10001, 10001);
+        let first = Arc::new(vec![1; 3]);
+        let second = Arc::new(vec![2; 3]);
+        cache.insert(key(1), first);
+        cache.insert(key(2), second);
+        assert!(!cache.entries.contains_key(&key(1)));
+        assert!(cache.entries.contains_key(&key(2)));
+        assert_eq!(cache.bytes, 3);
     }
 
     #[tokio::test]
