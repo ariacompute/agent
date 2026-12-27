@@ -19,6 +19,13 @@
 //! Wiring: dsh's `DEEPSEEK_BASE_URL` is pointed at [`ThinkingFilterProxy::local_base_url`]
 //! (the root, without `/anthropic/v1`) and the proxy forwards to the real
 //! gateway. See `docs/adr/0019-dsh-runtime.md`.
+//!
+//! When `DSH_THINKING_FILTER_MAX_TOKENS` is a positive integer, the proxy also
+//! clamps oversized `max_tokens` in outgoing Anthropic Messages requests. dsh's
+//! bundled adapter sends `max_tokens: 256000` unconditionally, which gateways
+//! with a lower ceiling (e.g. Qwen Flash at 32768) reject with HTTP 400.
+//! `DSH_THINKING_FILTER_REASONING_EFFORT` can similarly override the adapter's
+//! `reasoning_effort` when long high-effort streams get truncated upstream.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -46,6 +53,10 @@ const REDACTED_THINKING: &str = "redacted_thinking";
 pub const FILTER_ENABLE: &str = "enable";
 /// Value that turns the filter off (dsh talks to the gateway directly).
 pub const FILTER_DISABLE: &str = "disable";
+/// Optional positive cap on Anthropic `max_tokens` in forwarded requests.
+pub const MAX_TOKENS_CAP_ENV: &str = "DSH_THINKING_FILTER_MAX_TOKENS";
+/// Optional override for Anthropic `reasoning_effort` in forwarded requests.
+pub const REASONING_EFFORT_ENV: &str = "DSH_THINKING_FILTER_REASONING_EFFORT";
 
 /// Parse `DSH_THINKING_FILTER`: `enable` (default when unset/empty) or
 /// `disable`. Anything else is a configuration error — never a silent default.
@@ -68,6 +79,81 @@ fn is_redacted(block: &Value) -> bool {
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|kind| kind == REDACTED_THINKING)
+}
+
+/// Parse `DSH_THINKING_FILTER_MAX_TOKENS`: unset/empty means no cap, otherwise a
+/// positive integer. A malformed value is a configuration error (fail closed).
+pub fn parse_max_tokens_cap(raw: Option<&str>) -> Result<Option<u64>, CoreError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let cap = value.parse::<u64>().map_err(|_| {
+        CoreError::Config(format!(
+            "unknown {MAX_TOKENS_CAP_ENV} value `{raw}` (expected a positive integer)"
+        ))
+    })?;
+    if cap == 0 {
+        return Err(CoreError::Config(format!(
+            "unknown {MAX_TOKENS_CAP_ENV} value `{raw}` (expected a positive integer)"
+        )));
+    }
+    Ok(Some(cap))
+}
+
+/// Clamp an oversized `max_tokens` to the configured cap. Returns whether the
+/// body was changed. Missing or smaller values are left untouched.
+pub fn clamp_max_tokens(body: &mut Value, cap: Option<u64>) -> bool {
+    let Some(cap) = cap else {
+        return false;
+    };
+    if body
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|value| value > cap)
+    {
+        body["max_tokens"] = json!(cap);
+        return true;
+    }
+    false
+}
+
+/// Parse `DSH_THINKING_FILTER_REASONING_EFFORT`: unset/empty leaves dsh's value
+/// untouched; any other non-empty string overrides it on forwarded requests.
+pub fn parse_reasoning_effort(raw: Option<&str>) -> Result<Option<String>, CoreError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.chars().any(char::is_whitespace) {
+        return Err(CoreError::Config(format!(
+            "unknown {REASONING_EFFORT_ENV} value `{raw}` (expected a single token)"
+        )));
+    }
+    Ok(Some(value.to_string()))
+}
+
+/// Replace `reasoning_effort` when an override is configured and the request
+/// carries one. Returns whether the body was changed.
+pub fn override_reasoning_effort(body: &mut Value, effort: Option<&str>) -> bool {
+    let Some(effort) = effort else {
+        return false;
+    };
+    if body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        body["reasoning_effort"] = json!(effort);
+        return true;
+    }
+    false
 }
 
 fn strip_from_content(content: Option<&mut Value>) -> usize {
@@ -394,6 +480,19 @@ impl ThinkingFilterProxy {
             ));
         }
         let client = build_client_with_ca(ca)?;
+        let max_tokens_cap =
+            parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref())?;
+        if let Some(cap) = max_tokens_cap {
+            tracing::info!(cap, "thinking filter proxy max_tokens cap enabled");
+        }
+        let reasoning_effort =
+            parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())?;
+        if let Some(effort) = &reasoning_effort {
+            tracing::info!(
+                effort,
+                "thinking filter proxy reasoning_effort override enabled"
+            );
+        }
         let listener = bind()
             .await
             .map_err(config_err("cannot bind thinking filter proxy"))?;
@@ -408,6 +507,8 @@ impl ThinkingFilterProxy {
                             stream,
                             client.clone(),
                             upstream_base.clone(),
+                            max_tokens_cap,
+                            reasoning_effort.clone(),
                         ));
                     }
                     Err(e) => {
@@ -690,8 +791,22 @@ where
         .map_err(model_err("proxy SSE write failed"))
 }
 
-async fn serve_connection(mut stream: TcpStream, client: Client, upstream_base: String) {
-    if let Err(e) = handle_connection(&mut stream, &client, &upstream_base).await {
+async fn serve_connection(
+    mut stream: TcpStream,
+    client: Client,
+    upstream_base: String,
+    max_tokens_cap: Option<u64>,
+    reasoning_effort: Option<String>,
+) {
+    if let Err(e) = handle_connection(
+        &mut stream,
+        &client,
+        &upstream_base,
+        max_tokens_cap,
+        reasoning_effort.as_deref(),
+    )
+    .await
+    {
         tracing::debug!(error = %e, "thinking filter proxy request failed");
         let body = format!("thinking filter proxy: {e}");
         let head = format!(
@@ -707,6 +822,8 @@ async fn handle_connection<S>(
     stream: &mut S,
     client: &Client,
     upstream_base: &str,
+    max_tokens_cap: Option<u64>,
+    reasoning_effort: Option<&str>,
 ) -> Result<(), CoreError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -742,7 +859,9 @@ where
             let mut value: Value =
                 serde_json::from_slice(&body).map_err(model_err("invalid proxy request JSON"))?;
             removed_request = strip_redacted_from_messages_json(&mut value);
-            if removed_request > 0 {
+            let clamped = clamp_max_tokens(&mut value, max_tokens_cap);
+            let overridden = override_reasoning_effort(&mut value, reasoning_effort);
+            if removed_request > 0 || clamped || overridden {
                 body = serde_json::to_vec(&value)
                     .map_err(model_err("cannot serialize proxy request"))?;
             }
@@ -847,6 +966,67 @@ mod tests {
             assert!(err.to_string().contains("enable|disable"), "{err}");
             assert!(err.to_string().contains(raw), "{err}");
         }
+    }
+
+    #[test]
+    fn max_tokens_cap_parses_positive_integers_and_rejects_garbage() {
+        assert_eq!(parse_max_tokens_cap(None).expect("unset"), None);
+        assert_eq!(parse_max_tokens_cap(Some("  ")).expect("blank"), None);
+        assert_eq!(
+            parse_max_tokens_cap(Some("32768")).expect("cap"),
+            Some(32768)
+        );
+        for raw in ["0", "-1", "3.5", "abc", "18446744073709551616"] {
+            assert!(parse_max_tokens_cap(Some(raw)).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn max_tokens_cap_only_lowers_oversized_values() {
+        let mut body = json!({"model": "m", "max_tokens": 256000});
+        assert!(clamp_max_tokens(&mut body, Some(32768)));
+        assert_eq!(body["max_tokens"], 32768);
+        assert!(!clamp_max_tokens(&mut body, Some(32768)));
+
+        let mut small = json!({"max_tokens": 1024});
+        assert!(!clamp_max_tokens(&mut small, Some(32768)));
+        assert_eq!(small["max_tokens"], 1024);
+
+        let mut missing = json!({"model": "m"});
+        assert!(!clamp_max_tokens(&mut missing, Some(32768)));
+        assert!(missing.get("max_tokens").is_none());
+
+        let mut uncapped = json!({"max_tokens": 256000});
+        assert!(!clamp_max_tokens(&mut uncapped, None));
+        assert_eq!(uncapped["max_tokens"], 256000);
+    }
+
+    #[test]
+    fn reasoning_effort_parses_single_tokens_and_rejects_garbage() {
+        assert_eq!(parse_reasoning_effort(None).expect("unset"), None);
+        assert_eq!(parse_reasoning_effort(Some("  ")).expect("blank"), None);
+        assert_eq!(
+            parse_reasoning_effort(Some(" medium ")).expect("effort"),
+            Some("medium".to_string())
+        );
+        assert!(parse_reasoning_effort(Some("high effort")).is_err());
+    }
+
+    #[test]
+    fn reasoning_effort_override_only_replaces_existing_values() {
+        let mut body = json!({"model": "m", "reasoning_effort": "high"});
+        assert!(override_reasoning_effort(&mut body, Some("medium")));
+        assert_eq!(body["reasoning_effort"], "medium");
+        assert!(override_reasoning_effort(&mut body, Some("low")));
+        assert_eq!(body["reasoning_effort"], "low");
+
+        let mut missing = json!({"model": "m"});
+        assert!(!override_reasoning_effort(&mut missing, Some("medium")));
+        assert!(missing.get("reasoning_effort").is_none());
+
+        let mut uncapped = json!({"reasoning_effort": "high"});
+        assert!(!override_reasoning_effort(&mut uncapped, None));
+        assert_eq!(uncapped["reasoning_effort"], "high");
     }
 
     #[test]
@@ -1256,12 +1436,29 @@ mod tests {
     /// Drive `handle_connection` over an in-memory socket pair: no ports, no
     /// timing, and the request is closed after the fixed payload.
     async fn run_connection(request: &[u8], upstream: SocketAddr) -> Result<String, CoreError> {
+        run_connection_with_cap(request, upstream, None).await
+    }
+
+    async fn run_connection_with_cap(
+        request: &[u8],
+        upstream: SocketAddr,
+        cap: Option<u64>,
+    ) -> Result<String, CoreError> {
+        run_connection_with_options(request, upstream, cap, None).await
+    }
+
+    async fn run_connection_with_options(
+        request: &[u8],
+        upstream: SocketAddr,
+        cap: Option<u64>,
+        effort: Option<&str>,
+    ) -> Result<String, CoreError> {
         let (mut client, mut server) = tokio::io::duplex(512 * 1024);
         client.write_all(request).await.expect("write request");
         client.shutdown().await.expect("shutdown");
         let base = dsh_base_url(&format!("http://{upstream}"));
         let http = build_client_with_ca(None).expect("client");
-        handle_connection(&mut server, &http, &base).await?;
+        handle_connection(&mut server, &http, &base, cap, effort).await?;
         drop(server);
         let mut response = String::new();
         client.read_to_string(&mut response).await.expect("read");
@@ -1530,6 +1727,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_clamps_an_oversized_max_tokens() {
+        let (upstream, captured) =
+            spawn_upstream(UpstreamReply::Json(json!({"content":[]}).to_string())).await;
+        let body = json!({"model": "m", "max_tokens": 256000, "messages": []}).to_string();
+        let response = run_connection_with_cap(
+            post_request("/anthropic/v1/messages", &body).as_bytes(),
+            upstream,
+            Some(32768),
+        )
+        .await
+        .expect("handled");
+        let captured = captured.await.expect("captured request");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            captured.body.contains("\"max_tokens\":32768"),
+            "{}",
+            captured.body
+        );
+        assert!(!captured.body.contains("256000"), "{}", captured.body);
+    }
+
+    #[tokio::test]
+    async fn proxy_overrides_reasoning_effort() {
+        let (upstream, captured) =
+            spawn_upstream(UpstreamReply::Json(json!({"content":[]}).to_string())).await;
+        let body = json!({"model": "m", "reasoning_effort": "high", "messages": []}).to_string();
+        let response = run_connection_with_options(
+            post_request("/anthropic/v1/messages", &body).as_bytes(),
+            upstream,
+            None,
+            Some("medium"),
+        )
+        .await
+        .expect("handled");
+        let captured = captured.await.expect("captured request");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            captured.body.contains("\"reasoning_effort\":\"medium\""),
+            "{}",
+            captured.body
+        );
+    }
+
+    #[tokio::test]
     async fn proxy_rejects_an_oversized_body_declaration() {
         let upstream = idle_upstream().await;
         let request = format!(
@@ -1611,7 +1852,10 @@ mod tests {
         let base = dsh_base_url(&format!("http://{upstream}"));
         let http = build_client_with_ca(None).expect("client");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move { handle_connection(&mut server, &http, &base).await });
+        let task =
+            tokio::spawn(
+                async move { handle_connection(&mut server, &http, &base, None, None).await },
+            );
         client
             .write_all(
                 b"POST /anthropic/v1/messages HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n",
