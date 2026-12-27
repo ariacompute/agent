@@ -559,10 +559,7 @@ impl ThinkingFilterProxy {
             tracing::info!(effort, "thinking filter reasoning_effort override enabled");
         }
         if stream_retries > 0 {
-            tracing::info!(
-                retries = stream_retries,
-                "thinking filter proxy stream retry enabled"
-            );
+            #[rustfmt::skip] tracing::info!(retries = stream_retries, "thinking filter proxy stream retry enabled");
         }
         let listener = bind()
             .await
@@ -1065,20 +1062,12 @@ where
                 match collect_sse(current).await {
                     Ok((sse_body, removed, true)) => {
                         write_response(stream, status, &response_headers, &sse_body).await?;
-                        tracing::debug!(
-                            removed_request,
-                            removed,
-                            attempts,
-                            "thinking filter proxy buffered a complete stream"
-                        );
+                        #[rustfmt::skip] tracing::debug!(removed_request, removed, attempts, "thinking filter proxy buffered a complete stream");
                         return Ok(());
                     }
                     Ok((sse_body, removed, false)) => {
                         if attempts < stream_retries {
-                            tracing::warn!(
-                                attempts,
-                                "thinking filter proxy upstream stream ended without message_stop; retrying"
-                            );
+                            #[rustfmt::skip] tracing::warn!(attempts, "thinking filter proxy upstream stream ended without message_stop; retrying");
                             attempts += 1;
                             current =
                                 build_upstream_request(client, &method, &url, &headers, &body)?
@@ -1088,21 +1077,12 @@ where
                             continue;
                         }
                         write_response(stream, status, &response_headers, &sse_body).await?;
-                        tracing::debug!(
-                            removed_request,
-                            removed,
-                            attempts,
-                            "thinking filter proxy gave up on truncated stream"
-                        );
+                        #[rustfmt::skip] tracing::debug!(removed_request, removed, attempts, "thinking filter proxy gave up on truncated stream");
                         return Ok(());
                     }
                     Err(e) => {
                         if attempts < stream_retries {
-                            tracing::warn!(
-                                attempts,
-                                error = %e,
-                                "thinking filter proxy upstream stream failed; retrying"
-                            );
+                            #[rustfmt::skip] tracing::warn!(attempts, error = %e, "thinking filter proxy upstream stream failed; retrying");
                             attempts += 1;
                             current =
                                 build_upstream_request(client, &method, &url, &headers, &body)?
@@ -1592,6 +1572,7 @@ mod tests {
         keep_alive: String,
     }
 
+    #[derive(Clone)]
     enum UpstreamReply {
         Json(String),
         Sse(Vec<u8>),
@@ -1654,74 +1635,75 @@ mod tests {
                 connection: header("connection"),
                 keep_alive: header("keep-alive"),
             });
-            match reply {
-                UpstreamReply::Json(body) => {
-                    write_http(&mut stream, "application/json", None, body.as_bytes()).await;
-                }
-                UpstreamReply::EncodedJson(body) => {
-                    write_http(
-                        &mut stream,
-                        "application/json",
-                        Some(("Content-Encoding", "gzip")),
-                        body.as_bytes(),
-                    )
-                    .await;
-                }
-                UpstreamReply::Plain(body) => {
-                    write_http(&mut stream, "text/plain", None, body.as_bytes()).await;
-                }
-                UpstreamReply::Sse(body) => {
-                    write_http(&mut stream, "text/event-stream", None, &body).await;
-                }
-                UpstreamReply::TruncatedSse => {
-                    // Declare more bytes than are sent, then close: the proxy's
-                    // body stream fails with an incomplete-message error.
-                    let _ = stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\n",
-                        )
-                        .await;
-                    let _ = stream
-                        .write_all(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
-                        .await;
-                }
-                UpstreamReply::IncompleteSse => {
-                    write_http(
-                        &mut stream,
-                        "text/event-stream",
-                        None,
-                        b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
-                    )
-                    .await;
-                }
-                UpstreamReply::Sequence(replies) => {
-                    let mut current = stream;
-                    for (idx, reply) in replies.into_iter().enumerate() {
-                        if idx > 0 {
-                            let (mut next, _) = listener.accept().await.expect("accept");
-                            let _ = read_http_request(&mut next).await;
-                            current = next;
-                        }
-                        match reply {
-                            UpstreamReply::Sse(body) => {
-                                write_http(&mut current, "text/event-stream", None, &body).await;
-                            }
-                            UpstreamReply::IncompleteSse => {
-                                write_http(
-                                    &mut current,
-                                    "text/event-stream",
-                                    None,
-                                    b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
-                                )
-                                .await;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
+            let _ = serve_upstream_reply(&listener, stream, reply).await;
         });
         (addr, rx)
+    }
+
+    /// Write one reply, or a scripted sequence of replies across retry
+    /// connections. Exhaustive so a new variant cannot silently become a no-op
+    /// inside a sequence.
+    async fn serve_upstream_reply(
+        listener: &TokioListener,
+        mut stream: TcpStream,
+        reply: UpstreamReply,
+    ) -> TcpStream {
+        match reply {
+            UpstreamReply::Json(body) => {
+                write_http(&mut stream, "application/json", None, body.as_bytes()).await;
+            }
+            UpstreamReply::EncodedJson(body) => {
+                write_http(
+                    &mut stream,
+                    "application/json",
+                    Some(("Content-Encoding", "gzip")),
+                    body.as_bytes(),
+                )
+                .await;
+            }
+            UpstreamReply::Plain(body) => {
+                write_http(&mut stream, "text/plain", None, body.as_bytes()).await;
+            }
+            UpstreamReply::Sse(body) => {
+                write_http(&mut stream, "text/event-stream", None, &body).await;
+            }
+            UpstreamReply::TruncatedSse => {
+                // Declare more bytes than are sent, then close: the proxy's
+                // body stream fails with an incomplete-message error.
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream
+                    .write_all(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
+                    .await;
+            }
+            UpstreamReply::IncompleteSse => {
+                write_http(
+                    &mut stream,
+                    "text/event-stream",
+                    None,
+                    b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+                )
+                .await;
+            }
+            UpstreamReply::Sequence(replies) => {
+                for (idx, reply) in replies.into_iter().enumerate() {
+                    if idx > 0 {
+                        let (mut next, _) = listener.accept().await.expect("accept");
+                        let _ = read_http_request(&mut next).await;
+                        stream = next;
+                    }
+                    stream = Box::pin(serve_upstream_reply(listener, stream, reply)).await;
+                }
+            }
+        }
+        stream
+    }
+
+    async fn bind_ephemeral() -> io::Result<TokioListener> {
+        TokioListener::bind("127.0.0.1:0").await
     }
 
     async fn start_proxy(upstream: SocketAddr) -> ThinkingFilterProxy {
@@ -2195,7 +2177,7 @@ mod tests {
         let err = ThinkingFilterProxy::start_with_options(
             "http://127.0.0.1:1",
             None,
-            || TcpListener::bind("127.0.0.1:0"),
+            bind_ephemeral,
             || parse_rewrite_options_from_env_with(env_map(&[(MAX_TOKENS_CAP_ENV, "0")])),
         )
         .await
@@ -2212,7 +2194,7 @@ mod tests {
         let proxy = ThinkingFilterProxy::start_with_options(
             &format!("http://{upstream}"),
             None,
-            || TcpListener::bind("127.0.0.1:0"),
+            bind_ephemeral,
             || Ok((Some(32768), Some("medium".to_string()), 2)),
         )
         .await
@@ -2263,6 +2245,110 @@ mod tests {
                 .expect("handled");
         assert!(with_retry.starts_with("HTTP/1.1 200"), "{with_retry}");
         assert!(with_retry.contains("message_stop"), "{with_retry}");
+    }
+
+    #[tokio::test]
+    async fn proxy_retries_an_upstream_sse_read_error_and_succeeds() {
+        let complete = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec();
+        let body = json!({"model": "m", "stream": true, "messages": []}).to_string();
+        let request = post_request("/anthropic/v1/messages", &body);
+
+        let (upstream, _) = spawn_upstream(UpstreamReply::Sequence(vec![
+            UpstreamReply::TruncatedSse,
+            UpstreamReply::Sse(complete),
+        ]))
+        .await;
+        let response = run_connection_with_options(request.as_bytes(), upstream, None, None, 1)
+            .await
+            .expect("handled");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("message_stop"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn proxy_gives_up_on_a_truncated_stream_after_retries() {
+        let body = json!({"model": "m", "stream": true, "messages": []}).to_string();
+        let request = post_request("/anthropic/v1/messages", &body);
+
+        let (upstream, _) = spawn_upstream(UpstreamReply::Sequence(vec![
+            UpstreamReply::IncompleteSse,
+            UpstreamReply::IncompleteSse,
+        ]))
+        .await;
+        let response = run_connection_with_options(request.as_bytes(), upstream, None, None, 1)
+            .await
+            .expect("handled");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(!response.contains("message_stop"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn proxy_gives_up_when_an_sse_read_error_exhausts_retries() {
+        let body = json!({"model": "m", "stream": true, "messages": []}).to_string();
+        let request = post_request("/anthropic/v1/messages", &body);
+
+        let (upstream, _) = spawn_upstream(UpstreamReply::Sequence(vec![
+            UpstreamReply::TruncatedSse,
+            UpstreamReply::TruncatedSse,
+        ]))
+        .await;
+        let err = run_connection_with_options(request.as_bytes(), upstream, None, None, 1)
+            .await
+            .expect_err("read error must propagate after retries");
+        assert!(
+            err.to_string().contains("upstream SSE read failed"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_an_oversized_sse_frame_when_buffering() {
+        let oversized = UpstreamReply::Sse(vec![b'x'; MAX_SSE_FRAME_BYTES + 1]);
+        let body = json!({"model": "m", "stream": true, "messages": []}).to_string();
+        let request = post_request("/anthropic/v1/messages", &body);
+
+        let (upstream, _) =
+            spawn_upstream(UpstreamReply::Sequence(vec![oversized.clone(), oversized])).await;
+        let err = run_connection_with_options(request.as_bytes(), upstream, None, None, 1)
+            .await
+            .expect_err("oversized frame must fail");
+        assert!(
+            err.to_string().contains("upstream SSE frame too large"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_a_trailing_non_utf8_sse_frame_when_buffering() {
+        let bad_tail = UpstreamReply::Sse(
+            b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n\xff".to_vec(),
+        );
+        let body = json!({"model": "m", "stream": true, "messages": []}).to_string();
+        let request = post_request("/anthropic/v1/messages", &body);
+
+        let (upstream, _) =
+            spawn_upstream(UpstreamReply::Sequence(vec![bad_tail.clone(), bad_tail])).await;
+        let err = run_connection_with_options(request.as_bytes(), upstream, None, None, 1)
+            .await
+            .expect_err("non-UTF-8 trailing frame must fail");
+        assert!(
+            err.to_string().contains("upstream SSE frame is not UTF-8"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_buffers_a_trailing_sse_frame_without_terminator() {
+        let stop_without_terminator = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}".to_vec();
+        let body = json!({"model": "m", "stream": true, "messages": []}).to_string();
+        let request = post_request("/anthropic/v1/messages", &body);
+
+        let (upstream, _) = spawn_upstream(UpstreamReply::Sse(stop_without_terminator)).await;
+        let response = run_connection_with_options(request.as_bytes(), upstream, None, None, 1)
+            .await
+            .expect("handled");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("message_stop"), "{response}");
     }
 
     #[tokio::test]
