@@ -120,9 +120,18 @@ pub fn parse_max_tokens_cap(raw: Option<&str>) -> Result<Option<u64>, CoreError>
 /// the proxy is never constructed, so parsing only there let invalid values
 /// slip past boot (v30 N30-2).
 pub fn parse_rewrite_options_from_env() -> Result<(Option<u64>, Option<String>, usize), CoreError> {
-    let cap = parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref())?;
-    let effort = parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())?;
-    let retries = parse_stream_retries(std::env::var(STREAM_RETRIES_ENV).ok().as_deref())?;
+    parse_rewrite_options_from_env_with(|key| std::env::var(key).ok())
+}
+
+/// [`parse_rewrite_options_from_env`] with the environment lookup injected, so
+/// the env-level contract (valid values and fail-closed errors) is testable
+/// without mutating process-wide env vars (v31 N31-3).
+pub fn parse_rewrite_options_from_env_with(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(Option<u64>, Option<String>, usize), CoreError> {
+    let cap = parse_max_tokens_cap(get(MAX_TOKENS_CAP_ENV).as_deref())?;
+    let effort = parse_reasoning_effort(get(REASONING_EFFORT_ENV).as_deref())?;
+    let retries = parse_stream_retries(get(STREAM_RETRIES_ENV).as_deref())?;
     Ok((cap, effort, retries))
 }
 
@@ -605,6 +614,16 @@ fn is_hop_by_hop(name: &str) -> bool {
     .any(|hop| name.eq_ignore_ascii_case(hop))
 }
 
+/// Only Anthropic Messages requests carry the `max_tokens` / `reasoning_effort`
+/// fields and `redacted_thinking` content blocks the filter rewrites. Match the
+/// exact Messages path (query string excluded) so other endpoints mapped into
+/// the Anthropic namespace — e.g. `/v1/messages/count_tokens` — pass through
+/// untouched.
+fn is_messages_target(target: &str) -> bool {
+    let path = target.split('?').next().unwrap_or(target);
+    matches!(path, "/v1/messages" | "/anthropic/v1/messages")
+}
+
 /// Map an inbound path to the upstream URL without duplicating `/v1`.
 fn upstream_url(base: &str, target: &str) -> Result<String, CoreError> {
     let suffix = target
@@ -994,7 +1013,7 @@ where
     let mut body = read_body(stream, body, content_length).await?;
 
     let mut removed_request = 0;
-    if !body.is_empty() {
+    if is_messages_target(&target) && !body.is_empty() {
         let content_type = header_value(&headers, CONTENT_TYPE.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
@@ -1176,24 +1195,41 @@ mod tests {
         }
     }
 
+    fn env_map<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_string())
+        }
+    }
+
     #[test]
-    fn rewrite_options_from_env_match_the_two_parsers() {
-        let (cap, effort, retries) = parse_rewrite_options_from_env().expect("env options");
+    fn rewrite_options_from_env_parses_values_and_rejects_garbage() {
         assert_eq!(
-            cap,
-            parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref()).expect("cap")
+            parse_rewrite_options_from_env_with(env_map(&[])).expect("empty"),
+            (None, None, 0)
         );
         assert_eq!(
-            effort.as_deref(),
-            parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())
-                .expect("effort")
-                .as_deref()
+            parse_rewrite_options_from_env_with(env_map(&[
+                (MAX_TOKENS_CAP_ENV, " 32768 "),
+                (REASONING_EFFORT_ENV, " medium "),
+                (STREAM_RETRIES_ENV, " 3 "),
+            ]))
+            .expect("valid"),
+            (Some(32768), Some("medium".to_string()), 3)
         );
-        assert_eq!(
-            retries,
-            parse_stream_retries(std::env::var(STREAM_RETRIES_ENV).ok().as_deref())
-                .expect("retries")
-        );
+        for (key, value) in [
+            (MAX_TOKENS_CAP_ENV, "0"),
+            (MAX_TOKENS_CAP_ENV, "abc"),
+            (REASONING_EFFORT_ENV, "high effort"),
+            (STREAM_RETRIES_ENV, "6"),
+            (STREAM_RETRIES_ENV, "abc"),
+        ] {
+            let err = parse_rewrite_options_from_env_with(env_map(&[(key, value)]))
+                .expect_err(&format!("{key}={value} must fail"));
+            assert!(err.to_string().contains(key), "{err}");
+        }
     }
 
     #[test]
@@ -1477,6 +1513,30 @@ mod tests {
         assert_eq!(split_sse_frame(b"a\r\n\r\nb\n\n"), Some((b"a".to_vec(), 5)));
         assert_eq!(split_sse_frame(b"a\n\nb\r\n\r\n"), Some((b"a".to_vec(), 3)));
         assert_eq!(split_sse_frame(b"a\nb"), None);
+    }
+
+    #[test]
+    fn messages_target_matches_only_anthropic_messages_paths() {
+        for target in [
+            "/v1/messages",
+            "/anthropic/v1/messages",
+            "/v1/messages?stream=true",
+            "/anthropic/v1/messages?beta=true",
+        ] {
+            assert!(is_messages_target(target), "{target}");
+        }
+        for target in [
+            "/v1/messages/count_tokens",
+            "/anthropic/v1/messages/count_tokens",
+            "/v1/messages/batches",
+            "/v1/models",
+            "/anthropic/v1",
+            "/v1",
+            "/",
+            "/v1/messages/",
+        ] {
+            assert!(!is_messages_target(target), "{target}");
+        }
     }
 
     #[test]
@@ -2066,6 +2126,81 @@ mod tests {
             "{}",
             captured.body
         );
+    }
+
+    /// Non-Messages endpoints mapped into the Anthropic namespace (v31 N31-1)
+    /// must not receive `max_tokens` / `reasoning_effort` or have their
+    /// `redacted_thinking` blocks stripped.
+    #[tokio::test]
+    async fn proxy_does_not_rewrite_non_messages_requests() {
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "redacted_thinking", "data": "sealed"}
+            ]}]
+        })
+        .to_string();
+        for target in [
+            "/v1/messages/count_tokens",
+            "/anthropic/v1/messages/count_tokens",
+            "/v1/models",
+        ] {
+            let (upstream, captured) =
+                spawn_upstream(UpstreamReply::Json(json!({"content":[]}).to_string())).await;
+            let response = run_connection_with_options(
+                post_request(target, &body).as_bytes(),
+                upstream,
+                Some(32768),
+                Some("medium"),
+                0,
+            )
+            .await
+            .expect("handled");
+            let captured = captured.await.expect("captured request");
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(captured.body, body, "unexpected rewrite on {target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_rewrites_messages_requests_with_query_strings() {
+        let (upstream, captured) =
+            spawn_upstream(UpstreamReply::Json(json!({"content":[]}).to_string())).await;
+        let body = json!({"model": "m", "messages": []}).to_string();
+        let response = run_connection_with_options(
+            post_request("/v1/messages?stream=true", &body).as_bytes(),
+            upstream,
+            Some(32768),
+            Some("medium"),
+            0,
+        )
+        .await
+        .expect("handled");
+        let captured = captured.await.expect("captured request");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            captured.body.contains("\"max_tokens\":32768"),
+            "{}",
+            captured.body
+        );
+        assert!(
+            captured.body.contains("\"reasoning_effort\":\"medium\""),
+            "{}",
+            captured.body
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_propagates_invalid_env_options() {
+        let err = ThinkingFilterProxy::start_with_options(
+            "http://127.0.0.1:1",
+            None,
+            || TcpListener::bind("127.0.0.1:0"),
+            || parse_rewrite_options_from_env_with(env_map(&[(MAX_TOKENS_CAP_ENV, "0")])),
+        )
+        .await
+        .expect_err("invalid env options must fail boot");
+        assert!(err.to_string().contains(MAX_TOKENS_CAP_ENV), "{err}");
     }
 
     /// Exercise the boot path with both knobs enabled: it must log and thread

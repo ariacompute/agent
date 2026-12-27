@@ -295,8 +295,9 @@ kept as an explicit `native` fallback (ADR-0019).
      `DSH_THINKING_FILTER_REASONING_EFFORT` (single-token override), the proxy
      replaces `max_tokens` when it is missing, non-numeric or above the cap and
      sets `reasoning_effort` (inserting it when absent) on forwarded Anthropic
-     Messages requests. `DSH_THINKING_FILTER_STREAM_RETRIES` (`0..=5`, default
-     `0`) buffers upstream SSE responses and retries streams that fail or end
+     Messages requests (`/v1/messages`, `/anthropic/v1/messages`) only.
+     `DSH_THINKING_FILTER_STREAM_RETRIES` (`0..=5`, default `0`) buffers
+     upstream SSE responses and retries streams that fail or end
      without `message_stop` before dsh sees them. All three knobs are parsed at
      boot regardless of filter mode or `GATEWAY_BASE_URL` (malformed values fail
      boot), and are ignored with a warning when the proxy does not start. On a dsh upgrade only

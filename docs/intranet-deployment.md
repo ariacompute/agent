@@ -255,7 +255,9 @@ the upstream gateway connection.
 An intranet gateway often enforces a lower per-model `max_tokens` ceiling than
 dsh's `deepseek-official` adapter, which sends `256000` unconditionally, and
 long high-effort reasoning streams can be truncated upstream. Two optional knobs
-rewrite Anthropic Messages requests in the thinking filter before forwarding:
+rewrite Anthropic Messages requests (`/v1/messages`, `/anthropic/v1/messages`)
+in the thinking filter before forwarding; other endpoints such as
+`/v1/messages/count_tokens` pass through untouched:
 
 ```dotenv
 DSH_THINKING_FILTER_MAX_TOKENS=32768

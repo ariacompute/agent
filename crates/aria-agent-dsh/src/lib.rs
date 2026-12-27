@@ -61,9 +61,11 @@ pub use sandbox::{
     DEFAULT_ROOT,
 };
 pub use thinking_proxy::{
-    parse_filter_mode, parse_rewrite_options_from_env, strip_redacted_from_messages_json,
-    strip_redacted_from_response_json, validate_ca_bundle, SseRedactedFilter, ThinkingFilterProxy,
-    FILTER_DISABLE, FILTER_ENABLE,
+    clamp_max_tokens, override_reasoning_effort, parse_filter_mode, parse_max_tokens_cap,
+    parse_reasoning_effort, parse_rewrite_options_from_env, parse_rewrite_options_from_env_with,
+    parse_stream_retries, strip_redacted_from_messages_json, strip_redacted_from_response_json,
+    validate_ca_bundle, SseRedactedFilter, ThinkingFilterProxy, FILTER_DISABLE, FILTER_ENABLE,
+    MAX_TOKENS_CAP_ENV, REASONING_EFFORT_ENV, STREAM_RETRIES_ENV,
 };
 pub use transport::{RpcTransport, StdioTransport, DEFAULT_MAX_FRAME_BYTES};
 

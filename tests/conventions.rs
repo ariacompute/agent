@@ -1064,11 +1064,13 @@ fn a_container_host_alias_in_the_template_is_mapped_by_compose() {
     );
 }
 
-/// The shipped template's `DSH_IDLE_TTL_SEC` must agree with the code default
-/// and both README tables (v30 N30-1): a template with 120 against a 900-second
-/// default silently made every `cp .env.example .env` deployment reap idle
-/// runtimes 7.5x more aggressively, while `every_deployment_env_var_is_documented`
-/// only checks names, never values.
+/// The shipped templates' `DSH_IDLE_TTL_SEC` must agree with the code default
+/// and both README tables (v30 N30-1), including `docker-compose.yml` (v31
+/// N31-2): a template with 120 against a 900-second default silently made every
+/// `cp .env.example .env` deployment reap idle runtimes 7.5x more aggressively,
+/// while `every_deployment_env_var_is_documented` only checks names, never
+/// values. A bare `docker compose up` has no `.env` to fall back on, so its
+/// `${DSH_IDLE_TTL_SEC:-...}` fallback is part of the same contract.
 #[test]
 fn template_idle_ttl_matches_the_code_default() {
     let main = read("crates/aria-agent-cloud/src/main.rs");
@@ -1087,11 +1089,78 @@ fn template_idle_ttl_matches_the_code_default() {
             .any(|line| line == assignment),
         ".env.example must assign `{assignment}` to match the code default"
     );
+    let compose_row = format!("DSH_IDLE_TTL_SEC: ${{DSH_IDLE_TTL_SEC:-{default}}}");
+    assert!(
+        compose_service(&read("docker-compose.yml"), "cloud")
+            .lines()
+            .map(str::trim)
+            .any(|line| line == compose_row),
+        "docker-compose.yml cloud service must default `{compose_row}` to match the code default"
+    );
     for readme in ["README.md", "README_cn.md"] {
         let row = format!("`DSH_IDLE_TTL_SEC` | `{default}` |");
         assert!(
             read(readme).contains(&row),
             "{readme} must document `{row}` to match the code default"
+        );
+    }
+}
+
+/// Every `${NAME:-value}` fallback in `docker-compose.yml` must agree with the
+/// matching `NAME=value` assignment in `.env.example`, so a bare
+/// `docker compose up` and a `cp .env.example .env` deployment cannot silently
+/// diverge (v31 N31-2). The two exceptions are intentional container-networking
+/// overrides documented in compose: the filter binds loopback on a random port
+/// inside the container while advertising the host-reachable address in `.env`.
+#[test]
+fn compose_fallbacks_match_the_env_template() {
+    let env = read(".env.example");
+    let env_values: Vec<(&str, &str)> = env
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    let compose = read("docker-compose.yml");
+    let intentional_overrides = ["DSH_THINKING_FILTER_BIND", "DSH_THINKING_FILTER_URL"];
+    let mut checked = 0;
+    let mut rest = compose.as_str();
+    while let Some(at) = rest.find("${") {
+        let after = &rest[at + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        rest = &after[end..];
+        let Some((name, fallback)) = after[..end].split_once(":-") else {
+            continue;
+        };
+        let Some((_, env_value)) = env_values.iter().find(|(key, _)| *key == name).copied() else {
+            continue;
+        };
+        if intentional_overrides.contains(&name) {
+            continue;
+        }
+        checked += 1;
+        assert_eq!(
+            fallback, env_value,
+            "docker-compose.yml defaults `{name}` to `{fallback}` while \
+             .env.example assigns `{env_value}`; align the two templates \
+             (or document the exception in this guard)"
+        );
+    }
+    assert!(
+        checked > 20,
+        "only {checked} compose fallbacks were compared; the reader is broken"
+    );
+    for name in [
+        "DSH_IDLE_TTL_SEC",
+        "DSH_SANDBOX",
+        "AGENT_EGRESS_ENFORCEMENT",
+        "AGENT_ALLOW_UNENFORCED_EGRESS",
+    ] {
+        assert!(
+            compose.contains(&format!("${{{name}:-")),
+            "compose no longer defaults `{name}`; update this guard's sentinel list"
         );
     }
 }
@@ -1447,6 +1516,7 @@ fn is_non_route_reference(path: &str) -> bool {
         || head.ends_with('/') // prefix shorthands: `/v1/agents/`
         || head == "/v1/chat/completions" // external model gateway
         || head == "/v1/messages" // external model gateway
+        || head.starts_with("/v1/messages/") // external model gateway endpoints (e.g. count_tokens)
         || head == "/v1/sessions" // ADR-0009: superseded OpenAI Beta contract
         || head.starts_with("/v1/sessions/")
         || head == "/v1/publisher/status" // Sonatype Central Portal external API
