@@ -27,8 +27,11 @@
 //! lower ceiling (e.g. Qwen Flash at 32768) reject with HTTP 400.
 //! `DSH_THINKING_FILTER_REASONING_EFFORT` similarly sets `reasoning_effort` on
 //! forwarded requests (inserting it when absent) when long high-effort streams
-//! get truncated upstream. Both knobs are parsed at boot independently of
-//! whether the proxy starts, so invalid values fail at boot in every mode.
+//! get truncated upstream. `DSH_THINKING_FILTER_STREAM_RETRIES` buffers SSE
+//! responses and retries upstream streams that fail or end without
+//! `message_stop` before dsh sees them. All knobs are parsed at boot
+//! independently of whether the proxy starts, so invalid values fail at boot
+//! in every mode.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -60,6 +63,9 @@ pub const FILTER_DISABLE: &str = "disable";
 pub const MAX_TOKENS_CAP_ENV: &str = "DSH_THINKING_FILTER_MAX_TOKENS";
 /// Optional override for Anthropic `reasoning_effort` in forwarded requests.
 pub const REASONING_EFFORT_ENV: &str = "DSH_THINKING_FILTER_REASONING_EFFORT";
+/// Optional number of retries for upstream SSE streams that end without `message_stop`.
+pub const STREAM_RETRIES_ENV: &str = "DSH_THINKING_FILTER_STREAM_RETRIES";
+const MAX_STREAM_RETRIES: usize = 5;
 
 /// Parse `DSH_THINKING_FILTER`: `enable` (default when unset/empty) or
 /// `disable`. Anything else is a configuration error — never a silent default.
@@ -113,10 +119,11 @@ pub fn parse_max_tokens_cap(raw: Option<&str>) -> Result<Option<u64>, CoreError>
 /// the proxy: with `DSH_THINKING_FILTER=disable` or an empty `GATEWAY_BASE_URL`
 /// the proxy is never constructed, so parsing only there let invalid values
 /// slip past boot (v30 N30-2).
-pub fn parse_rewrite_options_from_env() -> Result<(Option<u64>, Option<String>), CoreError> {
+pub fn parse_rewrite_options_from_env() -> Result<(Option<u64>, Option<String>, usize), CoreError> {
     let cap = parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref())?;
     let effort = parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())?;
-    Ok((cap, effort))
+    let retries = parse_stream_retries(std::env::var(STREAM_RETRIES_ENV).ok().as_deref())?;
+    Ok((cap, effort, retries))
 }
 
 /// Install `cap` on `max_tokens` when the field is missing, not a number, or
@@ -169,6 +176,29 @@ pub fn override_reasoning_effort(body: &mut Value, effort: Option<&str>) -> bool
     }
     body["reasoning_effort"] = json!(effort);
     true
+}
+
+/// Parse `DSH_THINKING_FILTER_STREAM_RETRIES`: 0 (default) disables buffering;
+/// 1..=5 retries an upstream SSE stream that fails or ends before `message_stop`.
+pub fn parse_stream_retries(raw: Option<&str>) -> Result<usize, CoreError> {
+    let Some(raw) = raw else {
+        return Ok(0);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(0);
+    }
+    let count = value.parse::<usize>().map_err(|_| {
+        CoreError::Config(format!(
+            "unknown {STREAM_RETRIES_ENV} value `{raw}` (expected an integer 0..={MAX_STREAM_RETRIES})"
+        ))
+    })?;
+    if count > MAX_STREAM_RETRIES {
+        return Err(CoreError::Config(format!(
+            "unknown {STREAM_RETRIES_ENV} value `{raw}` (expected an integer 0..={MAX_STREAM_RETRIES})"
+        )));
+    }
+    Ok(count)
 }
 
 fn strip_from_content(content: Option<&mut Value>) -> usize {
@@ -503,7 +533,7 @@ impl ThinkingFilterProxy {
         L: ProxyListener,
         B: FnOnce() -> F,
         F: std::future::Future<Output = io::Result<L>>,
-        C: FnOnce() -> Result<(Option<u64>, Option<String>), CoreError>,
+        C: FnOnce() -> Result<(Option<u64>, Option<String>, usize), CoreError>,
     {
         let upstream_base = dsh_base_url(upstream_root);
         if upstream_base.is_empty() {
@@ -512,12 +542,18 @@ impl ThinkingFilterProxy {
             ));
         }
         let client = build_client_with_ca(ca)?;
-        let (max_tokens_cap, reasoning_effort) = config()?;
+        let (max_tokens_cap, reasoning_effort, stream_retries) = config()?;
         if let Some(cap) = max_tokens_cap {
             tracing::info!(cap, "thinking filter proxy max_tokens cap enabled");
         }
         if let Some(effort) = &reasoning_effort {
             tracing::info!(effort, "thinking filter reasoning_effort override enabled");
+        }
+        if stream_retries > 0 {
+            tracing::info!(
+                retries = stream_retries,
+                "thinking filter proxy stream retry enabled"
+            );
         }
         let listener = bind()
             .await
@@ -535,6 +571,7 @@ impl ThinkingFilterProxy {
                             upstream_base.clone(),
                             max_tokens_cap,
                             reasoning_effort.clone(),
+                            stream_retries,
                         ));
                     }
                     Err(e) => {
@@ -803,6 +840,55 @@ where
     tracing::debug!(removed = filter.removed_count(), "thinking proxy SSE done");
 }
 
+/// Buffer a filtered SSE response so a truncated upstream stream can be retried
+/// before any bytes reach dsh. `complete` is true only when `message_stop` was
+/// seen.
+async fn collect_sse(response: reqwest::Response) -> Result<(Vec<u8>, usize, bool), CoreError> {
+    fn append_frame(
+        out: &mut Vec<u8>,
+        filter: &mut SseRedactedFilter,
+        frame: &str,
+        complete: &mut bool,
+    ) {
+        if let Some(kept) = filter.filter_frame(frame) {
+            if let Some((prefix, payload)) = parse_sse_frame(&kept) {
+                if prefix.iter().any(|line| line == "event: message_stop")
+                    || payload.get("type").and_then(Value::as_str) == Some("message_stop")
+                {
+                    *complete = true;
+                }
+            }
+            out.extend_from_slice(kept.as_bytes());
+            out.extend_from_slice(b"\n\n");
+        }
+    }
+
+    let mut filter = SseRedactedFilter::new();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
+    let mut complete = false;
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(model_err("upstream SSE read failed"))?;
+        buffer.extend_from_slice(&chunk);
+        while let Some((frame_bytes, consumed)) = split_sse_frame(&buffer) {
+            buffer.drain(..consumed);
+            let frame = String::from_utf8(frame_bytes)
+                .map_err(model_err("upstream SSE frame is not UTF-8"))?;
+            append_frame(&mut out, &mut filter, &frame, &mut complete);
+        }
+        if buffer.len() > MAX_SSE_FRAME_BYTES {
+            return Err(CoreError::Model("upstream SSE frame too large".into()));
+        }
+    }
+    if !buffer.is_empty() {
+        let frame =
+            String::from_utf8(buffer).map_err(model_err("upstream SSE frame is not UTF-8"))?;
+        append_frame(&mut out, &mut filter, frame.trim_end(), &mut complete);
+    }
+    Ok((out, filter.removed_count(), complete))
+}
+
 /// Write one filtered frame followed by the SSE frame terminator.
 async fn write_frame<S>(stream: &mut S, frame: &str) -> Result<(), CoreError>
 where
@@ -823,6 +909,7 @@ async fn serve_connection(
     upstream_base: String,
     max_tokens_cap: Option<u64>,
     reasoning_effort: Option<String>,
+    stream_retries: usize,
 ) {
     if let Err(e) = handle_connection(
         &mut stream,
@@ -830,6 +917,7 @@ async fn serve_connection(
         &upstream_base,
         max_tokens_cap,
         reasoning_effort.as_deref(),
+        stream_retries,
     )
     .await
     {
@@ -844,12 +932,41 @@ async fn serve_connection(
     }
 }
 
+fn build_upstream_request(
+    client: &Client,
+    method: &Method,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<reqwest::RequestBuilder, CoreError> {
+    let mut request = client.request(method.clone(), url);
+    for (name, value) in headers {
+        // `accept-encoding` is dropped: a compressed response could not be
+        // inspected, which would silently leak the block (fail open).
+        if is_hop_by_hop(name)
+            || name.eq_ignore_ascii_case(CONTENT_LENGTH.as_str())
+            || name.eq_ignore_ascii_case(ACCEPT_ENCODING.as_str())
+        {
+            continue;
+        }
+        let name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(model_err("invalid proxy header"))?;
+        let value =
+            HeaderValue::from_str(value).map_err(model_err("invalid proxy header value"))?;
+        request = request.header(name, value);
+    }
+    Ok(request
+        .header(ACCEPT_ENCODING, "identity")
+        .body(body.to_vec()))
+}
+
 async fn handle_connection<S>(
     stream: &mut S,
     client: &Client,
     upstream_base: &str,
     max_tokens_cap: Option<u64>,
     reasoning_effort: Option<&str>,
+    stream_retries: usize,
 ) -> Result<(), CoreError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -898,25 +1015,7 @@ where
     let url = upstream_url(upstream_base, &target)?;
     let method =
         Method::from_bytes(method.as_bytes()).map_err(model_err("invalid proxy request method"))?;
-    let mut request = client.request(method, &url);
-    for (name, value) in &headers {
-        // `accept-encoding` is dropped: a compressed response could not be
-        // inspected, which would silently leak the block (fail open).
-        if is_hop_by_hop(name)
-            || name.eq_ignore_ascii_case(CONTENT_LENGTH.as_str())
-            || name.eq_ignore_ascii_case(ACCEPT_ENCODING.as_str())
-        {
-            continue;
-        }
-        let name =
-            HeaderName::from_bytes(name.as_bytes()).map_err(model_err("invalid proxy header"))?;
-        let value =
-            HeaderValue::from_str(value).map_err(model_err("invalid proxy header value"))?;
-        request = request.header(name, value);
-    }
-    let response = request
-        .header(ACCEPT_ENCODING, "identity")
-        .body(body)
+    let response = build_upstream_request(client, &method, &url, &headers, &body)?
         .send()
         .await
         .map_err(model_err("upstream request failed"))?;
@@ -940,6 +1039,64 @@ where
         .to_ascii_lowercase();
 
     if content_type.contains("text/event-stream") {
+        if stream_retries > 0 && status.is_success() {
+            let mut attempts = 0;
+            let mut current = response;
+            loop {
+                match collect_sse(current).await {
+                    Ok((sse_body, removed, true)) => {
+                        write_response(stream, status, &response_headers, &sse_body).await?;
+                        tracing::debug!(
+                            removed_request,
+                            removed,
+                            attempts,
+                            "thinking filter proxy buffered a complete stream"
+                        );
+                        return Ok(());
+                    }
+                    Ok((sse_body, removed, false)) => {
+                        if attempts < stream_retries {
+                            tracing::warn!(
+                                attempts,
+                                "thinking filter proxy upstream stream ended without message_stop; retrying"
+                            );
+                            attempts += 1;
+                            current =
+                                build_upstream_request(client, &method, &url, &headers, &body)?
+                                    .send()
+                                    .await
+                                    .map_err(model_err("upstream request failed"))?;
+                            continue;
+                        }
+                        write_response(stream, status, &response_headers, &sse_body).await?;
+                        tracing::debug!(
+                            removed_request,
+                            removed,
+                            attempts,
+                            "thinking filter proxy gave up on truncated stream"
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        if attempts < stream_retries {
+                            tracing::warn!(
+                                attempts,
+                                error = %e,
+                                "thinking filter proxy upstream stream failed; retrying"
+                            );
+                            attempts += 1;
+                            current =
+                                build_upstream_request(client, &method, &url, &headers, &body)?
+                                    .send()
+                                    .await
+                                    .map_err(model_err("upstream request failed"))?;
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
         write_head(stream, status, &response_headers, None).await?;
         pipe_sse(stream, response).await;
         tracing::debug!(removed_request, "thinking filter proxy streamed a response");
@@ -1009,8 +1166,19 @@ mod tests {
     }
 
     #[test]
+    fn stream_retries_parses_bounded_counts_and_rejects_garbage() {
+        assert_eq!(parse_stream_retries(None).expect("unset"), 0);
+        assert_eq!(parse_stream_retries(Some("")).expect("blank"), 0);
+        assert_eq!(parse_stream_retries(Some(" 3 ")).expect("three"), 3);
+        assert_eq!(parse_stream_retries(Some("5")).expect("max"), 5);
+        for raw in ["-1", "6", "1.5", "abc", "18446744073709551616"] {
+            assert!(parse_stream_retries(Some(raw)).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
     fn rewrite_options_from_env_match_the_two_parsers() {
-        let (cap, effort) = parse_rewrite_options_from_env().expect("env options");
+        let (cap, effort, retries) = parse_rewrite_options_from_env().expect("env options");
         assert_eq!(
             cap,
             parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref()).expect("cap")
@@ -1020,6 +1188,11 @@ mod tests {
             parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())
                 .expect("effort")
                 .as_deref()
+        );
+        assert_eq!(
+            retries,
+            parse_stream_retries(std::env::var(STREAM_RETRIES_ENV).ok().as_deref())
+                .expect("retries")
         );
     }
 
@@ -1365,6 +1538,8 @@ mod tests {
         EncodedJson(String),
         Plain(String),
         TruncatedSse,
+        IncompleteSse,
+        Sequence(Vec<UpstreamReply>),
     }
 
     async fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
@@ -1450,6 +1625,40 @@ mod tests {
                         .write_all(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
                         .await;
                 }
+                UpstreamReply::IncompleteSse => {
+                    write_http(
+                        &mut stream,
+                        "text/event-stream",
+                        None,
+                        b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+                    )
+                    .await;
+                }
+                UpstreamReply::Sequence(replies) => {
+                    let mut current = stream;
+                    for (idx, reply) in replies.into_iter().enumerate() {
+                        if idx > 0 {
+                            let (mut next, _) = listener.accept().await.expect("accept");
+                            let _ = read_http_request(&mut next).await;
+                            current = next;
+                        }
+                        match reply {
+                            UpstreamReply::Sse(body) => {
+                                write_http(&mut current, "text/event-stream", None, &body).await;
+                            }
+                            UpstreamReply::IncompleteSse => {
+                                write_http(
+                                    &mut current,
+                                    "text/event-stream",
+                                    None,
+                                    b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+                                )
+                                .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         });
         (addr, rx)
@@ -1503,7 +1712,7 @@ mod tests {
         upstream: SocketAddr,
         cap: Option<u64>,
     ) -> Result<String, CoreError> {
-        run_connection_with_options(request, upstream, cap, None).await
+        run_connection_with_options(request, upstream, cap, None, 0).await
     }
 
     async fn run_connection_with_options(
@@ -1511,13 +1720,14 @@ mod tests {
         upstream: SocketAddr,
         cap: Option<u64>,
         effort: Option<&str>,
+        retries: usize,
     ) -> Result<String, CoreError> {
         let (mut client, mut server) = tokio::io::duplex(512 * 1024);
         client.write_all(request).await.expect("write request");
         client.shutdown().await.expect("shutdown");
         let base = dsh_base_url(&format!("http://{upstream}"));
         let http = build_client_with_ca(None).expect("client");
-        handle_connection(&mut server, &http, &base, cap, effort).await?;
+        handle_connection(&mut server, &http, &base, cap, effort, retries).await?;
         drop(server);
         let mut response = String::new();
         client.read_to_string(&mut response).await.expect("read");
@@ -1817,6 +2027,7 @@ mod tests {
             upstream,
             None,
             Some("medium"),
+            0,
         )
         .await
         .expect("handled");
@@ -1839,6 +2050,7 @@ mod tests {
             upstream,
             Some(32768),
             Some("medium"),
+            0,
         )
         .await
         .expect("handled");
@@ -1866,7 +2078,7 @@ mod tests {
             &format!("http://{upstream}"),
             None,
             || TcpListener::bind("127.0.0.1:0"),
-            || Ok((Some(32768), Some("medium".to_string()))),
+            || Ok((Some(32768), Some("medium".to_string()), 2)),
         )
         .await
         .expect("proxy start");
@@ -1890,6 +2102,32 @@ mod tests {
             "{}",
             captured.body
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_retries_a_truncated_sse_stream_when_enabled() {
+        let complete = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec();
+        let body = json!({"model": "m", "stream": true, "messages": []}).to_string();
+        let request = post_request("/anthropic/v1/messages", &body);
+
+        let (upstream_no_retry, _) = spawn_upstream(UpstreamReply::IncompleteSse).await;
+        let without_retry =
+            run_connection_with_options(request.as_bytes(), upstream_no_retry, None, None, 0)
+                .await
+                .expect("handled");
+        assert!(!without_retry.contains("message_stop"), "{without_retry}");
+
+        let (upstream_retry, _) = spawn_upstream(UpstreamReply::Sequence(vec![
+            UpstreamReply::IncompleteSse,
+            UpstreamReply::Sse(complete),
+        ]))
+        .await;
+        let with_retry =
+            run_connection_with_options(request.as_bytes(), upstream_retry, None, None, 1)
+                .await
+                .expect("handled");
+        assert!(with_retry.starts_with("HTTP/1.1 200"), "{with_retry}");
+        assert!(with_retry.contains("message_stop"), "{with_retry}");
     }
 
     #[tokio::test]
@@ -1974,10 +2212,9 @@ mod tests {
         let base = dsh_base_url(&format!("http://{upstream}"));
         let http = build_client_with_ca(None).expect("client");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let task =
-            tokio::spawn(
-                async move { handle_connection(&mut server, &http, &base, None, None).await },
-            );
+        let task = tokio::spawn(async move {
+            handle_connection(&mut server, &http, &base, None, None, 0).await
+        });
         client
             .write_all(
                 b"POST /anthropic/v1/messages HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n",

@@ -1104,6 +1104,7 @@ fn thinking_filter_rewrite_knobs_are_documented_in_operator_guides() {
     for knob in [
         "DSH_THINKING_FILTER_MAX_TOKENS",
         "DSH_THINKING_FILTER_REASONING_EFFORT",
+        "DSH_THINKING_FILTER_STREAM_RETRIES",
     ] {
         for doc in ["AGENTS.md", "docs/intranet-deployment.md"] {
             assert!(

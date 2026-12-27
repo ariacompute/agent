@@ -260,6 +260,7 @@ rewrite Anthropic Messages requests in the thinking filter before forwarding:
 ```dotenv
 DSH_THINKING_FILTER_MAX_TOKENS=32768
 DSH_THINKING_FILTER_REASONING_EFFORT=medium
+DSH_THINKING_FILTER_STREAM_RETRIES=3
 ```
 
 * `DSH_THINKING_FILTER_MAX_TOKENS`: a positive integer cap. When set, any
@@ -267,8 +268,11 @@ DSH_THINKING_FILTER_REASONING_EFFORT=medium
   the cap; smaller numbers are left untouched.
 * `DSH_THINKING_FILTER_REASONING_EFFORT`: a single token with no whitespace.
   When set, `reasoning_effort` is inserted if absent and replaced otherwise.
+* `DSH_THINKING_FILTER_STREAM_RETRIES`: an integer in `0..=5` (default `0`).
+  When non-zero, SSE responses are buffered until `message_stop` and retried on
+  upstream failure or premature EOF so dsh never sees a truncated turn.
 
-Both knobs are parsed at boot independently of `DSH_THINKING_FILTER` and
+All three knobs are parsed at boot independently of `DSH_THINKING_FILTER` and
 `GATEWAY_BASE_URL`, so a malformed value fails boot in every mode. With
 `DSH_THINKING_FILTER=disable` or an empty `GATEWAY_BASE_URL` the proxy is not
 started, so the knobs cannot take effect and boot logs a warning that they are

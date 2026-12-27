@@ -509,10 +509,11 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         // `GATEWAY_BASE_URL` no proxy is constructed, yet a malformed value
         // must still fail boot and a configured-but-inert knob must be logged
         // (v30 N30-2).
-        let (rewrite_max_tokens_cap, rewrite_reasoning_effort) =
+        let (rewrite_max_tokens_cap, rewrite_reasoning_effort, rewrite_stream_retries) =
             aria_agent_dsh::parse_rewrite_options_from_env().map_err(|e| e.to_string())?;
-        let rewrite_configured =
-            rewrite_max_tokens_cap.is_some() || rewrite_reasoning_effort.is_some();
+        let rewrite_configured = rewrite_max_tokens_cap.is_some()
+            || rewrite_reasoning_effort.is_some()
+            || rewrite_stream_retries > 0;
         let proxy_active = thinking_filter
             && gateway_base
                 .as_deref()
@@ -521,6 +522,7 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!(
                 ?rewrite_max_tokens_cap,
                 ?rewrite_reasoning_effort,
+                rewrite_stream_retries,
                 "thinking filter rewrite knobs are ignored (filter disabled or GATEWAY_BASE_URL empty)"
             );
         }
