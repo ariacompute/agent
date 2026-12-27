@@ -1064,6 +1064,56 @@ fn a_container_host_alias_in_the_template_is_mapped_by_compose() {
     );
 }
 
+/// The shipped template's `DSH_IDLE_TTL_SEC` must agree with the code default
+/// and both README tables (v30 N30-1): a template with 120 against a 900-second
+/// default silently made every `cp .env.example .env` deployment reap idle
+/// runtimes 7.5x more aggressively, while `every_deployment_env_var_is_documented`
+/// only checks names, never values.
+#[test]
+fn template_idle_ttl_matches_the_code_default() {
+    let main = read("crates/aria-agent-cloud/src/main.rs");
+    let default = main
+        .lines()
+        .find_map(|line| {
+            let call = line.split_once("env_u64(\"DSH_IDLE_TTL_SEC\", ")?.1;
+            call.split_once(')').map(|(value, _)| value.trim())
+        })
+        .expect("main.rs has no env_u64(\"DSH_IDLE_TTL_SEC\", ...) default");
+    let assignment = format!("DSH_IDLE_TTL_SEC={default}");
+    assert!(
+        read(".env.example")
+            .lines()
+            .map(str::trim)
+            .any(|line| line == assignment),
+        ".env.example must assign `{assignment}` to match the code default"
+    );
+    for readme in ["README.md", "README_cn.md"] {
+        let row = format!("`DSH_IDLE_TTL_SEC` | `{default}` |");
+        assert!(
+            read(readme).contains(&row),
+            "{readme} must document `{row}` to match the code default"
+        );
+    }
+}
+
+/// The thinking-filter request-rewrite knobs are operator-facing contract, so
+/// they belong in `AGENTS.md` and the intranet guide too, not only in the
+/// template and README tables (v30 N30-4).
+#[test]
+fn thinking_filter_rewrite_knobs_are_documented_in_operator_guides() {
+    for knob in [
+        "DSH_THINKING_FILTER_MAX_TOKENS",
+        "DSH_THINKING_FILTER_REASONING_EFFORT",
+    ] {
+        for doc in ["AGENTS.md", "docs/intranet-deployment.md"] {
+            assert!(
+                read(doc).contains(knob),
+                "`{knob}` is missing from {doc}; document the thinking-filter rewrite contract there"
+            );
+        }
+    }
+}
+
 /// Both shipped templates must give the same default egress posture: copying
 /// `.env.example` and running `docker compose up` cannot land on different
 /// enforcement modes (v23 N23-3).

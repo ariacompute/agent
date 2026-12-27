@@ -290,8 +290,15 @@ kept as an explicit `native` fallback (ADR-0019).
      set in `.env`) dsh reaches the gateway through the loopback
      `ThinkingFilterProxy`, which strips Anthropic `redacted_thinking` blocks in
      both directions (the bundled adapter cannot replay them) while keeping
-     `thinking`; loopback is forced into the child's `NO_PROXY`. On a dsh upgrade
-     only `aria-agent-dsh/src/event_map.rs` should need changes. See ADR-0019.
+     `thinking`; loopback is forced into the child's `NO_PROXY`. With
+     `DSH_THINKING_FILTER_MAX_TOKENS` (positive integer cap) and
+     `DSH_THINKING_FILTER_REASONING_EFFORT` (single-token override), the proxy
+     replaces `max_tokens` when it is missing, non-numeric or above the cap and
+     sets `reasoning_effort` (inserting it when absent) on forwarded Anthropic
+     Messages requests. Both knobs are parsed at boot regardless of filter mode
+     or `GATEWAY_BASE_URL` (malformed values fail boot), and are ignored with a
+     warning when the proxy does not start. On a dsh upgrade only
+     `aria-agent-dsh/src/event_map.rs` should need changes. See ADR-0019.
 
      17. **Recursive self-improvement is on by default, but only the paid step is
      opt-in, and nothing publishes implicitly.** `aria-agent-rsi` turns the session

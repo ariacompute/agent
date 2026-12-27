@@ -504,6 +504,26 @@ async fn cmd_serve(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         // gateway, for a dsh build whose adapter handles it.
         let thinking_filter =
             parse_filter_mode(std::env::var("DSH_THINKING_FILTER").ok().as_deref())?;
+        // Parse the request-rewrite knobs at boot in every mode, not only when
+        // the proxy starts: with `DSH_THINKING_FILTER=disable` or an empty
+        // `GATEWAY_BASE_URL` no proxy is constructed, yet a malformed value
+        // must still fail boot and a configured-but-inert knob must be logged
+        // (v30 N30-2).
+        let (rewrite_max_tokens_cap, rewrite_reasoning_effort) =
+            aria_agent_dsh::parse_rewrite_options_from_env().map_err(|e| e.to_string())?;
+        let rewrite_configured =
+            rewrite_max_tokens_cap.is_some() || rewrite_reasoning_effort.is_some();
+        let proxy_active = thinking_filter
+            && gateway_base
+                .as_deref()
+                .is_some_and(|base| !base.trim().is_empty());
+        if rewrite_configured && !proxy_active {
+            tracing::warn!(
+                ?rewrite_max_tokens_cap,
+                ?rewrite_reasoning_effort,
+                "thinking filter rewrite knobs are ignored (filter disabled or GATEWAY_BASE_URL empty)"
+            );
+        }
         // Intranet diagnostic: with the filter disabled, a sandboxed dsh dials the
         // gateway itself on the governed network, so the env bootstrap policy
         // must allow that host. A tenant row can still allow it, so this warns

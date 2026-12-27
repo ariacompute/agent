@@ -250,6 +250,31 @@ DSH_THINKING_FILTER_URL=http://172.17.0.1:8787
 The filter URL itself is plain HTTP on the control plane; the CA only secures
 the upstream gateway connection.
 
+## 3a. Gateway request-rewrite knobs (`max_tokens` / `reasoning_effort`)
+
+An intranet gateway often enforces a lower per-model `max_tokens` ceiling than
+dsh's `deepseek-official` adapter, which sends `256000` unconditionally, and
+long high-effort reasoning streams can be truncated upstream. Two optional knobs
+rewrite Anthropic Messages requests in the thinking filter before forwarding:
+
+```dotenv
+DSH_THINKING_FILTER_MAX_TOKENS=32768
+DSH_THINKING_FILTER_REASONING_EFFORT=medium
+```
+
+* `DSH_THINKING_FILTER_MAX_TOKENS`: a positive integer cap. When set, any
+  `max_tokens` that is missing, not a number or above the cap is replaced with
+  the cap; smaller numbers are left untouched.
+* `DSH_THINKING_FILTER_REASONING_EFFORT`: a single token with no whitespace.
+  When set, `reasoning_effort` is inserted if absent and replaced otherwise.
+
+Both knobs are parsed at boot independently of `DSH_THINKING_FILTER` and
+`GATEWAY_BASE_URL`, so a malformed value fails boot in every mode. With
+`DSH_THINKING_FILTER=disable` or an empty `GATEWAY_BASE_URL` the proxy is not
+started, so the knobs cannot take effect and boot logs a warning that they are
+ignored. When the proxy starts, it logs at startup once per active knob and at
+debug level whenever a request body is rewritten.
+
 ## 3b. External dsh plugins (ADR-0030)
 
 External plugins are installed **once** into a golden `profiles/sdk` seed and
@@ -374,6 +399,7 @@ DSH_HOME=/tmp/dsh-home DSH_CA_CERT=/etc/aria/ca.pem "$DSH_BIN" --profile sdk
 | `No matching distribution found` during `DSH_OFFLINE=1` | `vendor/dsh-wheels` empty, wrong arch, or wrong `--python-version` (the image is Python 3.11) | rerun `wheels` with both platform tags and `--python-version 3.11`, rebuild |
 | `image ... is still missing after load` | `images.tar` from another host/repo | re-run `collect`, keep the tags identical |
 | Sandbox cannot reach the thinking filter | filter bound to loopback | set `DSH_THINKING_FILTER_BIND` and a reachable `DSH_THINKING_FILTER_URL` |
+| Request-rewrite knobs have no effect | `DSH_THINKING_FILTER=disable` or empty `GATEWAY_BASE_URL` (proxy never starts) | check the boot warning; enable the filter and set `GATEWAY_BASE_URL` |
 | Model call refused / connection reset | egress allowlist missing the gateway (filter disabled) | add the host to `AGENT_EGRESS_ALLOW` or the tenant policy |
 
 ## 7. Known limits

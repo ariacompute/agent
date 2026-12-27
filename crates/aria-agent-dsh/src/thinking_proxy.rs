@@ -20,12 +20,15 @@
 //! (the root, without `/anthropic/v1`) and the proxy forwards to the real
 //! gateway. See `docs/adr/0019-dsh-runtime.md`.
 //!
-//! When `DSH_THINKING_FILTER_MAX_TOKENS` is a positive integer, the proxy also
-//! clamps oversized `max_tokens` in outgoing Anthropic Messages requests. dsh's
-//! bundled adapter sends `max_tokens: 256000` unconditionally, which gateways
-//! with a lower ceiling (e.g. Qwen Flash at 32768) reject with HTTP 400.
-//! `DSH_THINKING_FILTER_REASONING_EFFORT` can similarly override the adapter's
-//! `reasoning_effort` when long high-effort streams get truncated upstream.
+//! When `DSH_THINKING_FILTER_MAX_TOKENS` is a positive integer, the proxy
+//! installs that cap on `max_tokens` in outgoing Anthropic Messages requests
+//! whenever the field is missing, not a number, or above the cap. dsh's bundled
+//! adapter sends `max_tokens: 256000` unconditionally, which gateways with a
+//! lower ceiling (e.g. Qwen Flash at 32768) reject with HTTP 400.
+//! `DSH_THINKING_FILTER_REASONING_EFFORT` similarly sets `reasoning_effort` on
+//! forwarded requests (inserting it when absent) when long high-effort streams
+//! get truncated upstream. Both knobs are parsed at boot independently of
+//! whether the proxy starts, so invalid values fail at boot in every mode.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -104,25 +107,41 @@ pub fn parse_max_tokens_cap(raw: Option<&str>) -> Result<Option<u64>, CoreError>
     Ok(Some(cap))
 }
 
-/// Clamp an oversized `max_tokens` to the configured cap. Returns whether the
-/// body was changed. Missing or smaller values are left untouched.
+/// Parse both request-rewrite knobs from the process environment.
+///
+/// The cloud service calls this at boot **before** deciding whether to start
+/// the proxy: with `DSH_THINKING_FILTER=disable` or an empty `GATEWAY_BASE_URL`
+/// the proxy is never constructed, so parsing only there let invalid values
+/// slip past boot (v30 N30-2).
+pub fn parse_rewrite_options_from_env() -> Result<(Option<u64>, Option<String>), CoreError> {
+    let cap = parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref())?;
+    let effort = parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())?;
+    Ok((cap, effort))
+}
+
+/// Install `cap` on `max_tokens` when the field is missing, not a number, or
+/// above the cap. Returns whether the body was changed; smaller numbers are
+/// left untouched.
 pub fn clamp_max_tokens(body: &mut Value, cap: Option<u64>) -> bool {
     let Some(cap) = cap else {
         return false;
     };
-    if body
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .is_some_and(|value| value > cap)
-    {
-        body["max_tokens"] = json!(cap);
-        return true;
+    let oversized = match body.get("max_tokens").and_then(Value::as_number) {
+        Some(num) => num
+            .as_u64()
+            .map(|value| value > cap)
+            .unwrap_or_else(|| num.as_f64().is_some_and(|value| value > cap as f64)),
+        None => true,
+    };
+    if !oversized {
+        return false;
     }
-    false
+    body["max_tokens"] = json!(cap);
+    true
 }
 
 /// Parse `DSH_THINKING_FILTER_REASONING_EFFORT`: unset/empty leaves dsh's value
-/// untouched; any other non-empty string overrides it on forwarded requests.
+/// untouched; any other non-empty string is set on forwarded requests.
 pub fn parse_reasoning_effort(raw: Option<&str>) -> Result<Option<String>, CoreError> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -139,21 +158,17 @@ pub fn parse_reasoning_effort(raw: Option<&str>) -> Result<Option<String>, CoreE
     Ok(Some(value.to_string()))
 }
 
-/// Replace `reasoning_effort` when an override is configured and the request
-/// carries one. Returns whether the body was changed.
+/// Set `reasoning_effort` to the configured override, inserting the field when
+/// the request does not carry one. Returns whether the body was changed.
 pub fn override_reasoning_effort(body: &mut Value, effort: Option<&str>) -> bool {
     let Some(effort) = effort else {
         return false;
     };
-    if body
-        .get("reasoning_effort")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        body["reasoning_effort"] = json!(effort);
-        return true;
+    if body.get("reasoning_effort").and_then(Value::as_str) == Some(effort) {
+        return false;
     }
-    false
+    body["reasoning_effort"] = json!(effort);
+    true
 }
 
 fn strip_from_content(content: Option<&mut Value>) -> usize {
@@ -473,13 +488,7 @@ impl ThinkingFilterProxy {
         B: FnOnce() -> F,
         F: std::future::Future<Output = io::Result<L>>,
     {
-        Self::start_with_options(upstream_root, ca, bind, || {
-            Ok((
-                parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref())?,
-                parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())?,
-            ))
-        })
-        .await
+        Self::start_with_options(upstream_root, ca, bind, parse_rewrite_options_from_env).await
     }
 
     /// [`Self::start_with`] with the env reads injected as a closure, so tests
@@ -878,6 +887,7 @@ where
             removed_request = strip_redacted_from_messages_json(&mut value);
             let clamped = clamp_max_tokens(&mut value, max_tokens_cap);
             let overridden = override_reasoning_effort(&mut value, reasoning_effort);
+            tracing::debug!(clamped, overridden, "proxy request rewrite");
             if removed_request > 0 || clamped || overridden {
                 body = serde_json::to_vec(&value)
                     .map_err(model_err("cannot serialize proxy request"))?;
@@ -999,7 +1009,22 @@ mod tests {
     }
 
     #[test]
-    fn max_tokens_cap_only_lowers_oversized_values() {
+    fn rewrite_options_from_env_match_the_two_parsers() {
+        let (cap, effort) = parse_rewrite_options_from_env().expect("env options");
+        assert_eq!(
+            cap,
+            parse_max_tokens_cap(std::env::var(MAX_TOKENS_CAP_ENV).ok().as_deref()).expect("cap")
+        );
+        assert_eq!(
+            effort.as_deref(),
+            parse_reasoning_effort(std::env::var(REASONING_EFFORT_ENV).ok().as_deref())
+                .expect("effort")
+                .as_deref()
+        );
+    }
+
+    #[test]
+    fn max_tokens_cap_installs_missing_or_oversized_values() {
         let mut body = json!({"model": "m", "max_tokens": 256000});
         assert!(clamp_max_tokens(&mut body, Some(32768)));
         assert_eq!(body["max_tokens"], 32768);
@@ -1010,8 +1035,20 @@ mod tests {
         assert_eq!(small["max_tokens"], 1024);
 
         let mut missing = json!({"model": "m"});
-        assert!(!clamp_max_tokens(&mut missing, Some(32768)));
-        assert!(missing.get("max_tokens").is_none());
+        assert!(clamp_max_tokens(&mut missing, Some(32768)));
+        assert_eq!(missing["max_tokens"], 32768);
+
+        let mut float_oversized = json!({"max_tokens": 256000.0});
+        assert!(clamp_max_tokens(&mut float_oversized, Some(32768)));
+        assert_eq!(float_oversized["max_tokens"], 32768);
+
+        let mut float_small = json!({"max_tokens": 512.0});
+        assert!(!clamp_max_tokens(&mut float_small, Some(32768)));
+        assert_eq!(float_small["max_tokens"], 512.0);
+
+        let mut non_numeric = json!({"max_tokens": "256000"});
+        assert!(clamp_max_tokens(&mut non_numeric, Some(32768)));
+        assert_eq!(non_numeric["max_tokens"], 32768);
 
         let mut uncapped = json!({"max_tokens": 256000});
         assert!(!clamp_max_tokens(&mut uncapped, None));
@@ -1030,16 +1067,21 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_effort_override_only_replaces_existing_values() {
+    fn reasoning_effort_override_sets_or_replaces_the_field() {
         let mut body = json!({"model": "m", "reasoning_effort": "high"});
         assert!(override_reasoning_effort(&mut body, Some("medium")));
         assert_eq!(body["reasoning_effort"], "medium");
         assert!(override_reasoning_effort(&mut body, Some("low")));
         assert_eq!(body["reasoning_effort"], "low");
+        assert!(!override_reasoning_effort(&mut body, Some("low")));
 
         let mut missing = json!({"model": "m"});
-        assert!(!override_reasoning_effort(&mut missing, Some("medium")));
-        assert!(missing.get("reasoning_effort").is_none());
+        assert!(override_reasoning_effort(&mut missing, Some("medium")));
+        assert_eq!(missing["reasoning_effort"], "medium");
+
+        let mut non_string = json!({"reasoning_effort": 3});
+        assert!(override_reasoning_effort(&mut non_string, Some("medium")));
+        assert_eq!(non_string["reasoning_effort"], "medium");
 
         let mut uncapped = json!({"reasoning_effort": "high"});
         assert!(!override_reasoning_effort(&mut uncapped, None));
@@ -1780,6 +1822,33 @@ mod tests {
         .expect("handled");
         let captured = captured.await.expect("captured request");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            captured.body.contains("\"reasoning_effort\":\"medium\""),
+            "{}",
+            captured.body
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_installs_cap_and_override_when_fields_are_missing() {
+        let (upstream, captured) =
+            spawn_upstream(UpstreamReply::Json(json!({"content":[]}).to_string())).await;
+        let body = json!({"model": "m", "messages": []}).to_string();
+        let response = run_connection_with_options(
+            post_request("/anthropic/v1/messages", &body).as_bytes(),
+            upstream,
+            Some(32768),
+            Some("medium"),
+        )
+        .await
+        .expect("handled");
+        let captured = captured.await.expect("captured request");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            captured.body.contains("\"max_tokens\":32768"),
+            "{}",
+            captured.body
+        );
         assert!(
             captured.body.contains("\"reasoning_effort\":\"medium\""),
             "{}",

@@ -61,8 +61,9 @@ pub use sandbox::{
     DEFAULT_ROOT,
 };
 pub use thinking_proxy::{
-    parse_filter_mode, strip_redacted_from_messages_json, strip_redacted_from_response_json,
-    validate_ca_bundle, SseRedactedFilter, ThinkingFilterProxy, FILTER_DISABLE, FILTER_ENABLE,
+    parse_filter_mode, parse_rewrite_options_from_env, strip_redacted_from_messages_json,
+    strip_redacted_from_response_json, validate_ca_bundle, SseRedactedFilter, ThinkingFilterProxy,
+    FILTER_DISABLE, FILTER_ENABLE,
 };
 pub use transport::{RpcTransport, StdioTransport, DEFAULT_MAX_FRAME_BYTES};
 
