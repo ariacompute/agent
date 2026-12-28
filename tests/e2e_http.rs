@@ -818,10 +818,6 @@ async fn runtime_version_endpoint_reads_the_live_dsh_over_a_real_socket() {
     let _restore = Restore(std::env::var_os("DSH_BIN"));
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("dsh");
-    std::fs::write(&bin, "#!/bin/sh\nprintf 'dsh v7.8.9-rc.1\\n'\n").unwrap();
-    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&bin, perms).unwrap();
     std::env::set_var("DSH_BIN", &bin);
 
     let h = memory_harness(stub_model(), stub_sandbox()).await;
@@ -834,18 +830,29 @@ async fn runtime_version_endpoint_reads_the_live_dsh_over_a_real_socket() {
         &["admin"],
     )
     .await;
-    let (status, body) = h
-        .api
-        .send(
-            Method::GET,
-            "/v1/admin/runtime-version",
-            Some(&admin_key),
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["agent_version"], AGENT_VERSION);
-    assert_eq!(body["dsh_version"], "7.8.9-rc.1");
+    // Both the legacy wheel's `dsh vX` output and the npm CLI's bare `X` output
+    // must reach /v1/admin/runtime-version unchanged.
+    for (output, expected) in [
+        ("#!/bin/sh\nprintf 'dsh v7.8.9-rc.1\\n'\n", "7.8.9-rc.1"),
+        ("#!/bin/sh\nprintf '0.4.0-rc.1\\n'\n", "0.4.0-rc.1"),
+    ] {
+        std::fs::write(&bin, output).unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        let (status, body) = h
+            .api
+            .send(
+                Method::GET,
+                "/v1/admin/runtime-version",
+                Some(&admin_key),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["agent_version"], AGENT_VERSION);
+        assert_eq!(body["dsh_version"], expected);
+    }
 }
 
 #[tokio::test]

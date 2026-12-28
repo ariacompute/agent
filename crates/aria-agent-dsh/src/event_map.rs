@@ -471,6 +471,13 @@ mod tests {
             vec![Mapped::Ignore]
         );
         assert_eq!(mapped("command/run", json!({})), vec![Mapped::Ignore]);
+        // dsh 0.4.0-rc.1 emits `agent/request-finish` where older builds used
+        // `agent/request-error` for a normal model-request end; it is transient
+        // and must never be mistaken for a failed turn.
+        assert_eq!(
+            mapped("agent/request-finish", json!({"reason": "end_turn"})),
+            vec![Mapped::Ignore]
+        );
         assert_eq!(map_notification(&json!({})), vec![Mapped::Ignore]);
     }
 

@@ -183,6 +183,21 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn dsh_version_reads_the_npm_cli_version() {
+        let _exec = EXEC_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home-npm-cli");
+        let bin = script(tmp.path(), "dsh-npm", r#"printf '0.4.0-rc.1\n'"#);
+        assert_eq!(
+            dsh_version_at(bin.to_str().unwrap(), None, &home, Duration::from_secs(5)).await,
+            Some("0.4.0-rc.1".into()),
+            "the npm CLI prints a bare version without a `dsh ` prefix"
+        );
+        assert!(!home.exists(), "the temporary DSH_HOME must be cleaned up");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn dsh_version_passes_only_home_and_path_to_the_child() {
         // Hold the lock across write-then-spawn so a sibling fork cannot keep
         // the freshly written script open and make execve fail with ETXTBSY.

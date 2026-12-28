@@ -11,11 +11,14 @@
 //! proves the parts a scripted stub cannot — the image exists, the session
 //! directory mounts at the configured root, the workspace is prepared, `dsh`
 //! starts as an attached process, and the JSON-RPC handshake completes over the
-//! container's stdio. It mounts a **bind** source (a temp directory it removes
-//! afterwards) rather than a named volume, so a live run leaves nothing behind on
-//! the daemon; the named-volume variant differs only in the mount source, which
-//! `sandbox.rs` pins by name. A real turn is covered by `e2e_live.rs` (host) and
-//! by a deployment smoke test.
+//! container's stdio. It also asserts the image's `dsh --version` against
+//! `ARIA_DSH_EXPECTED_VERSION` (default: the pinned npm CLI release), so an
+//! image built from stale wheels or an old Node runtime fails the check. It
+//! mounts a **bind** source (a temp directory it removes afterwards) rather than
+//! a named volume, so a live run leaves nothing behind on the daemon; the
+//! named-volume variant differs only in the mount source, which `sandbox.rs`
+//! pins by name. A real turn is covered by `e2e_mock.rs` (host) and
+//! `e2e_live.rs` (host), and by a deployment smoke test.
 //!
 //! A missing image or an unreachable daemon is a loud skip, never a pass.
 
@@ -24,8 +27,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_sandbox::{Sandbox, SandboxHardening, SandboxResourceLimits};
+use agent_sandbox::{ExecSpec, Sandbox, SandboxHardening, SandboxResourceLimits};
 use aria_agent_dsh::{no_bridge, DshConfig, DshRuntime, DshSandbox, HarnessRuntime, SandboxMount};
+
+const DEFAULT_EXPECTED_VERSION: &str = "0.4.0-rc.1";
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
@@ -51,6 +56,39 @@ fn skip_reason() -> Option<String> {
     None
 }
 
+/// Check the version reported by the `dsh` binary inside the image, using a
+/// short-lived container with the same non-root owner as the handshake session.
+async fn assert_container_dsh_version(backend: &dyn Sandbox, image: &str, bin: &str, user: &str) {
+    let expected =
+        env("ARIA_DSH_EXPECTED_VERSION").unwrap_or_else(|| DEFAULT_EXPECTED_VERSION.to_string());
+    let mut spec = ExecSpec::command(vec![bin.to_string(), "--version".to_string()]);
+    spec.image = Some(image.to_string());
+    spec.env = vec![("DSH_HOME".to_string(), "/tmp/dsh-version-home".to_string())];
+    spec.hardening = SandboxHardening::locked_down().with_user(user.to_string());
+    let handle = backend
+        .spawn(&spec)
+        .await
+        .expect("spawn a version-probe container");
+    let output = backend
+        .exec(&handle, &[bin.to_string(), "--version".to_string()])
+        .await
+        .expect("exec dsh --version inside the image");
+    backend
+        .destroy(handle)
+        .await
+        .expect("destroy the version-probe container");
+    assert_eq!(
+        output.exit_code, 0,
+        "dsh --version failed in the image: {}",
+        output.stderr
+    );
+    assert_eq!(
+        output.stdout.trim(),
+        expected,
+        "the sandbox image ships an unexpected dsh release"
+    );
+}
+
 #[tokio::test]
 async fn a_containerised_dsh_completes_its_handshake() {
     if let Some(reason) = skip_reason() {
@@ -66,6 +104,10 @@ async fn a_containerised_dsh_completes_its_handshake() {
     }
 
     let root = std::env::temp_dir().join(format!("aria-dsh-live-{}", std::process::id()));
+    let owner = bind_owner(&root);
+    let bin = env("DSH_SANDBOX_BIN").unwrap_or_else(|| "/usr/local/bin/dsh".to_string());
+    assert_container_dsh_version(&*backend, &image, &bin, &owner).await;
+
     let mut cfg = DshConfig::for_session(&root, "live-session", "deepseek-v4");
     cfg.init_timeout = Duration::from_secs(60);
     cfg.request_timeout = Duration::from_secs(120);
@@ -85,7 +127,7 @@ async fn a_containerised_dsh_completes_its_handshake() {
         image,
         mount: SandboxMount::Bind,
         root: "/aria/session".to_string(),
-        bin: env("DSH_SANDBOX_BIN").unwrap_or_else(|| "/usr/local/bin/dsh".to_string()),
+        bin,
         volume_prefix: "aria-dsh-e2e".to_string(),
         resources: SandboxResourceLimits {
             cpus: 1.0,
@@ -95,7 +137,7 @@ async fn a_containerised_dsh_completes_its_handshake() {
         // Bind mode hands a *host* directory to the container, so the harness must
         // run as its owner; the image's default uid cannot write a directory the
         // test user created. This is the documented contract for `DSH_SANDBOX_MOUNT=bind`.
-        hardening: SandboxHardening::locked_down().with_user(bind_owner(&root)),
+        hardening: SandboxHardening::locked_down().with_user(owner),
         network: None,
         labels: Vec::new(),
     };

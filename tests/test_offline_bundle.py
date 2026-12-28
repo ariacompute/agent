@@ -401,5 +401,91 @@ class OfflineBundleTest(unittest.TestCase):
                 )
 
 
+    def test_download_npm_cache_maps_npm_failure_to_bundle_error(self) -> None:
+        import tempfile
+
+        class FailingNpm(FakeRunner):
+            def __call__(self, argv, *, capture: bool = False, env: dict[str, str] | None = None):
+                if argv[:2] == ["npm", "install"]:
+                    raise subprocess.CalledProcessError(1, argv)
+                return super().__call__(argv, capture=capture, env=env)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(bundle.BundleError, "npm cache population failed"):
+                bundle.download_npm_cache(Path(tmp) / "cache", runner=FailingNpm())
+
+    def test_install_dsh_maps_npm_failure_to_bundle_error(self) -> None:
+        import tempfile
+
+        class FailingNpm(FakeRunner):
+            def __call__(self, argv, *, capture: bool = False, env: dict[str, str] | None = None):
+                if argv[:2] == ["npm", "install"]:
+                    raise subprocess.CalledProcessError(1, argv)
+                return super().__call__(argv, capture=capture, env=env)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            (cache / "_cacache").mkdir(parents=True)
+            with self.assertRaisesRegex(bundle.BundleError, "offline dsh installation failed"):
+                bundle.install_dsh(cache, Path(tmp) / "prefix", runner=FailingNpm())
+
+    def test_install_dsh_rejects_a_prefix_without_the_console_script(self) -> None:
+        import tempfile
+
+        class NoBinary(FakeRunner):
+            def __call__(self, argv, *, capture: bool = False, env: dict[str, str] | None = None):
+                if argv[:2] == ["npm", "install"]:
+                    cache = Path(argv[argv.index("--cache") + 1])
+                    (cache / "_cacache").mkdir(parents=True, exist_ok=True)
+                    return subprocess.CompletedProcess(argv, 0, stdout="")
+                return super().__call__(argv, capture=capture, env=env)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            (cache / "_cacache").mkdir(parents=True)
+            with self.assertRaisesRegex(bundle.BundleError, "did not produce"):
+                bundle.install_dsh(cache, Path(tmp) / "prefix", runner=NoBinary())
+
+    def test_verify_rejects_a_missing_or_tampered_npm_cache_archive(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self._collected(Path(tmp))
+            archive = root / "npm-cache.tar"
+            expected = archive.read_bytes()
+            archive.unlink()
+            with self.assertRaisesRegex(bundle.BundleError, "missing npm cache"):
+                bundle.verify(root)
+            archive.write_bytes(expected + b"tampered")
+            with self.assertRaisesRegex(bundle.BundleError, "checksum mismatch for npm-cache.tar"):
+                bundle.verify(root)
+
+    def test_cli_dispatches_extract_runtime_and_dsh_plugin_seed(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            (cache / "_cacache").mkdir(parents=True)
+            runner = FakeRunner()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = bundle.main(
+                    ["extract-runtime", "--wheels", str(cache), "--dest", str(Path(tmp) / "dest")],
+                    runner=runner,
+                )
+            self.assertEqual(code, 0)
+            self.assertIn(f"DSH_BIN={Path(tmp) / 'dest' / 'bin' / 'dsh'}", out.getvalue())
+
+            seed = Path(tmp) / "seed"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = bundle.main(
+                    ["dsh-plugin-seed", "--seed-dir", str(seed), "--plugins", "@scope/a@1"],
+                    runner=runner,
+                )
+            self.assertEqual(code, 0)
+            self.assertIn(f"DSH_PLUGIN_SEED={seed / 'profiles'}", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
