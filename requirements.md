@@ -684,11 +684,11 @@ built from apt + PyPI, the thinking filter trusts only the compiled-in
   refused. There is no `NODE_TLS_REJECT_UNAUTHORIZED=0` path, and an unknown
   gateway certificate is never downgraded to a warning.
 * **Offline sandbox image.** `Dockerfile`'s `sandbox` stage accepts
-  `DSH_BASE_IMAGE`, `DSH_OFFLINE`, `PIP_INDEX_URL`, `PIP_TRUSTED_HOST` and
-  `PIP_CERT`; `DSH_OFFLINE=1` skips apt and pip's self-upgrade and installs with
-  `pip install --no-index --find-links /opt/wheels`. `COPY vendor/dsh-wheels
-  /opt/wheels` runs in every build (the directory is committed with a
-  `.gitkeep`; `*.whl` is ignored). `Dockerfile.sandbox-base` produces the
+  `DSH_BASE_IMAGE`, `DSH_OFFLINE`, `NODE_VERSION`, `NODE_MIRROR`, `TARGETARCH`
+  and `DSH_NPM_SPEC`; `DSH_OFFLINE=1` skips apt and installs with
+  `npm install --offline --cache /opt/npm-cache`. `COPY vendor/dsh-npm-cache
+  /opt/npm-cache` runs in every build (the directory is committed with a
+  `.gitkeep`; `_cacache` is ignored). `Dockerfile.sandbox-base` produces the
   pre-built base for a site with no apt source, and the cloud runtime stage
   accepts the same offline arguments. A build with `--network=none` must
   succeed.
@@ -698,20 +698,17 @@ built from apt + PyPI, the thinking filter trusts only the compiled-in
   default set (`ariacompute/agent-cloud`, `ariacompute/agent-dsh-sandbox`,
   `ariacompute/agent-dsh-sandbox-base`, `ariacompute/agent-egress-proxy`,
   `pgvector/pgvector:pg16`, `nginx:stable-alpine`,
-  `alpine:latest`) into one `images.tar`, downloads the wheel closure, and
-  writes a `manifest.json` with image IDs and SHA-256 hashes. `verify` needs no
-  Docker or network and rejects a missing or altered file; `load` verifies,
-  `docker load`s, then re-inspects every image. `install-dsh` creates a venv and
-  installs strictly from `wheels/`; `extract-runtime` unpacks the platform
-  wheel's Node SEA executable and its `-rg` sidecar for hosts without Python.
-* **Platform fidelity.** `deepseek-harness-runtime-bin` is a platform wheel;
-  `wheels` / `collect` accept a repeatable `--platform` and an explicit
-  `--python-version`, and fail loudly when the closure contains no runtime
-  wheel. Both manylinux spellings are required because pip does not expand a
-  `2_28` target into `2014`/`2_17` wheels, and the image's Debian base runs
-  Python 3.11 while a host may run 3.12: `pydantic-core` is the dependency that
-  exposes both mismatches. The host-mode closure is downloaded separately
-  (`dist/dsh-wheels-host`), never borrowed from the image closure.
+  `alpine:latest`) into one `images.tar`, populates the `@deepseek-ai/dsh` npm
+  cache closure and archives it as `npm-cache.tar`, and writes a `manifest.json`
+  with image IDs and SHA-256 hashes. `verify` needs no Docker or network and
+  rejects a missing or altered file; `load` verifies, `docker load`s, then
+  re-inspects every image. `install-dsh` and `extract-runtime` install strictly
+  from the npm cache into an install prefix.
+* **Platform fidelity.** `@deepseek-ai/dsh` requires Node >= 24.22.3; the
+  `Dockerfile` selects the Node tarball from `TARGETARCH` (`amd64` / `arm64`),
+  and `wheels` / `collect` fail loudly when npm did not create `_cacache`. The
+  host-mode closure is downloaded separately (`dist/dsh-npm-cache-host`), never
+  borrowed from the image closure.
 * **Egress guidance.** `gateway_egress_warning` (pure function) returns an
   actionable message only when the session is sandboxed, the filter is disabled,
   enforcement is `network`, and the gateway host is not covered by the policy;

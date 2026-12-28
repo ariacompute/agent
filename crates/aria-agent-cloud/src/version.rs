@@ -100,6 +100,7 @@ mod tests {
     fn parse_version_accepts_plain_and_labelled_output() {
         assert_eq!(parse_version("0.2.2-rc.2\n"), Some("0.2.2-rc.2".into()));
         assert_eq!(parse_version("dsh v0.3.0rc2"), Some("0.3.0rc2".into()));
+        assert_eq!(parse_version("dsh 0.4.0-rc.1"), Some("0.4.0-rc.1".into()));
         assert_eq!(
             parse_version("DeepSeek Harness 1.2.3\n"),
             Some("1.2.3".into())

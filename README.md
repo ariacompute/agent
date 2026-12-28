@@ -380,7 +380,7 @@ you need to pin a platform.
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
-  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
+  --build-arg NPM_REGISTRY=https://registry.npmjs.org \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .
 docker compose up
@@ -391,7 +391,7 @@ docker compose up
 ```bash
 export BUILD_PROXY=http://127.0.0.1:7897  # optional; unset = direct internet
 export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
-docker compose build --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple cloud
+docker compose build --build-arg NPM_REGISTRY=https://registry.npmjs.org cloud
 docker compose up
 ```
 
@@ -402,11 +402,12 @@ Build-time args (all optional):
 | `BUILD_PROXY` | _(empty)_ | HTTP(S) proxy for `apt`/`cargo`/`git` **during the build**. Empty ⇒ direct internet. Use `--network=host` (or the compose `build.network: host`) so the build container's `127.0.0.1` reaches a host-side proxy (e.g. Clash on `127.0.0.1:7897`). |
 | `DOCKER_GID` | `998` | GID of the host `docker` group owning `/var/run/docker.sock`; the non-root `aria` user joins this group so the mounted socket is reachable. |
 | `APT_MIRROR` | `mirrors.aliyun.com` | apt archive mirror *host* (e.g. `mirrors.tuna.tsinghua.edu.cn`, `mirrors.ustc.edu.cn`). |
-| `PIP_INDEX_URL` | _(empty → pypi.org)_ | PyPI index for pip in the cloud stage; the sandbox stage defaults to `https://mirrors.aliyun.com/pypi/simple`. Set an explicit mirror when pypi.org is slow: pip's self-upgrade uses the default 15s timeout and does not read `BUILD_PROXY`. |
+| `NPM_REGISTRY` | `https://registry.npmjs.org` | npm registry used to install `@deepseek-ai/dsh` in both dsh stages. |
+| `NODE_MIRROR` / `NODE_VERSION` | `https://nodejs.org/dist` / `24.22.3` | Node tarball source and version for `dsh` (>= 24.22.3). |
+| `DSH_NPM_SPEC` | `@deepseek-ai/dsh@0.4.0-rc.1` | npm package spec for the `dsh` CLI. |
 
-> The release workflow deliberately passes `PIP_INDEX_URL=` so GitHub runners
-> use pypi.org; do not copy that into a slow local WSL build. `BUILD_PROXY`
-> configures apt/cargo/git, not pip.
+> The release workflow explicitly passes `NPM_REGISTRY=https://registry.npmjs.org`
+> so GitHub runners use public npm. `BUILD_PROXY` configures apt/cargo/git, not npm.
 >
 > `network: host` for the build is a **Linux** requirement to reach a
 > `127.0.0.1` proxy. On Docker Desktop (Mac/Windows) build host networking is
@@ -521,12 +522,12 @@ docker run --rm -v "$HOME/.ariacompute/skills:/skills" alpine:3.21 chown 10001:1
 # 2) Sandbox image: the cloud never pulls it; build it once if it is missing locally
 just sandbox-image
 
-# 3) Build the cloud image: PIP_INDEX_URL pins a reachable PyPI mirror; BUILD_PROXY may be left empty; CARGO_MIRROR keeps cargo off index.crates.io (its bulk sparse fetch stalls behind a proxy); DOCKER_GID must match the host docker.sock group
+# 3) Build the cloud image: NPM_REGISTRY pins a reachable npm registry; BUILD_PROXY may be left empty; CARGO_MIRROR keeps cargo off index.crates.io (its bulk sparse fetch stalls behind a proxy); DOCKER_GID must match the host docker.sock group
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
   --build-arg CARGO_MIRROR=sparse+https://mirrors.ustc.edu.cn/crates.io-index/ \
-  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
+  --build-arg NPM_REGISTRY=https://registry.npmjs.org \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .
 
@@ -630,21 +631,20 @@ warning, so the service always boots.
 ### 8. Intranet / air-gapped deployment
 
 An intranet deployment needs no code changes, but three defaults assume public
-connectivity: the sandbox image is built from apt + PyPI, the thinking filter
+connectivity: the sandbox image is built from apt + npm, the thinking filter
 trusts only `webpki-roots`, and egress starts at `deny_all`.
 
-* **Sandbox image** — pull the released image on a connected host (`docker pull ariacompute/agent-dsh-sandbox:latest`), build it with mirrors (`--build-arg APT_MIRROR=…`, `PIP_INDEX_URL=…`, `PIP_TRUSTED_HOST=…`), or pre-build
+* **Sandbox image** — pull the released image on a connected host (`docker pull ariacompute/agent-dsh-sandbox:latest`), build it with mirrors (`--build-arg APT_MIRROR=…`, `NPM_REGISTRY=…`, `NODE_MIRROR=…`), or pre-build
   `Dockerfile.sandbox-base` once and install from local wheels:
   `--build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`.
 * **Private CA** — mount a PEM bundle into the `cloud` container and set
   `DSH_CA_CERT`. It feeds both the filter and the `dsh` child; there is no
   `NODE_TLS_REJECT_UNAUTHORIZED=0` option.
 * **Delivery** — `just offline-bundle` packages every default image plus the
-  sandbox image's wheel closure; `just offline-verify` checks the SHA-256 sums
+  sandbox image's npm cache closure; `just offline-verify` checks the SHA-256 sums
   and `just offline-load` restores with `docker load` (never a pull). Host mode
-  (`DSH_SANDBOX=0`) uses `just offline-wheels-host` and `just dsh-install-offline`,
-  because the image's Python 3.11 and the host's interpreter need different
-  wheels.
+  (`DSH_SANDBOX=0`) uses `just offline-wheels-host` and `just dsh-install-offline`
+  with Node 24 on `PATH`, since the host and image caches are separate.
 * **Egress** — with the filter enabled the model path leaves from the control
   plane; with `DSH_THINKING_FILTER=disable`, add the gateway host to
   `AGENT_EGRESS_ALLOW`.
@@ -683,19 +683,28 @@ All E2E-oriented `just` recipes:
 | `just sandbox-image` | Build the harness image (`docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest .`). Required before a sandboxed boot; nothing pulls it. |
 | `just dsh-sandbox-e2e` | Complete the `initialize` handshake in a real container (`ARIA_DSH_SANDBOX_E2E=1 cargo test -p aria-agent-dsh --test sandbox_live -- --nocapture`); needs the image above and `GATEWAY_BASE_URL` (`GATEWAY_API_KEY` is optional — `initialize` makes no model call). Skips loudly when either is absent. |
 
-**Local `dsh` install.** The image installs `dsh` from `deepseek-harness-sdk`
-(which pulls `deepseek-harness-runtime-bin`) into `/opt/dsh/bin/dsh`. Locally:
+**Local `dsh` install.** The image installs `dsh` from the npm CLI
+`@deepseek-ai/dsh` (0.4.0-rc.1, requiring Node >= 24.22.3) into
+`/opt/dsh/bin/dsh`. Locally:
 
 ```bash
 cd <repo-root>
-python3 -m venv .venv-dsh
-.venv-dsh/bin/pip install --upgrade pip
-.venv-dsh/bin/pip install deepseek-harness-sdk
+# Download Node 24.22.3+ and install the pinned npm CLI into .venv-dsh
+curl -fsSL https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz \
+  | tar -xJ -C .dsh-node --strip-components=1
+PATH="$PWD/.dsh-node/bin:$PATH" .dsh-node/bin/npm install --prefix "$PWD/.venv-dsh" -g \
+  --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs \
+  @deepseek-ai/dsh@0.4.0-rc.1
+# Replace npm's `#!/usr/bin/env node` symlink with a wrapper pinned to .dsh-node/node
+rm -f .venv-dsh/bin/dsh
+printf '#!/bin/sh\nSCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nAGENT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)\nexec "$AGENT_ROOT/.dsh-node/bin/node" "$SCRIPT_DIR/../lib/node_modules/@deepseek-ai/dsh/lib/bin.js" "$@"\n' \
+  > .venv-dsh/bin/dsh
+chmod +x .venv-dsh/bin/dsh
 test -x .venv-dsh/bin/dsh && echo "dsh ready"
 ```
 
 `.env` ships with `DSH_BIN=/opt/dsh/bin/dsh` (the image path). Override it with
-the venv binary — inline or by editing `.env` — then load `.env` into the test
+the local binary — inline or by editing `.env` — then load `.env` into the test
 process with one of these two forms:
 
 ```bash

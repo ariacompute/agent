@@ -426,9 +426,9 @@ kept as an explicit `native` fallback (ADR-0019).
      seeded into `DSH_HOME` without network access; registry specs need pnpm or
      `DSH_PRIMARY_RUNTIME` prepared on a connected host. The sandbox image builds offline with
      `--build-arg DSH_OFFLINE=1 --build-arg DSH_BASE_IMAGE=…` from
-     `vendor/dsh-wheels`; `scripts/offline_bundle.py` (`wheels` / `install-dsh` /
+     `vendor/dsh-npm-cache`; `scripts/offline_bundle.py` (`wheels` / `install-dsh` /
      `extract-runtime` / `collect` / `verify` / `load`) packages images and
-     wheels, and its unittest suite runs in CI's `sdk` job. The `native` harness
+     the npm cache, and its unittest suite runs in CI's `sdk` job. The `native` harness
      keeps `webpki-roots` only, and the cloud image ships pre-built (no cargo
      vendoring). See `docs/intranet-deployment.md`.
 
@@ -642,7 +642,7 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   and GHCR packages default to private — that is ten repositories per registry.
   The two Rust images compile inside
   Docker, so each arch costs about one extra matrix build; the dsh images need
-  the aarch64 wheel from `deepseek-harness-runtime-bin`. The egress Dockerfile
+  the aarch64 Node tarball and npm closure. The egress Dockerfile
   copies a hand-picked member list: `tests/conventions.rs`
   (`the_egress_image_copies_every_workspace_member`) derives the members from
   `Cargo.toml` and fails unless each has a `COPY <member> <member>` — cargo

@@ -34,9 +34,8 @@ RUN apt-get update \
         ca-certificates \
         curl \
         git \
-        python3 \
-        python3-venv \
         ripgrep \
+        xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
 # The harness image creates the aria user and the session directories; this

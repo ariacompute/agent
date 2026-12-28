@@ -14,7 +14,6 @@ import json
 import subprocess
 import sys
 import unittest
-import zipfile
 from pathlib import Path
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "offline_bundle.py"
@@ -48,12 +47,14 @@ class FakeRunner:
         joined = " ".join(argv)
         if self.fail_on and self.fail_on in joined:
             raise subprocess.CalledProcessError(1, argv)
-        if "pip" in argv and "download" in argv:
-            dest = Path(argv[argv.index("--dest") + 1])
-            dest.mkdir(parents=True, exist_ok=True)
-            (dest / "deepseek_harness_runtime_bin-0.2.2-py3-none-manylinux_2_28_x86_64.whl").write_bytes(
-                b"runtime wheel"
-            )
+        if argv[:2] == ["npm", "install"]:
+            cache = Path(argv[argv.index("--cache") + 1])
+            (cache / "_cacache").mkdir(parents=True, exist_ok=True)
+            if "--ignore-scripts" not in argv:
+                prefix = Path(argv[argv.index("--prefix") + 1])
+                dsh = prefix / "bin" / "dsh"
+                dsh.parent.mkdir(parents=True, exist_ok=True)
+                dsh.write_text("#!/bin/sh\n", encoding="utf-8")
         if argv[:2] == ["docker", "save"]:
             out = Path(argv[argv.index("-o") + 1])
             out.write_bytes(b"docker archive")
@@ -100,124 +101,74 @@ class OfflineBundleTest(unittest.TestCase):
             with self.assertRaisesRegex(bundle.BundleError, "Cargo.toml"):
                 bundle.project_version(root)
 
-    def test_download_wheels_passes_the_offline_flags(self) -> None:
+    def test_download_npm_cache_populates_the_cache_without_scripts(self) -> None:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "wheels"
+            out = Path(tmp) / "npm-cache"
             runner = FakeRunner()
-            paths = bundle.download_wheels(
-                out,
-                platform="manylinux_2_28_x86_64",
-                python_version="3.11",
-                runner=runner,
-            )
-            self.assertEqual(len(paths), 1)
+            result = bundle.download_npm_cache(out, runner=runner)
+            self.assertEqual(result, out)
             argv = runner.commands()[0]
-            self.assertIn("--only-binary=:all:", argv)
-            self.assertIn("--platform", argv)
-            self.assertIn("manylinux_2_28_x86_64", argv)
-            self.assertIn("--python-version", argv)
-            self.assertIn("3.11", argv)
-            self.assertIn("cp311", argv)
+            self.assertEqual(argv[:2], ["npm", "install"])
+            self.assertIn("--ignore-scripts", argv)
+            self.assertIn(str(out), argv)
+            self.assertIn(bundle.DEFAULT_DSH_SPEC, argv)
+            self.assertTrue((out / "_cacache").is_dir())
 
-    def test_download_wheels_repeats_every_platform_tag(self) -> None:
+    def test_download_npm_cache_rejects_a_missing_cacache(self) -> None:
         import tempfile
 
-        with tempfile.TemporaryDirectory() as tmp:
-            runner = FakeRunner()
-            bundle.download_wheels(
-                Path(tmp) / "wheels",
-                platform=["manylinux_2_28_x86_64", "manylinux2014_x86_64"],
-                python_version="3.11",
-                runner=runner,
-            )
-            argv = runner.commands()[0]
-            # pip does not expand 2_28 into older tags, so both are emitted.
-            self.assertEqual(argv.count("--platform"), 2)
-            self.assertIn("manylinux_2_28_x86_64", argv)
-            self.assertIn("manylinux2014_x86_64", argv)
-
-    def test_download_wheels_requires_the_platform_runtime_wheel(self) -> None:
-        import tempfile
-
-        class NoRuntime(FakeRunner):
+        class NoCache(FakeRunner):
             def __call__(self, argv, *, capture: bool = False):
                 self.calls.append(([str(p) for p in argv], capture))
                 return subprocess.CompletedProcess(argv, 0, stdout="")
 
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(bundle.BundleError, "--platform"):
-                bundle.download_wheels(
-                    Path(tmp) / "wheels", platform="manylinux_2_28_aarch64", runner=NoRuntime()
-                )
+            with self.assertRaisesRegex(bundle.BundleError, "_cacache"):
+                bundle.download_npm_cache(Path(tmp) / "empty", runner=NoCache())
 
     def test_install_dsh_is_strictly_offline_and_returns_the_console_script(self) -> None:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
-            wheels = Path(tmp) / "wheels"
-            wheels.mkdir()
-            (wheels / "deepseek_harness_sdk-0.2.2-py3-none-any.whl").write_bytes(b"wheel")
-            venv = Path(tmp) / "venv"
-            (venv / "bin").mkdir(parents=True)
-            dsh = bundle.venv_bin(venv, "dsh")
-            dsh.write_text("#!/bin/sh\n", encoding="utf-8")
-
+            cache = Path(tmp) / "npm-cache"
+            (cache / "_cacache").mkdir(parents=True)
+            prefix = Path(tmp) / "prefix"
             runner = FakeRunner()
-            result = bundle.install_dsh(wheels, venv, runner=runner)
-            self.assertEqual(result, dsh)
-            self.assertTrue(dsh.is_file())
-            pip_call = runner.commands()[-1]
-            self.assertIn("--no-index", pip_call)
-            self.assertIn("--find-links", pip_call)
-            self.assertIn(str(wheels), pip_call)
+            result = bundle.install_dsh(cache, prefix, runner=runner)
+            self.assertEqual(result, prefix / "bin" / "dsh")
+            self.assertTrue(result.is_file())
+            argv = runner.commands()[-1]
+            self.assertIn("--offline", argv)
+            self.assertIn(str(cache), argv)
+            self.assertIn(f"--allow-scripts={bundle.ALLOW_SCRIPTS}", argv)
+            self.assertIn(bundle.DEFAULT_DSH_SPEC, argv)
 
-    def test_install_dsh_refuses_an_empty_wheel_directory(self) -> None:
+    def test_install_dsh_refuses_an_empty_cache(self) -> None:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(bundle.BundleError, "no wheels"):
-                bundle.install_dsh(Path(tmp) / "empty", Path(tmp) / "venv", runner=FakeRunner())
+            with self.assertRaisesRegex(bundle.BundleError, "no npm cache"):
+                bundle.install_dsh(Path(tmp) / "empty", Path(tmp) / "prefix", runner=FakeRunner())
 
-    def _runtime_wheel(self, directory: Path, *, traversal: bool = False) -> Path:
-        directory.mkdir(parents=True, exist_ok=True)
-        wheel = directory / "deepseek_harness_runtime_bin-0.2.2-py3-none-manylinux_2_28_x86_64.whl"
-        with zipfile.ZipFile(wheel, "w") as archive:
-            archive.writestr(
-                "deepseek_harness_runtime/runtime/deepseek-harness-sdk-runtime-linux-x64",
-                b"elf",
-            )
-            archive.writestr(
-                "deepseek_harness_runtime/runtime/deepseek-harness-sdk-runtime-linux-x64-rg",
-                b"rg",
-            )
-            if traversal:
-                archive.writestr("../escaped.txt", b"nope")
-        return wheel
-
-    def test_extract_runtime_finds_the_executable(self) -> None:
+    def test_extract_runtime_uses_the_same_offline_install(self) -> None:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
-            wheels = Path(tmp) / "wheels"
-            self._runtime_wheel(wheels)
-            executable = bundle.extract_runtime(wheels, Path(tmp) / "runtime")
+            cache = Path(tmp) / "npm-cache"
+            (cache / "_cacache").mkdir(parents=True)
+            executable = bundle.extract_runtime(cache, Path(tmp) / "runtime", runner=FakeRunner())
+            self.assertEqual(executable, Path(tmp) / "runtime" / "bin" / "dsh")
             self.assertTrue(executable.is_file())
-            self.assertFalse(executable.name.endswith("-rg"))
             self.assertTrue(executable.stat().st_mode & 0o111)
 
-    def test_extract_runtime_rejects_a_missing_wheel_and_a_traversing_archive(self) -> None:
+    def test_extract_runtime_rejects_a_missing_cache(self) -> None:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(bundle.BundleError, "no runtime wheel"):
-                bundle.extract_runtime(Path(tmp) / "empty", Path(tmp) / "out")
-
-            wheels = Path(tmp) / "wheels"
-            self._runtime_wheel(wheels, traversal=True)
-            with self.assertRaisesRegex(bundle.BundleError, "escapes"):
-                bundle.extract_runtime(wheels, Path(tmp) / "out2")
+            with self.assertRaisesRegex(bundle.BundleError, "no npm cache"):
+                bundle.extract_runtime(Path(tmp) / "empty", Path(tmp) / "out", runner=FakeRunner())
 
     def test_default_images_are_the_published_agent_images(self) -> None:
         agent = [
@@ -254,7 +205,8 @@ class OfflineBundleTest(unittest.TestCase):
             self.assertEqual(manifest["images"], [{"ref": "ariacompute/agent-cloud", "id": "sha256:abc"}])
             self.assertTrue((Path(tmp) / "manifest.json").is_file())
             self.assertTrue((Path(tmp) / "images.tar").is_file())
-            self.assertTrue(manifest["wheels"])
+            self.assertEqual(manifest["npm_cache"]["spec"], bundle.DEFAULT_DSH_SPEC)
+            self.assertTrue((Path(tmp) / "npm-cache.tar").is_file())
             saved = runner.commands()[-1]
             self.assertEqual(saved[:2], ["docker", "save"])
 
@@ -330,7 +282,7 @@ class OfflineBundleTest(unittest.TestCase):
                     ["wheels", "--out", str(Path(tmp) / "wheels")], runner=runner
                 )
             self.assertEqual(code, 0)
-            self.assertIn("downloaded 1 wheels", out.getvalue())
+            self.assertIn("populated npm cache", out.getvalue())
 
             errors = io.StringIO()
             with contextlib.redirect_stderr(errors):
@@ -344,8 +296,9 @@ class OfflineBundleTest(unittest.TestCase):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("ARG DSH_OFFLINE", dockerfile)
         self.assertIn("ARG DSH_BASE_IMAGE", dockerfile)
-        self.assertIn("COPY vendor/dsh-wheels /opt/wheels", dockerfile)
-        self.assertIn("--no-index", dockerfile)
+        self.assertIn("COPY vendor/dsh-npm-cache /opt/npm-cache", dockerfile)
+        self.assertIn("--offline", dockerfile)
+        self.assertIn(bundle.DEFAULT_DSH_SPEC, dockerfile)
         self.assertTrue((ROOT / "Dockerfile.sandbox-base").is_file())
 
     def test_seed_plugins_runs_dsh_in_order_and_publishes_the_profile(self) -> None:

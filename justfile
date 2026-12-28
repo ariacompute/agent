@@ -2,10 +2,6 @@
 # Usage: just <recipe>
 
 egress-proxy-image-name := "ariacompute/agent-egress-proxy:local"
-# Target architecture for the offline wheel closure; override with
-# `just dsh-wheel-arch=aarch64 ...`.
-dsh-wheel-arch := "x86_64"
-
 # Build all rust crates.
 build:
     cargo build --workspace
@@ -50,31 +46,24 @@ sandbox-image:
 sandbox-base-image:
     docker build -f Dockerfile.sandbox-base -t ariacompute/agent-dsh-sandbox-base:latest .
 
-# Air-gapped sandbox image from `vendor/dsh-wheels` (run `offline-wheels` first).
+# Air-gapped sandbox image from `vendor/dsh-npm-cache` (run `offline-wheels` first).
 sandbox-image-offline:
     docker build --target sandbox \
         --build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest \
         --build-arg DSH_OFFLINE=1 \
         -t ariacompute/agent-dsh-sandbox:latest .
 
-# Download the sandbox-image wheel closure (Debian py3.11).
+# Populate the npm cache closure for the sandbox image (Node 24 + @deepseek-ai/dsh).
 offline-wheels:
-    # pip does not expand 2_28 into older tags; pass both so pydantic-core resolves.
-    python3 scripts/offline_bundle.py wheels --out vendor/dsh-wheels \
-        --platform manylinux_2_28_{{dsh-wheel-arch}} \
-        --platform manylinux2014_{{dsh-wheel-arch}} \
-        --python-version 3.11
+    python3 scripts/offline_bundle.py wheels --out vendor/dsh-npm-cache
 
-# Download the closure for this host's Python (for `DSH_SANDBOX=0`).
+# Populate the npm cache closure for this host (for `DSH_SANDBOX=0`).
 offline-wheels-host:
-    python3 scripts/offline_bundle.py wheels --out dist/dsh-wheels-host
+    python3 scripts/offline_bundle.py wheels --out dist/dsh-npm-cache-host
 
-# Package the default images + image wheels into `dist/offline` (connected host).
+# Package the default images + npm cache into `dist/offline` (connected host).
 offline-bundle:
-    python3 scripts/offline_bundle.py collect --bundle dist/offline \
-        --platform manylinux_2_28_{{dsh-wheel-arch}} \
-        --platform manylinux2014_{{dsh-wheel-arch}} \
-        --python-version 3.11
+    python3 scripts/offline_bundle.py collect --bundle dist/offline
 
 # Verify the bundle's SHA-256 manifest (no Docker required).
 offline-verify:
@@ -84,9 +73,10 @@ offline-verify:
 offline-load:
     python3 scripts/offline_bundle.py load --bundle dist/offline
 
-# Host-mode dsh without network access (`DSH_SANDBOX=0`). Run `offline-wheels-host` first.
+# Host-mode dsh without registry access (`DSH_SANDBOX=0`). Needs Node 24 on PATH;
+# run `offline-wheels-host` first.
 dsh-install-offline:
-    python3 scripts/offline_bundle.py install-dsh --wheels dist/dsh-wheels-host --venv dist/dsh-venv
+    python3 scripts/offline_bundle.py install-dsh --wheels dist/dsh-npm-cache-host --venv dist/dsh-venv
 
 # Prepare the golden dsh plugin seed for local verification (ADR-0030).
 # Pass `--plugins "file:/abs/path/to/bundle,@scope/name@version"` and optionally

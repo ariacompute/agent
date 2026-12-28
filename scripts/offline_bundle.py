@@ -3,12 +3,13 @@
 
 Three flows share one manifest:
 
-* ``wheels`` downloads the `deepseek-harness-sdk` wheel closure (including the
-  platform wheel that carries the `dsh` executable).
-* ``install-dsh`` / ``extract-runtime`` install that wheel closure on a host
-  without network access, for ``DSH_SANDBOX=0``.
+* ``wheels`` downloads the `@deepseek-ai/dsh` npm cache closure (the CLI and
+  every transitive dependency, plus the Node version it requires).
+* ``install-dsh`` / ``extract-runtime`` install that cache on a host without
+  registry access, for ``DSH_SANDBOX=0``.
 * ``collect`` / ``verify`` / ``load`` package the locally built images plus the
-  wheels, then restore them on the target with ``docker load`` (never a pull).
+  npm cache archive, then restore them on the target with ``docker load``
+  (never a pull).
 
 The module is stdlib-only and every external command goes through an injected
 ``runner`` so the unit tests exercise both success and failure paths offline.
@@ -24,19 +25,22 @@ import re
 import shutil
 import subprocess
 import sys
-import zipfile
+import tarfile
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 MANIFEST_NAME = "manifest.json"
 IMAGES_TAR = "images.tar"
-WHEELS_DIR = "wheels"
+NPM_CACHE_DIR = "npm-cache"
+NPM_CACHE_TAR = "npm-cache.tar"
 PLUGINS_DIR = "plugins"
-RUNTIME_PACKAGE = "deepseek_harness_runtime"
-RUNTIME_PREFIX = "deepseek-harness-sdk-runtime-"
 SEED_PROFILE = "profiles/sdk"
 SEED_SPECS_FILE = "plugin-specs.txt"
+DEFAULT_DSH_SPEC = "@deepseek-ai/dsh@0.4.0-rc.1"
+DEFAULT_NODE_VERSION = "24.22.3"
+ALLOW_SCRIPTS = "@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs"
 
 # The images a default deployment needs. `ariacompute/agent-cloud` is built from
 # the workspace, the two dsh images are built locally, and the egress proxy is
@@ -111,20 +115,8 @@ def project_version(root: Path) -> str:
     raise BundleError("cannot read the workspace version from Cargo.toml")
 
 
-def venv_bin(venv: Path, name: str) -> Path:
-    """Path of a console script inside a venv (POSIX or Windows layout)."""
-    windows = os.name == "nt"
-    leaf = f"{name}.exe" if windows else name
-    return venv / ("Scripts" if windows else "bin") / leaf
-
-
 def _platform_list(platform: str | Sequence[str] | None) -> list[str]:
-    """Normalise one tag or several into a list.
-
-    ``pip download`` does **not** expand a newer manylinux tag into older ones,
-    so a 2_28 target alone rejects dependencies published only as
-    ``manylinux2014``/``2_17`` wheels. Both tags must be passed explicitly.
-    """
+    """Normalise one tag or several into a list (recorded in the manifest)."""
     if platform is None:
         return []
     if isinstance(platform, str):
@@ -132,84 +124,72 @@ def _platform_list(platform: str | Sequence[str] | None) -> list[str]:
     return [entry for entry in platform if entry]
 
 
-def download_wheels(
+def _cache_is_ready(cache: Path) -> bool:
+    return (cache / "_cacache").is_dir()
+
+
+def download_npm_cache(
     out: Path,
     *,
-    sdk: str = "deepseek-harness-sdk",
-    platform: str | Sequence[str] | None = None,
-    python_version: str | None = None,
-    python: str = sys.executable,
+    spec: str = DEFAULT_DSH_SPEC,
+    npm: str = "npm",
     runner: Runner = _run,
-) -> list[Path]:
-    """Download the SDK closure (binary wheels only) into ``out``."""
+) -> Path:
+    """Populate an npm cache with ``spec`` and its whole dependency closure."""
     out.mkdir(parents=True, exist_ok=True)
-    argv: list[str] = [
-        python,
-        "-m",
-        "pip",
-        "download",
-        "--only-binary=:all:",
-        "--dest",
-        str(out),
-        sdk,
-    ]
-    platforms = _platform_list(platform)
-    if platforms:
-        target_python = python_version or f"{sys.version_info.major}.{sys.version_info.minor}"
-        for entry in platforms:
-            argv += ["--platform", entry]
-        argv += [
-            "--implementation",
-            "cp",
-            "--python-version",
-            target_python,
-            "--abi",
-            f"cp{target_python.replace('.', '')}",
+    with tempfile.TemporaryDirectory(prefix="dsh-npm-cache-") as staging:
+        argv = [
+            npm,
+            "install",
+            "--cache",
+            str(out),
+            "--prefix",
+            staging,
+            "-g",
+            "--ignore-scripts",
+            spec,
         ]
-    try:
-        runner(argv)
-    except subprocess.CalledProcessError as error:
-        raise BundleError(f"pip download failed: {_display(argv)}") from error
-
-    wheels = _wheel_paths(out)
-    if not any(path.name.startswith("deepseek_harness_runtime_bin-") for path in wheels):
+        try:
+            runner(argv)
+        except subprocess.CalledProcessError as error:
+            raise BundleError(f"npm cache population failed: {_display(argv)}") from error
+    if not _cache_is_ready(out):
         raise BundleError(
-            "the downloaded wheels contain no deepseek-harness-runtime-bin; "
-            "pass --platform matching the target (for example manylinux_2_28_x86_64) "
-            "and add --platform manylinux2014_x86_64 for dependencies published "
-            "with older manylinux tags"
+            f"npm did not create {out / '_cacache'}; check the npm cache configuration"
         )
-    return wheels
+    return out
 
 
 def install_dsh(
-    wheels: Path,
-    venv: Path,
+    cache: Path,
+    prefix: Path,
     *,
-    sdk: str = "deepseek-harness-sdk",
-    python: str = sys.executable,
+    spec: str = DEFAULT_DSH_SPEC,
+    npm: str = "npm",
     runner: Runner = _run,
 ) -> Path:
-    """Create a venv and install the SDK strictly from ``wheels``."""
-    if not _wheel_paths(wheels):
-        raise BundleError(f"no wheels in {wheels}; run the `wheels` subcommand first")
+    """Install dsh into ``prefix`` strictly from ``cache`` (needs Node >= 24)."""
+    if not _cache_is_ready(cache):
+        raise BundleError(f"no npm cache in {cache}; run the `wheels` subcommand first")
     try:
-        runner([python, "-m", "venv", str(venv)])
-        pip = venv_bin(venv, "pip")
         runner(
             [
-                str(pip),
+                npm,
                 "install",
-                "--no-index",
-                "--find-links",
-                str(wheels),
-                sdk,
+                "--offline",
+                "--cache",
+                str(cache),
+                "--prefix",
+                str(prefix),
+                "-g",
+                f"--allow-scripts={ALLOW_SCRIPTS}",
+                spec,
             ]
         )
     except subprocess.CalledProcessError as error:
         raise BundleError("offline dsh installation failed") from error
 
-    dsh = venv_bin(venv, "dsh")
+    dsh = prefix / "bin" / "dsh"
     if not dsh.is_file():
         raise BundleError(f"the installation did not produce {dsh}")
     if not os.access(dsh, os.X_OK):
@@ -217,39 +197,16 @@ def install_dsh(
     return dsh
 
 
-def _safe_extract(archive: zipfile.ZipFile, dest: Path) -> None:
-    root = dest.resolve()
-    for name in archive.namelist():
-        target = (dest / name).resolve()
-        if target != root and root not in target.parents:
-            raise BundleError(f"wheel entry escapes the destination: {name}")
-    archive.extractall(dest)
-
-
-def extract_runtime(wheels: Path, dest: Path) -> Path:
-    """Unpack the platform wheel and return the executable to use as `DSH_BIN`."""
-    candidates = [
-        path
-        for path in _wheel_paths(wheels)
-        if path.name.startswith("deepseek_harness_runtime_bin-")
-    ]
-    if not candidates:
-        raise BundleError(f"no runtime wheel in {wheels}")
-    dest.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(candidates[-1]) as archive:
-        _safe_extract(archive, dest)
-
-    runtime = dest / RUNTIME_PACKAGE / "runtime"
-    executables = sorted(
-        path
-        for path in runtime.glob(f"{RUNTIME_PREFIX}*")
-        if path.is_file() and not path.name.endswith("-rg")
-    )
-    if not executables:
-        raise BundleError(f"the runtime wheel has no {RUNTIME_PREFIX}* executable")
-    executable = executables[0]
-    executable.chmod(executable.stat().st_mode | 0o111)
-    return executable
+def extract_runtime(
+    cache: Path,
+    dest: Path,
+    *,
+    spec: str = DEFAULT_DSH_SPEC,
+    npm: str = "npm",
+    runner: Runner = _run,
+) -> Path:
+    """Install the npm dsh CLI from ``cache`` and return the executable for `DSH_BIN`."""
+    return install_dsh(cache, dest, spec=spec, npm=npm, runner=runner)
 
 
 def _seed_env(staging: Path, pnpm: str | None) -> dict[str, str]:
@@ -365,16 +322,15 @@ def collect(
     bundle: Path,
     *,
     images: Iterable[str] = DEFAULT_IMAGES,
-    sdk: str = "deepseek-harness-sdk",
+    sdk: str = DEFAULT_DSH_SPEC,
     platform: str | Sequence[str] | None = None,
     python_version: str | None = None,
     version: str | None = None,
     root: Path | None = None,
     plugins: Path | None = None,
     runner: Runner = _run,
-    python: str = sys.executable,
 ) -> dict:
-    """Download the wheels and `docker save` the image set into ``bundle``."""
+    """Populate the npm cache closure and `docker save` the images into ``bundle``."""
     root = root or Path(__file__).resolve().parents[1]
     bundle.mkdir(parents=True, exist_ok=True)
     selected = list(dict.fromkeys(images))
@@ -390,15 +346,11 @@ def collect(
             ) from error
         ids.append({"ref": image, "id": (result.stdout or "").strip()})
 
-    wheels_dir = bundle / WHEELS_DIR
-    wheels = download_wheels(
-        wheels_dir,
-        sdk=sdk,
-        platform=platform,
-        python_version=python_version,
-        python=python,
-        runner=runner,
-    )
+    cache_dir = bundle / NPM_CACHE_DIR
+    download_npm_cache(cache_dir, spec=sdk, runner=runner)
+    cache_archive = bundle / NPM_CACHE_TAR
+    with tarfile.open(cache_archive, "w") as tar:
+        tar.add(cache_dir, arcname=NPM_CACHE_DIR)
 
     archive = bundle / IMAGES_TAR
     try:
@@ -433,9 +385,12 @@ def collect(
         "python_version": python_version
         or f"{sys.version_info.major}.{sys.version_info.minor}",
         "images": ids,
-        "wheels": [
-            {"name": path.name, "sha256": _sha256(path)} for path in wheels
-        ],
+        "npm_cache": {
+            "name": NPM_CACHE_TAR,
+            "sha256": _sha256(cache_archive),
+            "spec": sdk,
+            "node_version": DEFAULT_NODE_VERSION,
+        },
         "files": files,
     }
     (bundle / MANIFEST_NAME).write_text(
@@ -465,12 +420,13 @@ def verify(bundle: Path) -> dict:
         expected = files[name].get("sha256")
         if expected and _sha256(path) != expected:
             raise BundleError(f"checksum mismatch for {name}")
-    for wheel in manifest.get("wheels") or []:
-        path = bundle / WHEELS_DIR / wheel["name"]
+    cache = manifest.get("npm_cache")
+    if cache:
+        path = bundle / cache["name"]
         if not path.is_file():
-            raise BundleError(f"missing wheel: {wheel['name']}")
-        if _sha256(path) != wheel["sha256"]:
-            raise BundleError(f"checksum mismatch for wheels/{wheel['name']}")
+            raise BundleError(f"missing npm cache: {cache['name']}")
+        if _sha256(path) != cache["sha256"]:
+            raise BundleError(f"checksum mismatch for {cache['name']}")
     return manifest
 
 
@@ -498,35 +454,27 @@ def _parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    wheels = sub.add_parser("wheels", help="download the dsh wheel closure")
+    wheels = sub.add_parser("wheels", help="download the dsh npm cache closure")
     wheels.add_argument("--out", type=Path, required=True)
-    wheels.add_argument("--sdk", default="deepseek-harness-sdk")
-    wheels.add_argument(
-        "--platform",
-        action="append",
-        help="target platform tag; repeat it (pip does not expand manylinux)",
-    )
-    wheels.add_argument("--python-version")
+    wheels.add_argument("--sdk", "--spec", dest="sdk", default=DEFAULT_DSH_SPEC,
+                        help="npm package spec to cache")
 
-    install = sub.add_parser("install-dsh", help="install dsh into a venv offline")
-    install.add_argument("--wheels", type=Path, required=True)
-    install.add_argument("--venv", type=Path, required=True)
-    install.add_argument("--sdk", default="deepseek-harness-sdk")
+    install = sub.add_parser("install-dsh", help="install dsh from an npm cache prefix offline")
+    install.add_argument("--wheels", "--npm-cache", dest="wheels", type=Path, required=True)
+    install.add_argument("--venv", "--prefix", dest="venv", type=Path, required=True)
+    install.add_argument("--sdk", "--spec", dest="sdk", default=DEFAULT_DSH_SPEC)
 
-    extract = sub.add_parser("extract-runtime", help="unpack the dsh executable")
-    extract.add_argument("--wheels", type=Path, required=True)
+    extract = sub.add_parser("extract-runtime", help="install the npm dsh CLI from the cache")
+    extract.add_argument("--wheels", "--npm-cache", dest="wheels", type=Path, required=True)
     extract.add_argument("--dest", type=Path, required=True)
+    extract.add_argument("--sdk", "--spec", dest="sdk", default=DEFAULT_DSH_SPEC)
 
-    collect_cmd = sub.add_parser("collect", help="download wheels and docker-save images")
+    collect_cmd = sub.add_parser("collect", help="download the npm cache and docker-save images")
     collect_cmd.add_argument("--bundle", type=Path, required=True)
     collect_cmd.add_argument("--image", action="append", dest="images")
-    collect_cmd.add_argument("--sdk", default="deepseek-harness-sdk")
-    collect_cmd.add_argument(
-        "--platform",
-        action="append",
-        help="target platform tag; repeat it (pip does not expand manylinux)",
-    )
-    collect_cmd.add_argument("--python-version")
+    collect_cmd.add_argument("--sdk", "--spec", dest="sdk", default=DEFAULT_DSH_SPEC)
+    collect_cmd.add_argument("--platform", action="append", help="legacy; recorded in the manifest")
+    collect_cmd.add_argument("--python-version", help="legacy; recorded in the manifest")
     collect_cmd.add_argument("--version")
     collect_cmd.add_argument(
         "--plugins",
@@ -556,21 +504,15 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = _run) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "wheels":
-            paths = download_wheels(
-                args.out,
-                sdk=args.sdk,
-                platform=args.platform,
-                python_version=args.python_version,
-                runner=runner,
-            )
-            print(f"downloaded {len(paths)} wheels into {args.out}")
+            cache = download_npm_cache(args.out, spec=args.sdk, runner=runner)
+            print(f"populated npm cache {cache} for {args.sdk}")
         elif args.command == "install-dsh":
             dsh = install_dsh(
-                args.wheels, args.venv, sdk=args.sdk, runner=runner
+                args.wheels, args.venv, spec=args.sdk, runner=runner
             )
             print(f"DSH_BIN={dsh}")
         elif args.command == "extract-runtime":
-            executable = extract_runtime(args.wheels, args.dest)
+            executable = extract_runtime(args.wheels, args.dest, spec=args.sdk, runner=runner)
             print(f"DSH_BIN={executable}")
         elif args.command == "collect":
             images = args.images or DEFAULT_IMAGES
@@ -586,7 +528,7 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = _run) -> int:
             )
             print(
                 f"bundle {args.bundle}: {len(manifest['images'])} images, "
-                f"{len(manifest['wheels'])} wheels"
+                f"npm cache ({manifest['npm_cache']['spec']})"
             )
         elif args.command == "dsh-plugin-seed":
             target = seed_plugins(

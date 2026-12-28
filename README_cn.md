@@ -366,7 +366,7 @@ compose 与 `just` 用的是同一套本地镜像名，拉下来的镜像无需�
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
-  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
+  --build-arg NPM_REGISTRY=https://registry.npmjs.org \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .
 docker compose up
@@ -377,7 +377,7 @@ docker compose up
 ```bash
 export BUILD_PROXY=http://127.0.0.1:7897  # 可选；不设置则直连公网
 export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
-docker compose build --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple cloud
+docker compose build --build-arg NPM_REGISTRY=https://registry.npmjs.org cloud
 docker compose up
 ```
 
@@ -388,10 +388,12 @@ docker compose up
 | `BUILD_PROXY` | _(空)_ | 构建期内 `apt`/`cargo`/`git` 使用的 HTTP(S) 代理。留空 ⇒ 直连公网。配合 `--network=host`（或 compose 的 `build.network: host`），使构建容器内 `127.0.0.1` 即宿主机侧代理（如 `127.0.0.1:7897` 的 Clash）。 |
 | `DOCKER_GID` | `998` | 拥有 `/var/run/docker.sock` 的宿主机 `docker` 组 GID；非 root 的 `aria` 用户加入该组后即可访问挂载的 socket。 |
 | `APT_MIRROR` | `mirrors.aliyun.com` | apt 镜像源 *主机名*（如 `mirrors.tuna.tsinghua.edu.cn`、`mirrors.ustc.edu.cn`）。 |
-| `PIP_INDEX_URL` | _(空 → pypi.org)_ | cloud 阶段 pip 的 PyPI 源；沙箱阶段默认是 `https://mirrors.aliyun.com/pypi/simple`。pypi.org 慢时显式传镜像地址——pip 自升级用默认 15s 超时，且不读 `BUILD_PROXY`。 |
+| `NPM_REGISTRY` | `https://registry.npmjs.org` | 两个 dsh 阶段安装 `@deepseek-ai/dsh` 使用的 npm 源。 |
+| `NODE_MIRROR` / `NODE_VERSION` | `https://nodejs.org/dist` / `24.22.3` | `dsh` 所需的 Node tarball 源与版本（>= 24.22.3）。 |
+| `DSH_NPM_SPEC` | `@deepseek-ai/dsh@0.4.0-rc.1` | `dsh` CLI 的 npm 包规格。 |
 
-> 发布工作流刻意传 `PIP_INDEX_URL=`，让 GitHub Runner 直连 pypi.org；本地 WSL
-> 构建不要照搬。`BUILD_PROXY` 只配置 apt/cargo/git，不影响 pip。
+> 发布工作流显式传 `NPM_REGISTRY=https://registry.npmjs.org`，让 GitHub Runner
+> 直连公共 npm。`BUILD_PROXY` 只配置 apt/cargo/git，不影响 npm。
 >
 > 构建使用 `network: host` 是 **Linux** 下访问 `127.0.0.1` 代理的要求。在 Docker
 > Desktop（Mac/Windows）上构建阶段不支持 host 网络——请将代理监听在 `0.0.0.0`，
@@ -481,12 +483,12 @@ docker run --rm -v "$HOME/.ariacompute/skills:/skills" alpine:3.21 chown 10001:1
 # 2) 沙箱镜像：cloud 从不自动拉取，本地没有时先构建一次
 just sandbox-image
 
-# 3) 构建 cloud 镜像：PIP_INDEX_URL 指定可达的 PyPI 镜像；BUILD_PROXY 可留空；CARGO_MIRROR 让 cargo 绕开 index.crates.io（经代理批量抓取稀疏索引会挂住）；DOCKER_GID 必须等于宿主机 docker.sock 的属组
+# 3) 构建 cloud 镜像：NPM_REGISTRY 指定可达的 npm 源；BUILD_PROXY 可留空；CARGO_MIRROR 让 cargo 绕开 index.crates.io（经代理批量抓取稀疏索引会挂住）；DOCKER_GID 必须等于宿主机 docker.sock 的属组
 docker build \
   --network=host \
   --build-arg BUILD_PROXY=http://127.0.0.1:7897 \
   --build-arg CARGO_MIRROR=sparse+https://mirrors.ustc.edu.cn/crates.io-index/ \
-  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
+  --build-arg NPM_REGISTRY=https://registry.npmjs.org \
   --build-arg DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
   -f Dockerfile -t ariacompute/agent-cloud .
 
@@ -580,21 +582,21 @@ echo "DOCKER_GID set to $DOCKER_GID"
 
 ### 8. 内网 / 气隙部署
 
-内网部署不需要改代码，但有三处默认值假设你能访问公网：沙箱镜像从 apt + PyPI
+内网部署不需要改代码，但有三处默认值假设你能访问公网：沙箱镜像从 apt + npm
 构建、思考过滤器只信任 `webpki-roots`、出网默认 `deny_all`。
 
 * **沙箱镜像**——可在联网主机上直接拉发布镜像
   （`docker pull ariacompute/agent-dsh-sandbox:latest`），也可用镜像源在线构建
-  （`--build-arg APT_MIRROR=…`、`PIP_INDEX_URL=…`、`PIP_TRUSTED_HOST=…`），或先构建一次
-  `Dockerfile.sandbox-base`，再用本地 wheel：
+  （`--build-arg APT_MIRROR=…`、`NPM_REGISTRY=…`、`NODE_MIRROR=…`），或先构建一次
+  `Dockerfile.sandbox-base`，再用本地 npm 缓存：
   `--build-arg DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest --build-arg DSH_OFFLINE=1 --network=none`。
 * **私有 CA**——把 PEM bundle 挂进 `cloud` 容器并设置 `DSH_CA_CERT`。它同时作用于
   过滤器和 `dsh` 子进程；不提供 `NODE_TLS_REJECT_UNAUTHORIZED=0` 这种开关。
-* **交付包**——`just offline-bundle` 收集全部默认镜像与沙箱镜像所需的 wheel 闭包；
+* **交付包**——`just offline-bundle` 收集全部默认镜像与沙箱镜像所需的 npm 缓存闭包；
   `just offline-verify` 校验 SHA-256，`just offline-load` 用 `docker load` 恢复
-  （绝不 pull）。宿主机模式（`DSH_SANDBOX=0`）用 `just offline-wheels-host` 与
-  `just dsh-install-offline`，因为镜像里的 Python 3.11 与宿主解释器需要不同的
-  wheel。
+  （绝不 pull）。宿主机模式（`DSH_SANDBOX=0`）在 PATH 中有 Node 24 的情况下使用
+  `just offline-wheels-host` 与 `just dsh-install-offline`，因为宿主机与镜像使用
+  各自的离线缓存。
 * **出网**——过滤器开启时模型流量由控制面发出；`DSH_THINKING_FILTER=disable`
   时需把网关主机加入 `AGENT_EGRESS_ALLOW`。
 
@@ -632,18 +634,26 @@ echo "DOCKER_GID set to $DOCKER_GID"
 | `just sandbox-image` | 构建 harness 镜像（`docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest .`）。沙箱启动前必须有；不会自动拉取。 |
 | `just dsh-sandbox-e2e` | 在真实容器里完成 `initialize` 握手（`ARIA_DSH_SANDBOX_E2E=1 cargo test -p aria-agent-dsh --test sandbox_live -- --nocapture`）；需上面的镜像与 `GATEWAY_BASE_URL`（`initialize` 不调用模型，故 `GATEWAY_API_KEY` 可选），缺前两项之一会响亮地跳过。 |
 
-**本地安装 `dsh`。** 镜像通过 `deepseek-harness-sdk`（它会拉
-`deepseek-harness-runtime-bin`）把 `dsh` 装到 `/opt/dsh/bin/dsh`。本地同样安装：
+**本地安装 `dsh`。** 镜像通过 npm CLI `@deepseek-ai/dsh`（0.4.0-rc.1，需 Node >= 24.22.3）
+把 `dsh` 装到 `/opt/dsh/bin/dsh`。本地同样安装：
 
 ```bash
 cd <仓库根目录>
-python3 -m venv .venv-dsh
-.venv-dsh/bin/pip install --upgrade pip
-.venv-dsh/bin/pip install deepseek-harness-sdk
+# 下载 Node 24.22.3+，将指定版本 npm CLI 安装到 .venv-dsh
+curl -fsSL https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz \
+  | tar -xJ -C .dsh-node --strip-components=1
+PATH="$PWD/.dsh-node/bin:$PATH" .dsh-node/bin/npm install --prefix "$PWD/.venv-dsh" -g \
+  --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs \
+  @deepseek-ai/dsh@0.4.0-rc.1
+# 把 npm 生成的 `#!/usr/bin/env node` 软链替换为指向 .dsh-node/node 的包装脚本
+rm -f .venv-dsh/bin/dsh
+printf '#!/bin/sh\nSCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nAGENT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)\nexec "$AGENT_ROOT/.dsh-node/bin/node" "$SCRIPT_DIR/../lib/node_modules/@deepseek-ai/dsh/lib/bin.js" "$@"\n' \
+  > .venv-dsh/bin/dsh
+chmod +x .venv-dsh/bin/dsh
 test -x .venv-dsh/bin/dsh && echo "dsh ready"
 ```
 
-`.env` 默认写的是镜像路径 `DSH_BIN=/opt/dsh/bin/dsh`。用上面的 venv 二进制覆盖它
+`.env` 默认写的是镜像路径 `DSH_BIN=/opt/dsh/bin/dsh`。用上面的本地二进制覆盖它
 （命令行临时覆盖，或直接修改 `.env`），然后用以下两种方式之一把 `.env` 加载进测试进程：
 
 ```bash

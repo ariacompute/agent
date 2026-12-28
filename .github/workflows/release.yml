@@ -33,9 +33,9 @@ name: Release
 #    stitches the pair into one multi-arch manifest. The per-arch tags stay
 #    published so a single platform can be pinned.
 #
-#    The images are built with `APT_MIRROR=` and `PIP_INDEX_URL=` so runners use
-#    deb.debian.org and pypi.org instead of the Aliyun defaults in the
-#    Dockerfiles. Image failures are fatal (`continue-on-error` is not used) and
+#    The images are built with `APT_MIRROR=` and `NPM_REGISTRY=https://registry.npmjs.org`
+#    so runners use deb.debian.org and public npm instead of the Aliyun defaults
+#    in the Dockerfiles. Image failures are fatal (`continue-on-error` is not used) and
 #    `images` needs `build`, so a failing test run never publishes anything.
 #
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
@@ -281,14 +281,14 @@ jobs:
             stamp_version: true
             build_args: |
               APT_MIRROR=
-              PIP_INDEX_URL=
+              NPM_REGISTRY=https://registry.npmjs.org
           - repository: agent-dsh-sandbox
             context: .
             file: Dockerfile
             target: sandbox
             build_args: |
               APT_MIRROR=
-              PIP_INDEX_URL=
+              NPM_REGISTRY=https://registry.npmjs.org
           - repository: agent-dsh-sandbox-base
             context: .
             file: Dockerfile.sandbox-base

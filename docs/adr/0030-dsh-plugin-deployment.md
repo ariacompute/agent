@@ -13,7 +13,7 @@ bundles (Cordis profile layers) cannot be expressed by a single `--patch` row:
 they carry their own `package.json`, peer dependencies, and installation order
 in `$DSH_HOME/profiles/sdk`.
 
-`deepseek-harness-sdk` 0.3.0rc2 documents persistent customization as:
+`@deepseek-ai/dsh` 0.4.0-rc.1 documents persistent customization as:
 
 ```sh
 export DSH_HOME=/absolute/path/to/isolated-dsh-home
@@ -23,8 +23,8 @@ dsh plugin --profile sdk add file:/absolute/path/to/my-plugin-bundle
 
 `dsh plugin` forwards to `pnpm add` inside `$DSH_HOME/profiles/sdk`, updating
 `package.json`, `pnpm-lock.yaml`, `node_modules` and `cordis.patch.yml`. Package
-operations need standalone Node/pnpm (`DSH_PRIMARY_RUNTIME` or `pnpm` on `PATH`);
-ordinary SDK execution does not need system Node.js.
+operations need `pnpm` on `PATH`; ordinary `dsh` execution needs Node.js
+(>= 24.22.3), which the npm CLI uses directly.
 
 A deployed agent runs **one isolated `DSH_HOME` per session** (AGENTS rule 7):
 host mode uses `<root>/.aria/dsh/<session>`, sandbox mode uses a per-session

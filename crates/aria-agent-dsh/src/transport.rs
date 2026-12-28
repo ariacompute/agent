@@ -104,7 +104,7 @@ impl StdioTransport {
         let mut child = cmd.spawn().map_err(|e| {
             CoreError::Config(format!(
                 "cannot start DeepSeek Harness `{bin}`: {e} \
-                 (install `deepseek-harness-runtime-bin` or set DSH_BIN, \
+                 (install `@deepseek-ai/dsh` with Node >= 24.22.3 or set DSH_BIN, \
                  or set ARIA_AGENT_HARNESS=native)"
             ))
         })?;

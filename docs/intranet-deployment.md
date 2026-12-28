@@ -38,15 +38,14 @@ site has a Cargo registry mirror, the cloud image can be rebuilt too —
 ```bash
 docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest \
   --build-arg APT_MIRROR=mirror.intra.example \
-  --build-arg PIP_INDEX_URL=https://pypi.intra.example/simple \
-  --build-arg PIP_TRUSTED_HOST=pypi.intra.example \
+  --build-arg NPM_REGISTRY=https://npm.intra.example \
+  --build-arg NODE_MIRROR=https://node.intra.example/dist \
   .
 ```
 
-`PIP_TRUSTED_HOST` is for a plain-HTTP mirror or one whose CA is not in the
-build image. If your base image already trusts the mirror CA (see below),
-neither it nor `PIP_CERT` is needed. `PIP_CERT` takes a path that must already
-exist **inside the build image**.
+Point `NODE_MIRROR` at an internal mirror of `https://nodejs.org/dist` and
+`NPM_REGISTRY` at an internal npm registry. If those mirrors use a private CA,
+bake it into the base image (see below).
 
 To bake a private CA into the base image (also useful for path C):
 
@@ -103,26 +102,20 @@ sandbox can pull them instead of building:
 docker pull ariacompute/agent-browser-chromium:latest   # repeat per engine
 ```
 
-The wheel closure downloaded by `collect` below still needs PyPI access; pulling
-images only replaces the local image builds.
+The npm cache downloaded by `collect` below still needs npm registry access;
+pulling images only replaces the local image builds.
 
 ```bash
-# The sandbox image runs Debian's Python 3.11, so name the ABI explicitly even
-# on amd64. Both manylinux tags are needed (pip does not expand 2_28 into 2014).
-# On arm64 use manylinux_2_28_aarch64 and manylinux2014_aarch64.
-python3 scripts/offline_bundle.py collect --bundle dist/offline \
-  --platform manylinux_2_28_x86_64 \
-  --platform manylinux2014_x86_64 \
-  --python-version 3.11
+python3 scripts/offline_bundle.py collect --bundle dist/offline
 ```
 
-`just offline-bundle` runs the same command with the `x86_64` tags; override the
-architecture with `just dsh-wheel-arch=aarch64 offline-bundle`.
+`just offline-bundle` runs the same command.
 
-`collect` verifies every default image exists locally, downloads the dsh wheel
-closure into `bundle/wheels/`, `docker save`s the image set into
-`bundle/images.tar`, and writes `manifest.json` with image IDs and SHA-256
-checksums. Pass `--image REF` (repeatable) to add or replace entries.
+`collect` verifies every default image exists locally, populates the `@deepseek-ai/dsh`
+npm cache into `bundle/npm-cache/` and archives it as `bundle/npm-cache.tar`,
+`docker save`s the image set into `bundle/images.tar`, and writes `manifest.json`
+with image IDs and SHA-256 checksums. Pass `--image REF` (repeatable) to add or
+replace entries.
 
 Move `dist/offline` to the target, then:
 
@@ -132,21 +125,16 @@ python3 scripts/offline_bundle.py load   --bundle dist/offline   # verify + dock
 ```
 
 `verify` needs no Docker and no network; it rejects a missing file, a truncated
-`images.tar` and any wheel whose hash changed. `load` then confirms each image
+`images.tar` and any archive whose hash changed. `load` then confirms each image
 in the manifest is present after `docker load`.
 
 ### C. Pure air gap: build the sandbox image with no network
 
-The sandbox stage can install `dsh` from local wheels and skip apt entirely:
+The sandbox stage can install `dsh` from the local npm cache and skip apt:
 
 ```bash
 # On the connected host (or a staging box):
-# Both manylinux spellings are required: pip does not expand 2_28 into 2014,
-# and `pydantic-core` only publishes cp311 wheels with the older tag.
-python3 scripts/offline_bundle.py wheels --out vendor/dsh-wheels \
-  --platform manylinux_2_28_x86_64 \
-  --platform manylinux2014_x86_64 \
-  --python-version 3.11
+python3 scripts/offline_bundle.py wheels --out vendor/dsh-npm-cache
 
 # Rebuild the base once, then carry it in:
 docker build -f Dockerfile.sandbox-base -t ariacompute/agent-dsh-sandbox-base:latest .
@@ -159,48 +147,34 @@ docker build --target sandbox \
   -t ariacompute/agent-dsh-sandbox:latest .
 ```
 
-`DSH_OFFLINE=1` skips `apt-get` and `pip install --upgrade`, and installs with
-`pip install --no-index --find-links /opt/wheels`. `--network=none` is the
-proof that no index was contacted. The base image supplies
-`ca-certificates`, `curl`, `git`, `python3`, `python3-venv` and `ripgrep`.
+`DSH_OFFLINE=1` skips `apt-get` and installs with
+`npm install --offline --cache /opt/npm-cache`. `--network=none` is the proof
+that no registry was contacted. The base image supplies `ca-certificates`,
+`curl`, `git`, `ripgrep` and `xz-utils`; `Dockerfile` downloads Node 24.22.3
+from `NODE_MIRROR` (override `--build-arg NODE_MIRROR=...` to serve it from a
+local mirror). To avoid that download too, bake Node into `DSH_BASE_IMAGE`.
 
-The closure must match both the **architecture** and the **Python ABI** of the
-target. `deepseek-harness-runtime-bin` is a platform wheel, and the sandbox
-image's Debian base ships Python 3.11 while a developer laptop may run 3.12:
-`--python-version` must name the interpreter inside the image, otherwise
-`pip install --no-index` fails on `pydantic-core` (the one dependency with a
-compiled wheel). For arm64 use `manylinux_2_28_aarch64` and
-`manylinux2014_aarch64`.
-
-Host mode (`DSH_SANDBOX=0`) installs into a venv on the target, so its closure
-must match **the target's Python** instead. Download it separately:
+Host mode (`DSH_SANDBOX=0`) installs into a prefix on the target, so populate
+its npm cache separately:
 
 ```bash
-python3 scripts/offline_bundle.py wheels --out dist/dsh-wheels-host
+python3 scripts/offline_bundle.py wheels --out dist/dsh-npm-cache-host
 ```
 
-### Host mode without Python packages on the target
+### Host mode without registry access on the target
 
-`install-dsh` creates a venv and installs strictly from the host closure
-(`dist/dsh-wheels-host`, **not** the image closure in `dist/offline/wheels`):
+`install-dsh` installs Node-based `dsh` strictly from the host cache
+(`dist/dsh-npm-cache-host`, **not** the image cache in `dist/offline/npm-cache`).
+Node 24.22.3+ must be available on `PATH`:
 
 ```bash
 python3 scripts/offline_bundle.py install-dsh \
-  --wheels dist/dsh-wheels-host --venv /opt/aria/dsh-venv
-# prints DSH_BIN=/opt/aria/dsh-venv/bin/dsh
+  --wheels dist/dsh-npm-cache-host --venv /opt/aria/dsh
+# prints DSH_BIN=/opt/aria/dsh/bin/dsh
 ```
 
-If the target has no Python, `extract-runtime` unpacks the platform wheel and
-returns the Node SEA executable directly:
-
-```bash
-python3 scripts/offline_bundle.py extract-runtime \
-  --wheels dist/dsh-wheels-host --dest /opt/aria/dsh
-# prints DSH_BIN=/opt/aria/dsh/deepseek_harness_runtime/runtime/deepseek-harness-sdk-runtime-linux-x64
-```
-
-Point `DSH_BIN` at that path with `DSH_SANDBOX=0`. The `-rg` sidecar must stay
-next to the executable (the wheel layout already puts it there).
+`extract-runtime` performs the same offline install into an explicit directory
+and returns the `dsh` entry point for `DSH_BIN` with `DSH_SANDBOX=0`.
 
 ## 3. Private CA for the HTTPS gateway
 
@@ -301,9 +275,7 @@ DSH_PLUGINS=file:/opt/dsh-plugins/my-plugin,file:/opt/dsh-plugins/another-plugin
 
 ```bash
 python3 scripts/offline_bundle.py collect --bundle dist/offline \
-  --plugins vendor/dsh-plugins \
-  --platform manylinux_2_28_x86_64 --platform manylinux2014_x86_64 \
-  --python-version 3.11
+  --plugins vendor/dsh-plugins
 ```
 
 `verify` checks the SHA-256 of every archived plugin file; on the target host
@@ -400,9 +372,9 @@ DSH_HOME=/tmp/dsh-home DSH_CA_CERT=/etc/aria/ca.pem "$DSH_BIN" --profile sdk
 | Cloud image build sits on `Updating crates.io index`, then fails with `SSL connect error` / `unexpected eof while reading` | the index answers single requests but cargo's bulk sparse fetch through the site proxy never completes | rebuild with a registry mirror: `--build-arg CARGO_MIRROR=sparse+<index-url>/` |
 | `SELF_SIGNED_CERT_IN_CHAIN` from `dsh` only | CA not uploaded to the session (sandbox) or not on the host path (host mode) | check `<DSH_SANDBOX_ROOT>/ca.pem` in the session volume; check the host file |
 | Boot: sandbox image is missing | image never built or loaded on this host | path A/B/C above; the control plane does not pull |
-| `pip download` produced no `deepseek_harness_runtime_bin` wheel | missing or wrong `--platform` | pass the target's tag, e.g. `manylinux_2_28_x86_64` |
-| `wheels` resolved to `deepseek-harness-sdk 0.0.0.dev0` | only the 2_28 tag was given, so `pydantic-core` had no candidate | add `--platform manylinux2014_x86_64` (or `…aarch64`) |
-| `No matching distribution found` during `DSH_OFFLINE=1` | `vendor/dsh-wheels` empty, wrong arch, or wrong `--python-version` (the image is Python 3.11) | rerun `wheels` with both platform tags and `--python-version 3.11`, rebuild |
+| `npm did not create .../npm-cache/_cacache` | npm cache disabled or `--cache` overridden | rerun `wheels` without `npm_config_cache` overrides |
+| `npm error code ENOTCACHED` during `DSH_OFFLINE=1` | `vendor/dsh-npm-cache` empty or built for another spec | rerun `wheels` with matching `--spec`, rebuild |
+| `dsh` fails with `engines.node` / syntax error | Node on `PATH` older than 24.22.3 | install Node >= 24.22.3 or set `NODE_VERSION`/`NODE_MIRROR` |
 | `image ... is still missing after load` | `images.tar` from another host/repo | re-run `collect`, keep the tags identical |
 | Sandbox cannot reach the thinking filter | filter bound to loopback | set `DSH_THINKING_FILTER_BIND` and a reachable `DSH_THINKING_FILTER_URL` |
 | Request-rewrite knobs have no effect | `DSH_THINKING_FILTER=disable` or empty `GATEWAY_BASE_URL` (proxy never starts) | check the boot warning; enable the filter and set `GATEWAY_BASE_URL` |
@@ -422,12 +394,11 @@ DSH_HOME=/tmp/dsh-home DSH_CA_CERT=/etc/aria/ca.pem "$DSH_BIN" --profile sdk
   `navigate` / `extract` could not work.
 * One bundle is shared by the filter and `dsh`; per-endpoint trust is not
   configurable.
-* On a `dsh` upgrade, re-check that the new Node SEA runtime still honours
-  `NODE_EXTRA_CA_CERTS`, and regenerate the wheel closure (`wheels` /
-  `collect`) — the platform tag of the runtime wheel can change.
-* The sandbox-image closure (`vendor/dsh-wheels`, Python 3.11) and the
-  host-mode closure (`dist/dsh-wheels-host`, target Python) are different
-  directories. A single directory only works when both interpreters share an
-  ABI; do not point `install-dsh` at the image closure.
+* On a `dsh` upgrade, re-check that the new Node-based runtime still honours
+  `NODE_EXTRA_CA_CERTS`, and regenerate the npm cache closure (`wheels` /
+  `collect`) — the `engines.node` requirement can change.
+* The sandbox-image closure (`vendor/dsh-npm-cache`) and the host-mode closure
+  (`dist/dsh-npm-cache-host`) are separate caches; do not point `install-dsh` at
+  the image closure when their target architectures differ.
 * `web_fetch` / `web_search` remain public-target only; they are not an
   intranet HTTP client.
