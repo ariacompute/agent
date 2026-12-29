@@ -1433,10 +1433,19 @@ fn route_paths(source: &str) -> Vec<&str> {
     paths
 }
 
-/// Every markdown document in the repository, except build output and the
-/// plan files of other assessments kept under `.codebuddy/`.
+/// Every markdown document in the repository, except build output, the
+/// plan files of other assessments kept under `.codebuddy/`, and gitignored
+/// local runtime installs (their bundled npm/Node docs are not agent docs).
 fn markdown_docs(root: &Path) -> Vec<PathBuf> {
-    const SKIP: [&str; 4] = [".git", "target", "dist", ".codebuddy"];
+    const SKIP: [&str; 7] = [
+        ".git",
+        "target",
+        "dist",
+        ".codebuddy",
+        ".dsh-node",
+        ".venv-dsh",
+        "node_modules",
+    ];
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1456,6 +1465,25 @@ fn markdown_docs(root: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+#[test]
+fn markdown_docs_skips_gitignored_local_runtime_installs() {
+    let root = tempfile::tempdir().unwrap();
+    for dir in [
+        "docs",
+        ".dsh-node/lib/node_modules/npm/docs",
+        ".venv-dsh/lib/node_modules/pkg",
+        "node_modules/pkg",
+    ] {
+        let path = root.path().join(dir);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("npm-audit.md"), "`/v1/keys`").unwrap();
+    }
+    assert_eq!(
+        markdown_docs(root.path()),
+        vec![root.path().join("docs/npm-audit.md")]
+    );
 }
 
 fn is_path_char(c: char) -> bool {
