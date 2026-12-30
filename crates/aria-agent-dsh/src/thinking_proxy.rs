@@ -29,8 +29,10 @@
 //! forwarded requests (inserting it when absent) when long high-effort streams
 //! get truncated upstream. `DSH_THINKING_FILTER_STREAM_RETRIES` buffers SSE
 //! responses and retries upstream streams that fail or end without
-//! `message_stop` before dsh sees them. All knobs are parsed at boot
-//! independently of whether the proxy starts, so invalid values fail at boot
+//! `message_stop` before dsh sees them; each retry is a new upstream request
+//! (and can be billed again), and when retries are exhausted the last buffered
+//! stream is forwarded as-is, so a truncated turn can still reach dsh. All
+//! knobs are parsed at boot independently of whether the proxy starts, so invalid values fail at boot
 //! in every mode.
 
 use std::collections::BTreeSet;
@@ -976,6 +978,61 @@ fn build_upstream_request(
         .body(body.to_vec()))
 }
 
+/// Identity was requested; anything else means the body cannot be inspected,
+/// so refuse rather than forward a block the adapter will choke on.
+fn ensure_inspectable_response(headers: &HeaderMap) -> Result<(), CoreError> {
+    if headers
+        .get(CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.trim().is_empty() && !value.eq_ignore_ascii_case("identity"))
+    {
+        return Err(CoreError::Model(
+            "upstream response is content-encoded; cannot filter redacted blocks".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn response_content_type(headers: &HeaderMap) -> String {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Forward a non-SSE response (including an upstream error returned on a retry)
+/// with its own status, content-type and body instead of the first attempt's.
+async fn forward_non_sse_response<S>(
+    stream: &mut S,
+    response: reqwest::Response,
+) -> Result<(), CoreError>
+where
+    S: AsyncWrite + Unpin,
+{
+    let status = response.status();
+    let headers = response.headers().clone();
+    let content_type = response_content_type(&headers);
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(model_err("upstream body failed"))?;
+    let mut body = bytes.to_vec();
+    let mut removed_response = 0;
+    if content_type.contains("json") && !body.is_empty() {
+        if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
+            removed_response = strip_redacted_from_response_json(&mut value);
+            if removed_response > 0 {
+                body =
+                    serde_json::to_vec(&value).map_err(model_err("cannot serialize response"))?;
+            }
+        }
+    }
+    write_response(stream, status, &headers, &body).await?;
+    tracing::debug!(removed_response, "proxy forwarded");
+    Ok(())
+}
+
 async fn handle_connection<S>(
     stream: &mut S,
     client: &Client,
@@ -1037,31 +1094,29 @@ where
         .map_err(model_err("upstream request failed"))?;
     let status = response.status();
     let response_headers = response.headers().clone();
-    // Identity was requested; anything else means the body cannot be inspected,
-    // so refuse rather than forward a block the adapter will choke on.
-    if response_headers
-        .get(CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| !value.trim().is_empty() && !value.eq_ignore_ascii_case("identity"))
-    {
-        return Err(CoreError::Model(
-            "upstream response is content-encoded; cannot filter redacted blocks".into(),
-        ));
-    }
-    let content_type = response_headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    ensure_inspectable_response(&response_headers)?;
+    let content_type = response_content_type(&response_headers);
 
     if content_type.contains("text/event-stream") {
         if stream_retries > 0 && status.is_success() {
             let mut attempts = 0;
             let mut current = response;
             loop {
+                let status = current.status();
+                let current_headers = current.headers().clone();
+                ensure_inspectable_response(&current_headers)?;
+                // A retry may answer with an error or a non-SSE body. Forward it
+                // with its own status/content-type: the first attempt's 200 +
+                // text/event-stream must not mask an upstream failure.
+                if !status.is_success()
+                    || !response_content_type(&current_headers).contains("text/event-stream")
+                {
+                    #[rustfmt::skip] tracing::warn!(attempts, %status, "thinking filter proxy retry returned a non-SSE response; forwarding it");
+                    return forward_non_sse_response(stream, current).await;
+                }
                 match collect_sse(current).await {
                     Ok((sse_body, removed, true)) => {
-                        write_response(stream, status, &response_headers, &sse_body).await?;
+                        write_response(stream, status, &current_headers, &sse_body).await?;
                         #[rustfmt::skip] tracing::debug!(removed_request, removed, attempts, "thinking filter proxy buffered a complete stream");
                         return Ok(());
                     }
@@ -1076,7 +1131,9 @@ where
                                     .map_err(model_err("upstream request failed"))?;
                             continue;
                         }
-                        write_response(stream, status, &response_headers, &sse_body).await?;
+                        // Retries are exhausted: fail open with the last buffered
+                        // stream, which may still be truncated.
+                        write_response(stream, status, &current_headers, &sse_body).await?;
                         #[rustfmt::skip] tracing::debug!(removed_request, removed, attempts, "thinking filter proxy gave up on truncated stream");
                         return Ok(());
                     }
@@ -1102,24 +1159,7 @@ where
         return Ok(());
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(model_err("upstream body failed"))?;
-    let mut body = bytes.to_vec();
-    let mut removed_response = 0;
-    if content_type.contains("json") && !body.is_empty() {
-        if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
-            removed_response = strip_redacted_from_response_json(&mut value);
-            if removed_response > 0 {
-                body =
-                    serde_json::to_vec(&value).map_err(model_err("cannot serialize response"))?;
-            }
-        }
-    }
-    write_response(stream, status, &response_headers, &body).await?;
-    tracing::debug!(removed_request, removed_response, "proxy forwarded");
-    Ok(())
+    forward_non_sse_response(stream, response).await
 }
 
 #[cfg(test)]
@@ -1592,6 +1632,7 @@ mod tests {
         Sse(Vec<u8>),
         EncodedJson(String),
         Plain(String),
+        ErrorJson(String, String),
         TruncatedSse,
         IncompleteSse,
         Sequence(Vec<UpstreamReply>),
@@ -1615,8 +1656,18 @@ mod tests {
         extra: Option<(&str, &str)>,
         body: &[u8],
     ) {
+        write_http_with_status(stream, "200 OK", content_type, extra, body).await;
+    }
+
+    async fn write_http_with_status(
+        stream: &mut TcpStream,
+        status: &str,
+        content_type: &str,
+        extra: Option<(&str, &str)>,
+        body: &[u8],
+    ) {
         let mut head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
             body.len()
         );
         if let Some((name, value)) = extra {
@@ -1677,6 +1728,16 @@ mod tests {
             }
             UpstreamReply::Plain(body) => {
                 write_http(&mut stream, "text/plain", None, body.as_bytes()).await;
+            }
+            UpstreamReply::ErrorJson(status, body) => {
+                write_http_with_status(
+                    &mut stream,
+                    &status,
+                    "application/json",
+                    None,
+                    body.as_bytes(),
+                )
+                .await;
             }
             UpstreamReply::Sse(body) => {
                 write_http(&mut stream, "text/event-stream", None, &body).await;
@@ -2294,6 +2355,46 @@ mod tests {
             .expect("handled");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(!response.contains("message_stop"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn proxy_preserves_a_non_sse_error_returned_on_retry() {
+        let body = json!({"model": "m", "stream": true, "messages": []}).to_string();
+        let request = post_request("/anthropic/v1/messages", &body);
+
+        let (upstream, _) = spawn_upstream(UpstreamReply::Sequence(vec![
+            UpstreamReply::IncompleteSse,
+            UpstreamReply::ErrorJson(
+                "500 Internal Server Error".into(),
+                r#"{"error":"upstream exploded"}"#.into(),
+            ),
+        ]))
+        .await;
+        let response = run_connection_with_options(request.as_bytes(), upstream, None, None, 1)
+            .await
+            .expect("handled");
+        assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+        assert!(
+            response.contains("content-type: application/json"),
+            "{response}"
+        );
+        assert!(response.contains("upstream exploded"), "{response}");
+        assert!(!response.contains("text/event-stream"), "{response}");
+
+        let (upstream, _) = spawn_upstream(UpstreamReply::Sequence(vec![
+            UpstreamReply::IncompleteSse,
+            UpstreamReply::Json(r#"{"error":"not sse"}"#.into()),
+        ]))
+        .await;
+        let response = run_connection_with_options(request.as_bytes(), upstream, None, None, 1)
+            .await
+            .expect("handled");
+        assert!(
+            response.contains("content-type: application/json"),
+            "{response}"
+        );
+        assert!(response.contains("not sse"), "{response}");
+        assert!(!response.contains("text/event-stream"), "{response}");
     }
 
     #[tokio::test]

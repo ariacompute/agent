@@ -298,8 +298,11 @@ kept as an explicit `native` fallback (ADR-0019).
      Messages requests (`/v1/messages`, `/anthropic/v1/messages`) only.
      `DSH_THINKING_FILTER_STREAM_RETRIES` (`0..=5`, default `0`) buffers
      upstream SSE responses and retries streams that fail or end
-     without `message_stop` before dsh sees them. All three knobs are parsed at
-     boot regardless of filter mode or `GATEWAY_BASE_URL` (malformed values fail
+     without `message_stop` before dsh sees them; each retry is a new upstream
+     request (and may be billed again), and after exhausting retries the last
+     buffered stream is forwarded as-is (a truncated turn can still reach dsh).
+     All three knobs are parsed at boot regardless of filter mode or
+     `GATEWAY_BASE_URL` (malformed values fail
      boot), and are ignored with a warning when the proxy does not start. On a dsh upgrade only
      `aria-agent-dsh/src/event_map.rs` should need changes. See ADR-0019.
 

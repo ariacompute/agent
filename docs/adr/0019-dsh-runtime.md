@@ -36,8 +36,11 @@ Constraints that made this non-trivial:
 ### 1. dsh is an external child process, not vendored code
 
 `dsh --profile sdk` is spawned and driven over **newline-delimited JSON-RPC 2.0
-on stdio** (the protocol the official Python SDK uses; the SDK ships the runtime
-binary in `deepseek-harness-runtime-bin`, so no system Node.js is involved).
+on stdio** (the protocol the official SDK uses). The runtime is the npm CLI
+`@deepseek-ai/dsh` (default `@deepseek-ai/dsh@0.4.0-rc.1`), which requires
+Node >= 24.22.3 — the `sandbox` image bakes Node at `/opt/dsh/bin/node` and
+symlinks `dsh` to `/usr/local/bin/dsh`, while host deployments install the npm
+package or point `DSH_BIN` at an existing binary.
 We deliberately do **not** depend on third-party gateway plugins: the default
 runtime must not be built on non-official middleware, and stdio needs no port,
 no auth plane and no plugin install.
@@ -207,9 +210,10 @@ pipelines together would double-execute side effects and is not supported.
 
 ## Consequences
 
-- Deployments need the runtime installed: `pip install deepseek-harness-sdk`
-  (pulls `deepseek-harness-runtime-bin`) or set `DSH_BIN`. Missing binary ⇒ boot
-  or first-turn failure with an install hint.
+- Deployments need Node >= 24.22.3 and the npm CLI installed (`npm install -g @deepseek-ai/dsh`),
+  or use the `ariacompute/agent-dsh-sandbox` image, which bakes both Node and
+  `dsh`; alternatively set `DSH_BIN` to an existing binary. A missing binary ⇒
+  boot or first-turn failure with an install hint.
 - dsh must be pointed at a provider: `GATEWAY_BASE_URL` + `GATEWAY_API_KEY`
   (any OpenAI-compatible endpoint, e.g. Alibaba Model Studio), with
   `GATEWAY_MODEL` optionally pinning the model id. The deployment bridges these

@@ -36,7 +36,8 @@ name: Release
 #    The images are built with `APT_MIRROR=` and `NPM_REGISTRY=https://registry.npmjs.org`
 #    so runners use deb.debian.org and public npm instead of the Aliyun defaults
 #    in the Dockerfiles. Image failures are fatal (`continue-on-error` is not used) and
-#    `images` needs `build`, so a failing test run never publishes anything.
+#    `images` needs both `build` and `coverage-snapshot`, so a failing test run
+#    or a stale coverage snapshot never publishes anything.
 #
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
 #   - ARIACOMPUTE_TOKEN:  GitHub PAT with `packages:write` (GHCR) and write
@@ -246,12 +247,33 @@ jobs:
             ${{ env.FFI_ASSET_PATH }}
           token: ${{ secrets.ARIACOMPUTE_TOKEN }}
 
+  # The 100%-line-coverage gate also guards the committed snapshot in
+  # docs/coverage.md. Running it at the release point prevents a tag from
+  # shipping a snapshot that is stale against its own code (v33 N33-3).
+  coverage-snapshot:
+    name: Coverage snapshot contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check coverage snapshot
+        run: ./scripts/coverage.sh --check-snapshot
+
   # One row per image and architecture. Native runners instead of QEMU: the two
   # Rust images compile the workspace inside Docker, which is far too slow under
   # emulation, and the dsh runtime wheel ships an aarch64 build.
   images:
     name: Image ${{ matrix.image.repository }} (${{ matrix.arch }})
-    needs: build
+    needs: [build, coverage-snapshot]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -523,7 +545,7 @@ jobs:
   # Language package publishes are fail-pass: must not block CLI/assets.
   publish-packages:
     name: Publish language packages (fail-pass)
-    needs: build
+    needs: [build, coverage-snapshot]
     runs-on: ubuntu-latest
     continue-on-error: true
     permissions:

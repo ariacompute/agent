@@ -147,12 +147,13 @@ docker build --target sandbox \
   -t ariacompute/agent-dsh-sandbox:latest .
 ```
 
-`DSH_OFFLINE=1` skips `apt-get` and installs with
+`DSH_OFFLINE=1` skips `apt-get`, skips the Node download, and installs with
 `npm install --offline --cache /opt/npm-cache`. `--network=none` is the proof
-that no registry was contacted. The base image supplies `ca-certificates`,
-`curl`, `git`, `ripgrep` and `xz-utils`; `Dockerfile` downloads Node 24.22.3
-from `NODE_MIRROR` (override `--build-arg NODE_MIRROR=...` to serve it from a
-local mirror). To avoid that download too, bake Node into `DSH_BASE_IMAGE`.
+that no registry or Node mirror was contacted. `Dockerfile.sandbox-base`
+supplies `ca-certificates`, `curl`, `git`, `ripgrep`, `xz-utils` and Node
+24.22.3 at `/opt/dsh/bin/node` (override `--build-arg NODE_VERSION=...` /
+`NODE_MIRROR=...` when building the base). A custom `DSH_BASE_IMAGE` must bake
+Node there too, or the offline build fails with an actionable message.
 
 Host mode (`DSH_SANDBOX=0`) installs into a prefix on the target, so populate
 its npm cache separately:
@@ -246,7 +247,10 @@ DSH_THINKING_FILTER_STREAM_RETRIES=3
   When set, `reasoning_effort` is inserted if absent and replaced otherwise.
 * `DSH_THINKING_FILTER_STREAM_RETRIES`: an integer in `0..=5` (default `0`).
   When non-zero, SSE responses are buffered until `message_stop` and retried on
-  upstream failure or premature EOF so dsh never sees a truncated turn.
+  upstream failure or premature EOF before being handed to dsh. Each retry is a
+  new upstream request (and may be billed again); if all retries are exhausted,
+  the last buffered stream is forwarded as-is, so dsh can still see a truncated
+  turn.
 
 All three knobs are parsed at boot independently of `DSH_THINKING_FILTER` and
 `GATEWAY_BASE_URL`, so a malformed value fails boot in every mode. With

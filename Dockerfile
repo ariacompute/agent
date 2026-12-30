@@ -17,8 +17,9 @@
 # would make `--target sandbox` compile the whole workspace and need crates.io.
 #
 # Air-gapped builds reuse a pre-built base (`ariacompute/agent-dsh-sandbox-base:latest`,
-# produced by `Dockerfile.sandbox-base`) and install dsh from `vendor/dsh-npm-cache`
-# with `--build-arg DSH_OFFLINE=1`, so neither apt nor npm is contacted.
+# produced by `Dockerfile.sandbox-base`, which bakes Node into `/opt/dsh/bin`)
+# and install dsh from `vendor/dsh-npm-cache` with `--build-arg DSH_OFFLINE=1`,
+# so neither apt, the Node mirror, nor npm is contacted.
 ARG DSH_BASE_IMAGE=debian:bookworm-slim
 FROM ${DSH_BASE_IMAGE} AS sandbox
 
@@ -58,21 +59,30 @@ ARG DSH_NPM_SPEC=@deepseek-ai/dsh@0.4.0-rc.1
 ARG NPM_REGISTRY=https://registry.npmjs.org
 # `dsh` is the npm CLI `@deepseek-ai/dsh`; it needs Node >= 24.22.3. Pin with
 # `--build-arg DSH_NPM_SPEC=@deepseek-ai/dsh@X.Y`.
-# `DSH_OFFLINE=1` installs strictly from `/opt/npm-cache`; a missing package
-# fails the build instead of silently reaching for a registry.
+# `DSH_OFFLINE=1` installs strictly from `/opt/npm-cache` and expects Node baked
+# into `DSH_BASE_IMAGE` at `/opt/dsh/bin/node` (as `Dockerfile.sandbox-base`
+# does); a missing package or Node fails the build instead of silently reaching
+# for a registry or mirror.
 RUN mkdir -p /opt/dsh \
     && export PATH="/opt/dsh/bin:${PATH}" \
     && if [ -n "${BUILD_PROXY}" ]; then \
         export HTTP_PROXY="${BUILD_PROXY}" HTTPS_PROXY="${BUILD_PROXY}" \
                http_proxy="${BUILD_PROXY}" https_proxy="${BUILD_PROXY}"; \
     fi \
-    && case "${TARGETARCH:-amd64}" in \
-        amd64) node_arch=x64 ;; \
-        arm64) node_arch=arm64 ;; \
-        *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL --retry 3 "${NODE_MIRROR%/}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
-        | tar -xJ -C /opt/dsh --strip-components=1 \
+    && if [ "${DSH_OFFLINE}" = "1" ]; then \
+        if [ ! -x /opt/dsh/bin/node ] || [ ! -x /opt/dsh/bin/npm ]; then \
+            echo "DSH_OFFLINE=1 requires Node >= ${NODE_VERSION} baked into DSH_BASE_IMAGE at /opt/dsh/bin/node; build Dockerfile.sandbox-base on a connected host first" >&2; \
+            exit 1; \
+        fi; \
+    else \
+        case "${TARGETARCH:-amd64}" in \
+            amd64) node_arch=x64 ;; \
+            arm64) node_arch=arm64 ;; \
+            *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+        esac; \
+        curl -fsSL --retry 3 "${NODE_MIRROR%/}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
+            | tar -xJ -C /opt/dsh --strip-components=1; \
+    fi \
     && if [ "${DSH_OFFLINE}" = "1" ]; then \
         /opt/dsh/bin/npm install --offline --cache /opt/npm-cache --prefix /opt/dsh -g \
             --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs \
@@ -173,9 +183,11 @@ CMD ["sh", "-c", "while true; do sleep 3600; done"]
 #                 https://nodejs.org/dist and 24.22.3) for `@deepseek-ai/dsh`.
 #   * NPM_REGISTRY  npm registry for the dsh CLI (default https://registry.npmjs.org).
 #   * DSH_NPM_SPEC  Package spec to install (default @deepseek-ai/dsh@0.4.0-rc.1).
-#   * DSH_OFFLINE=1  Install dsh from `vendor/dsh-npm-cache` with `--offline`.
-#                 Combine with `DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest`
-#                 (`Dockerfile.sandbox-base`) to skip apt as well.
+#   * DSH_OFFLINE=1  Install dsh from `vendor/dsh-npm-cache` with `--offline`
+#                 and skip the Node download, requiring Node baked into the base
+#                 image at `/opt/dsh/bin/node`. Combine with
+#                 `DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest`
+#                 (`Dockerfile.sandbox-base`, which bakes Node) to skip apt too.
 #   * DSH_BASE_IMAGE  Base image for the sandbox stage (default
 #                 debian:bookworm-slim).
 # ---------------------------------------------------------------------------
@@ -333,13 +345,20 @@ RUN mkdir -p /opt/dsh \
         export HTTP_PROXY="${BUILD_PROXY}" HTTPS_PROXY="${BUILD_PROXY}" \
                http_proxy="${BUILD_PROXY}" https_proxy="${BUILD_PROXY}"; \
     fi \
-    && case "${TARGETARCH:-amd64}" in \
-        amd64) node_arch=x64 ;; \
-        arm64) node_arch=arm64 ;; \
-        *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL --retry 3 "${NODE_MIRROR%/}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
-        | tar -xJ -C /opt/dsh --strip-components=1 \
+    && if [ "${DSH_OFFLINE}" = "1" ]; then \
+        if [ ! -x /opt/dsh/bin/node ] || [ ! -x /opt/dsh/bin/npm ]; then \
+            echo "DSH_OFFLINE=1 requires Node >= ${NODE_VERSION} baked into the base image at /opt/dsh/bin/node" >&2; \
+            exit 1; \
+        fi; \
+    else \
+        case "${TARGETARCH:-amd64}" in \
+            amd64) node_arch=x64 ;; \
+            arm64) node_arch=arm64 ;; \
+            *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+        esac; \
+        curl -fsSL --retry 3 "${NODE_MIRROR%/}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
+            | tar -xJ -C /opt/dsh --strip-components=1; \
+    fi \
     && if [ "${DSH_OFFLINE}" = "1" ]; then \
         /opt/dsh/bin/npm install --offline --cache /opt/npm-cache --prefix /opt/dsh -g \
             --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs \

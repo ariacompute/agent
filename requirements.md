@@ -685,13 +685,14 @@ built from apt + PyPI, the thinking filter trusts only the compiled-in
   gateway certificate is never downgraded to a warning.
 * **Offline sandbox image.** `Dockerfile`'s `sandbox` stage accepts
   `DSH_BASE_IMAGE`, `DSH_OFFLINE`, `NODE_VERSION`, `NODE_MIRROR`, `TARGETARCH`
-  and `DSH_NPM_SPEC`; `DSH_OFFLINE=1` skips apt and installs with
-  `npm install --offline --cache /opt/npm-cache`. `COPY vendor/dsh-npm-cache
-  /opt/npm-cache` runs in every build (the directory is committed with a
-  `.gitkeep`; `_cacache` is ignored). `Dockerfile.sandbox-base` produces the
-  pre-built base for a site with no apt source, and the cloud runtime stage
-  accepts the same offline arguments. A build with `--network=none` must
-  succeed.
+  and `DSH_NPM_SPEC`; `DSH_OFFLINE=1` skips apt and the Node download, and
+  installs with `npm install --offline --cache /opt/npm-cache`. `COPY
+  vendor/dsh-npm-cache /opt/npm-cache` runs in every build (the directory is
+  committed with a `.gitkeep`; `_cacache` is ignored). `Dockerfile.sandbox-base`
+  produces the pre-built base for a site with no apt source, baking Node into
+  `/opt/dsh/bin`, and the cloud runtime stage accepts the same offline
+  arguments. A build with `--network=none` must succeed when `DSH_BASE_IMAGE`
+  provides Node (as `Dockerfile.sandbox-base` does).
 * **One bundle.** `scripts/offline_bundle.py` (stdlib, injected command runner)
   provides `wheels`, `install-dsh`, `extract-runtime`, `collect`, `verify` and
   `load`. `collect` refuses a missing image rather than pulling it, saves the

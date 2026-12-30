@@ -1712,3 +1712,53 @@ fn the_two_bridge_mutating_tool_lists_stay_in_sync() {
          update both bridges together (the dsh path has no approval broker)"
     );
 }
+
+/// v33 N33-1: the `--network=none` recipe in `docs/intranet-deployment.md`
+/// starts from `Dockerfile.sandbox-base`. That base must bake Node, and the
+/// sandbox stage must gate its Node download behind the online branch so an
+/// air-gapped build makes no network request and fails with an actionable
+/// message when given a Node-less base.
+#[test]
+fn the_air_gap_base_bakes_node_and_offline_skips_the_download() {
+    let base = read("Dockerfile.sandbox-base");
+    let dockerfile = read("Dockerfile");
+    let stage = dockerfile_stage(&dockerfile, " AS sandbox\n");
+
+    let offline = stage
+        .find("if [ \"${DSH_OFFLINE}\" = \"1\" ]; then")
+        .expect("sandbox stage has no DSH_OFFLINE branch");
+    let download = stage
+        .find("curl -fsSL --retry 3 \"${NODE_MIRROR")
+        .expect("sandbox stage has no Node download");
+    assert!(
+        download > offline,
+        "the Node download must sit inside the online branch of DSH_OFFLINE"
+    );
+    assert!(
+        stage.contains("requires Node >= "),
+        "DSH_OFFLINE=1 must explain a missing Node in DSH_BASE_IMAGE"
+    );
+    assert!(
+        base.contains("/opt/dsh/bin") && base.contains("node-v${NODE_VERSION}"),
+        "Dockerfile.sandbox-base must bake Node into /opt/dsh/bin"
+    );
+}
+
+/// v33 N33-3: a release must not ship a stale `docs/coverage.md` snapshot.
+/// The release workflow's own gate runs the same check as CI, and publishing
+/// jobs depend on it.
+#[test]
+fn the_release_gate_checks_the_coverage_snapshot() {
+    let release = read(".github/workflows/release.yml");
+    assert!(
+        workflow_job(&release, "coverage-snapshot")
+            .contains("./scripts/coverage.sh --check-snapshot"),
+        "the release coverage job must run the snapshot contract check"
+    );
+    for job in ["images", "publish-packages"] {
+        assert!(
+            workflow_job(&release, job).contains("coverage-snapshot"),
+            "`{job}` must wait for the coverage snapshot contract"
+        );
+    }
+}
