@@ -123,8 +123,8 @@
 | 项 | 事实 | 证据 |
 | --- | --- | --- |
 | 沙箱默认镜像 | `alpine:latest`（musl） | `lib.rs:638-641` |
-| 云镜像 | `debian:bookworm-slim`，非 root 用户 `aria`（uid 10001） | `Dockerfile:308-309`、`Dockerfile:391-393`、`Dockerfile:418-419`、`Dockerfile:432` |
-| dsh 安装 | Node >= 24.22.3 解压到 `/opt/dsh` 后 `npm install -g @deepseek-ai/dsh@0.4.0-rc.2`，`DSH_BIN=/opt/dsh/bin/dsh`、`DSH_HOME_ROOT=/app/.aria/dsh`；独立沙箱镜像把 `dsh` 软链到 `/usr/local/bin/dsh` | `Dockerfile:63-100`、`Dockerfile:350-390`、`Dockerfile:391-393` |
+| 云镜像 | `debian:bookworm-slim`，非 root 用户 `aria`（uid 10001） | `Dockerfile:310-311`、`Dockerfile:393-395`、`Dockerfile:420-421`、`Dockerfile:434` |
+| dsh 安装 | Node >= 24.22.3 解压到 `/opt/dsh` 后 `npm install -g @deepseek-ai/dsh@0.4.0-rc.2`，`DSH_BIN=/opt/dsh/bin/dsh`、`DSH_HOME_ROOT=/app/.aria/dsh`；独立沙箱镜像把 `dsh` 软链到 `/usr/local/bin/dsh` | `Dockerfile:65-102`、`Dockerfile:352-392`、`Dockerfile:393-395` |
 | 结论 | **沙箱容器不是云服务镜像**，容器内没有 dsh；且 dsh 依赖 glibc 版 Node 24，不能直接塞进 alpine【推，前提：官方 Node tarball 是 glibc 构建，`Dockerfile` 选 debian 基础镜像即为此】 | 同上 |
 
 ### 1.7 当前"工具在哪个世界"（native 循环）
@@ -289,7 +289,7 @@
 - dsh 会话（默认配置）在宿主进程内执行工具，隔离只到 `read-only | workspace-write | danger-full-access`
   三档权限（`crates/aria-agent-dsh/src/runtime.rs:30-34`、`crates/aria-agent-cloud/src/main.rs:221-228`）；
   这是 dsh 自己的策略判断，不是内核/容器边界【证】。
-- 云进程以非 root `aria` 运行（`Dockerfile:418-432`），所以 dsh 的工具调用至少不是 root——但能读该用户的全部可读文件
+- 云进程以非 root `aria` 运行（`Dockerfile:420-434`），所以 dsh 的工具调用至少不是 root——但能读该用户的全部可读文件
   （含 `DSH_HOME` 之外的 `/app`、挂载的 docker socket 视权限而定）【推】。
 - 沙箱容器以镜像默认用户运行，`alpine` 下即 root，且无 `readonly_rootfs`/cap 裁剪（`lib.rs:649-661`）【证】。
 - 两类沙箱不可混用：harness=dsh 时 aria pipeline 空闲，harness=native 时 dsh 不参与（ADR-0019 §6）【证】。
@@ -446,7 +446,7 @@
 | 云端 sandbox 装配与 provider 分派 | `crates/aria-agent-cloud/src/app.rs:219-238`（`governed`）、`:297-344`（provider 分派）、`:352-355`（`ToolSet` 装配） |
 | egress bootstrap（失败即拒绝启动） | `crates/aria-agent-cloud/src/main.rs:392-406` |
 | RSI 的 tool-free re-run（不触碰 sandbox） | `crates/aria-agent-cloud/src/rsi_rerun.rs:18-19`、`.env.example:143-144` |
-| 镜像与 dsh 安装 | `Dockerfile:121`、`Dockerfile:164-200` |
+| 镜像与 dsh 安装 | `Dockerfile:123`、`Dockerfile:166-202` |
 | 工具归属边界（权威表述） | `docs/adr/0019-dsh-runtime.md:131-138`、`docs/architecture.md:84-88` |
 
 ## 附录 B：术语

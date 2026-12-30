@@ -42,11 +42,13 @@ RUN if [ "${DSH_OFFLINE}" != "1" ]; then \
             ca-certificates \
             curl \
             git \
+            python3 \
             ripgrep \
             xz-utils \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 
+# `python3` runs the agenthub MCP stdio bridge mounted into dsh 0.4 sandboxes.
 # Populated by `scripts/offline_bundle.py wheels` for air-gapped builds. The
 # directory always exists (committed `.gitkeep`), so `COPY` does not fail on a
 # normal online build.
