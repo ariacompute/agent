@@ -13,7 +13,7 @@ bundles (Cordis profile layers) cannot be expressed by a single `--patch` row:
 they carry their own `package.json`, peer dependencies, and installation order
 in `$DSH_HOME/profiles/sdk`.
 
-`@deepseek-ai/dsh` 0.4.0-rc.1 documents persistent customization as:
+`@deepseek-ai/dsh` 0.4.0-rc.2 documents persistent customization as:
 
 ```sh
 export DSH_HOME=/absolute/path/to/isolated-dsh-home

@@ -124,7 +124,7 @@
 | --- | --- | --- |
 | 沙箱默认镜像 | `alpine:latest`（musl） | `lib.rs:638-641` |
 | 云镜像 | `debian:bookworm-slim`，非 root 用户 `aria`（uid 10001） | `Dockerfile:295`、`Dockerfile:372-374`、`Dockerfile:399-400`、`Dockerfile:413` |
-| dsh 安装 | Node >= 24.22.3 解压到 `/opt/dsh` 后 `npm install -g @deepseek-ai/dsh@0.4.0-rc.1`，`DSH_BIN=/opt/dsh/bin/dsh`、`DSH_HOME_ROOT=/app/.aria/dsh`；独立沙箱镜像把 `dsh` 软链到 `/usr/local/bin/dsh` | `Dockerfile:66-96`、`Dockerfile:372-374` |
+| dsh 安装 | Node >= 24.22.3 解压到 `/opt/dsh` 后 `npm install -g @deepseek-ai/dsh@0.4.0-rc.2`，`DSH_BIN=/opt/dsh/bin/dsh`、`DSH_HOME_ROOT=/app/.aria/dsh`；独立沙箱镜像把 `dsh` 软链到 `/usr/local/bin/dsh` | `Dockerfile:66-96`、`Dockerfile:372-374` |
 | 结论 | **沙箱容器不是云服务镜像**，容器内没有 dsh；且 dsh 依赖 glibc 版 Node 24，不能直接塞进 alpine【推，前提：官方 Node tarball 是 glibc 构建，`Dockerfile` 选 debian 基础镜像即为此】 | 同上 |
 
 ### 1.7 当前"工具在哪个世界"（native 循环）

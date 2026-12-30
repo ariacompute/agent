@@ -404,7 +404,7 @@ Build-time args (all optional):
 | `APT_MIRROR` | `mirrors.aliyun.com` | apt archive mirror *host* (e.g. `mirrors.tuna.tsinghua.edu.cn`, `mirrors.ustc.edu.cn`). |
 | `NPM_REGISTRY` | `https://registry.npmjs.org` | npm registry used to install `@deepseek-ai/dsh` in both dsh stages. |
 | `NODE_MIRROR` / `NODE_VERSION` | `https://nodejs.org/dist` / `24.22.3` | Node tarball source and version for `dsh` (>= 24.22.3). |
-| `DSH_NPM_SPEC` | `@deepseek-ai/dsh@0.4.0-rc.1` | npm package spec for the `dsh` CLI. |
+| `DSH_NPM_SPEC` | `@deepseek-ai/dsh@0.4.0-rc.2` | npm package spec for the `dsh` CLI. |
 
 > The release workflow explicitly passes `NPM_REGISTRY=https://registry.npmjs.org`
 > so GitHub runners use public npm. `BUILD_PROXY` configures apt/cargo/git, not npm.
@@ -684,7 +684,7 @@ All E2E-oriented `just` recipes:
 | `just dsh-sandbox-e2e` | Complete the `initialize` handshake in a real container (`ARIA_DSH_SANDBOX_E2E=1 cargo test -p aria-agent-dsh --test sandbox_live -- --nocapture`); needs the image above and `GATEWAY_BASE_URL` (`GATEWAY_API_KEY` is optional — `initialize` makes no model call). Skips loudly when either is absent. |
 
 **Local `dsh` install.** The image installs `dsh` from the npm CLI
-`@deepseek-ai/dsh` (0.4.0-rc.1, requiring Node >= 24.22.3) into
+`@deepseek-ai/dsh` (0.4.0-rc.2, requiring Node >= 24.22.3) into
 `/opt/dsh/bin/dsh`. Locally:
 
 ```bash
@@ -694,7 +694,7 @@ curl -fsSL https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz \
   | tar -xJ -C .dsh-node --strip-components=1
 PATH="$PWD/.dsh-node/bin:$PATH" .dsh-node/bin/npm install --prefix "$PWD/.venv-dsh" -g \
   --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs \
-  @deepseek-ai/dsh@0.4.0-rc.1
+  @deepseek-ai/dsh@0.4.0-rc.2
 # Replace npm's `#!/usr/bin/env node` symlink with a wrapper pinned to .dsh-node/node
 rm -f .venv-dsh/bin/dsh
 printf '#!/bin/sh\nSCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nAGENT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)\nexec "$AGENT_ROOT/.dsh-node/bin/node" "$SCRIPT_DIR/../lib/node_modules/@deepseek-ai/dsh/lib/bin.js" "$@"\n' \

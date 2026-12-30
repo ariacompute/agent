@@ -2076,6 +2076,40 @@ Verified：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-target
 warnings`、`cargo test --workspace` **1740**、`./scripts/coverage.sh --snapshot`
 两遍均 `lines included: 46865/46865 (100.00%)`（measured `46865/46914`）。
 
+## M61 — dsh 升级到 0.4.0-rc.2
+
+npm 上 `@deepseek-ai/dsh` 的 `latest` 已是 `0.4.0-rc.2`，仓库仍固定在
+`0.4.0-rc.1`。rc.2 的 upgrade-guide 只有一项行为变化：POSIX 下 `write` /
+`apply_patch` 新建文本文件请求 `0644`（受宿主 umask 限制）；CLI 包内容除版本号
+外与 rc.1 一致，协议、profile patch 与事件形状不变。`engines.node` 仍为
+`^24.22.3 || >=26.13.1`，因此 `NODE_VERSION=24.22.3` 保持不变。
+
+改动：
+
+- 固定版本与构建参数：`Dockerfile` 两个 dsh 阶段的 `DSH_NPM_SPEC`（含说明注释）、
+  `scripts/offline_bundle.py` 的 `DEFAULT_DSH_SPEC`、`.env.example` 的 provider 注释。
+- 测试期望：`aria-agent-dsh` 的 `e2e_mock` / `sandbox_live` 默认期望版本改为
+  `0.4.0-rc.2`；`aria-agent-cloud` 的版本解析回归样例与 `tests/e2e_http.rs` 的假
+  `dsh --version` 输出同步为 `0.4.0-rc.2`；`event_map.rs` 注释标明 `0.4.0-rc.1+`。
+- 文档：`README.md` / `README_cn.md`（构建参数表、本地安装命令）、ADR-0019、
+  ADR-0030、`docs/sandbox-dsh-feasibility.md`；`release.yml` 里遗留的 wheel 注释
+  改为按目标架构下载 Node tarball。
+- 测试稳定性：覆盖率插桩负载下暴露两处与本次升级无关的竞态，顺手修掉——
+  `aria-agent-sandbox` 的 `egress_net` stub 测试原先用固定 50ms sleep 等 split
+  body，线程可能来不及先读到 header，导致 `egress_net.rs:1003` 偶发未覆盖，改为
+  轮询 `Engine::seen()` 等 stub 解析完 header 再发 body；`aria-agent-governance`
+  的 `echo_server` 测试桩原来只读一次就回包关闭，慢速中继会把 body 写进已关闭的
+  upstream 导致代理返回 `Io` 错误，改为读完 `Content-Length` 指定的完整请求再回包。
+
+Verified：本地 `.venv-dsh` 重装为 `@deepseek-ai/dsh@0.4.0-rc.2` 后
+`dsh --version` 输出 `0.4.0-rc.2`，`ARIA_DSH_E2E_MOCK=1
+DSH_BIN=$PWD/.venv-dsh/bin/dsh cargo test -p aria-agent-dsh --test e2e_mock`
+**3 passed**（真实 rc.2 握手 / profile patch / thinking filter / 两轮回合）；
+`python3 -m unittest tests/test_offline_bundle.py` **26 passed**；
+`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D
+warnings`、`cargo test --workspace` **1740**、`./scripts/coverage.sh --snapshot`
+两遍均 `lines included: 46879/46879 (100.00%)`（measured `46879/46928`）。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

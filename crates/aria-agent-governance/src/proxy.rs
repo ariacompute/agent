@@ -529,17 +529,29 @@ mod tests {
         )
     }
 
+    #[rustfmt::skip]
     async fn echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
+                    // Read the whole request (head + Content-Length body) before
+                    // answering so a slow relay never writes the body into an
+                    // already-closed upstream (which surfaced as an Io error).
                     let mut buffer = [0u8; 2048];
-                    let _ = stream.read(&mut buffer).await;
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
-                        .await;
+                    let mut filled = 0;
+                    while let Ok(n) = stream.read(&mut buffer[filled..]).await {
+                        if n == 0 { break; }
+                        filled += n;
+                        let Some(head_end) = buffer[..filled].windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let declared = String::from_utf8_lossy(&buffer[..head_end]).lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()).flatten()
+                        }).unwrap_or(0);
+                        if filled >= head_end + 4 + declared { break; }
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
                 });
             }
         });

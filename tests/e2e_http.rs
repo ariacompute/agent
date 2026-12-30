@@ -834,7 +834,7 @@ async fn runtime_version_endpoint_reads_the_live_dsh_over_a_real_socket() {
     // must reach /v1/admin/runtime-version unchanged.
     for (output, expected) in [
         ("#!/bin/sh\nprintf 'dsh v7.8.9-rc.1\\n'\n", "7.8.9-rc.1"),
-        ("#!/bin/sh\nprintf '0.4.0-rc.1\\n'\n", "0.4.0-rc.1"),
+        ("#!/bin/sh\nprintf '0.4.0-rc.2\\n'\n", "0.4.0-rc.2"),
     ] {
         std::fs::write(&bin, output).unwrap();
         let mut perms = std::fs::metadata(&bin).unwrap().permissions();

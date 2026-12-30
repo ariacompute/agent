@@ -37,7 +37,7 @@ Constraints that made this non-trivial:
 
 `dsh --profile sdk` is spawned and driven over **newline-delimited JSON-RPC 2.0
 on stdio** (the protocol the official SDK uses). The runtime is the npm CLI
-`@deepseek-ai/dsh` (default `@deepseek-ai/dsh@0.4.0-rc.1`), which requires
+`@deepseek-ai/dsh` (default `@deepseek-ai/dsh@0.4.0-rc.2`), which requires
 Node >= 24.22.3 — the `sandbox` image bakes Node at `/opt/dsh/bin/node` and
 symlinks `dsh` to `/usr/local/bin/dsh`, while host deployments install the npm
 package or point `DSH_BIN` at an existing binary.

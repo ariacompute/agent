@@ -1635,7 +1635,21 @@ mod tests {
             )
             .unwrap();
         split.flush().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Wait until the stub has parsed the headers and is blocked draining the
+        // body; a fixed sleep can lose the race under coverage instrumentation,
+        // making the body arrive in the same read as the headers.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !engine
+            .seen()
+            .iter()
+            .any(|call| call == "POST /containers/create")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stub never parsed the split request headers"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         split.write_all(b"hello").unwrap();
         let mut answer = Vec::new();
         let _ = split.read_to_end(&mut answer);

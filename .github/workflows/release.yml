@@ -272,7 +272,7 @@ jobs:
 
   # One row per image and architecture. Native runners instead of QEMU: the two
   # Rust images compile the workspace inside Docker, which is far too slow under
-  # emulation, and the dsh runtime wheel ships an aarch64 build.
+  # emulation, and the dsh images download the Node tarball for each target arch.
   images:
     name: Image ${{ matrix.image.repository }} (${{ matrix.arch }})
     needs: [build, coverage-snapshot]

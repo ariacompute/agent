@@ -32,7 +32,7 @@ use crate::transport::{RpcTransport, StdioTransport, DEFAULT_MAX_FRAME_BYTES};
 
 /// dsh `sdk` profile flag (`dsh --profile sdk` owns the JSON-RPC server).
 pub const SDK_PROFILE: &str = "sdk";
-/// Provider route shipped with `@deepseek-ai/dsh` 0.4.0-rc.1.
+/// Provider route shipped with `@deepseek-ai/dsh` 0.4.0-rc.2.
 pub const DEFAULT_DSH_PROVIDER: &str = "deepseek-official";
 /// Permission presets the `sdk` profile accepts.
 pub const PERMISSION_MODES: [&str; 3] = ["read-only", "workspace-write", "danger-full-access"];

@@ -12,7 +12,7 @@
 //!
 //! A missing gate or binary is a loud skip, never a fabricated pass. Set
 //! `ARIA_DSH_EXPECTED_VERSION` to assert a specific installed version; the
-//! default is the pinned npm CLI version `0.4.0-rc.1`.
+//! default is the pinned npm CLI version `0.4.0-rc.2`.
 
 #![cfg(unix)]
 
@@ -27,7 +27,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const DEFAULT_EXPECTED_VERSION: &str = "0.4.0-rc.1";
+const DEFAULT_EXPECTED_VERSION: &str = "0.4.0-rc.2";
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
