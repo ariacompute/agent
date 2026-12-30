@@ -185,9 +185,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_loop_stages_attachments_into_the_workspace() {
+    async fn native_loop_stages_attachments_into_the_session_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::AgentConfig {
+            session: "sess-1".into(),
             workspace_root: dir.path().to_string_lossy().to_string(),
             ..crate::AgentConfig::default()
         };
@@ -210,8 +211,78 @@ mod tests {
             .unwrap();
         drop(stream);
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("test.md")).unwrap(),
+            std::fs::read_to_string(dir.path().join("sess-1/test.md")).unwrap(),
             "# note"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_loop_stages_empty_session_attachments_under_default_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::AgentConfig {
+            session: String::new(),
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            ..crate::AgentConfig::default()
+        };
+        let agent = crate::Agent::with_model(
+            config,
+            Box::new(crate::StubModel::new("agent")),
+            crate::in_memory_context(),
+        )
+        .unwrap();
+        let stream = agent
+            .run_event_stream_with_attachments(
+                "read",
+                &[],
+                vec![WorkspaceFile {
+                    name: "a.txt".into(),
+                    bytes: b"x".to_vec(),
+                }],
+            )
+            .await
+            .unwrap();
+        drop(stream);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("default/a.txt")).unwrap(),
+            "x"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_loop_isolates_attachments_between_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        for (session, content) in [("sess-a", "from a"), ("sess-b", "from b")] {
+            let config = crate::AgentConfig {
+                session: session.into(),
+                workspace_root: dir.path().to_string_lossy().to_string(),
+                ..crate::AgentConfig::default()
+            };
+            let agent = crate::Agent::with_model(
+                config,
+                Box::new(crate::StubModel::new("agent")),
+                crate::in_memory_context(),
+            )
+            .unwrap();
+            let stream = agent
+                .run_event_stream_with_attachments(
+                    "read",
+                    &[],
+                    vec![WorkspaceFile {
+                        name: "note.txt".into(),
+                        bytes: content.as_bytes().to_vec(),
+                    }],
+                )
+                .await
+                .unwrap();
+            drop(stream);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sess-a/note.txt")).unwrap(),
+            "from a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sess-b/note.txt")).unwrap(),
+            "from b"
         );
     }
 

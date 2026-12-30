@@ -1,10 +1,12 @@
 # The toolchain this workspace is developed and verified against.
 #
-# `stable` is pinned on purpose (v8 N6): a nightly or an ad-hoc default toolchain
-# was what made the coverage gate fail with "No filenames specified!" — Rust 1.100
-# moved build artifacts out of `target/debug/deps`, and only `cargo-llvm-cov
-# >= 0.9` reads the new layout (`scripts/coverage.sh` checks the version and says
-# so).
+# Pinned to an exact stable release (v8 N6, v35 N35-4): a floating `stable`
+# channel let the compiler change under a release gate, moving the measured
+# coverage lines and breaking the `docs/coverage.md` snapshot even though the
+# code had not changed. Rust 1.100 moved build artifacts out of
+# `target/debug/deps`, and only `cargo-llvm-cov >= 0.9` reads the new layout
+# (`scripts/coverage.sh` checks the version and says so); CI pins
+# `cargo-llvm-cov@0.9.4` to match.
 #
 # Components are deliberately **not** listed here: rustup only installs the ones
 # a `rust-toolchain.toml` names when it installs the toolchain, so declaring them
@@ -14,4 +16,4 @@
 #   rustup component add rustfmt clippy
 #   rustup component add llvm-tools-preview   # `just cov-check`
 [toolchain]
-channel = "stable"
+channel = "1.100.1"

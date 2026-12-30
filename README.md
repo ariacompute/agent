@@ -690,6 +690,7 @@ All E2E-oriented `just` recipes:
 ```bash
 cd <repo-root>
 # Download Node 24.22.3+ and install the pinned npm CLI into .venv-dsh
+mkdir -p .dsh-node
 curl -fsSL https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz \
   | tar -xJ -C .dsh-node --strip-components=1
 PATH="$PWD/.dsh-node/bin:$PATH" .dsh-node/bin/npm install --prefix "$PWD/.venv-dsh" -g \

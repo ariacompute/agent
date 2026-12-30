@@ -191,7 +191,9 @@ CMD ["sh", "-c", "while true; do sleep 3600; done"]
 #                 and skip the Node download, requiring Node baked into the base
 #                 image at `/opt/dsh/bin/node`. Combine with
 #                 `DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest`
-#                 (`Dockerfile.sandbox-base`, which bakes Node) to skip apt too.
+#                 (`Dockerfile.sandbox-base`, which bakes Node). This skips apt
+#                 in the sandbox stage only; the cloud runtime stage runs apt
+#                 unconditionally, so air-gapped sites ship that image pre-built.
 #   * DSH_BASE_IMAGE  Base image for both the sandbox and cloud runtime stages
 #                 (default debian:bookworm-slim). Inject a Node-baked base such
 #                 as `ariacompute/agent-dsh-sandbox-base:latest` to use

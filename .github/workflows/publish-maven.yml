@@ -62,8 +62,8 @@ on:
     types: [created]
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to publish (default: tag with v stripped)"
+      ref:
+        description: "Existing release tag to publish (e.g. v1.25.0). The package version is derived from this tag."
         required: false
 
 jobs:
@@ -73,7 +73,35 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          # Always build from the release tag, never from main's moving HEAD
+          # (v36 N36-3: registry 1.25.0 was published from 7d49d8e while the
+          # v1.25.0 tag pointed at e402735).
+          ref: ${{ github.event.release.tag_name || inputs.ref }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Verify checkout matches release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.ref }}" ]; then
+            TAG="${{ inputs.ref }}"
+          else
+            echo "::error::workflow_dispatch requires inputs.ref (an existing release tag)" >&2
+            exit 1
+          fi
+          git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null \
+            || { echo "::error::tag ${TAG} does not exist; publishing aborted" >&2; exit 1; }
+          TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "${HEAD_SHA}" != "${TAG_SHA}" ]; then
+            echo "::error::checkout ${HEAD_SHA} does not match tag ${TAG} (${TAG_SHA}); publishing aborted" >&2
+            exit 1
+          fi
+          echo "VERIFIED: ${TAG} == ${HEAD_SHA}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "PUBLISHED_SHA=${HEAD_SHA}" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -82,16 +110,10 @@ jobs:
       - name: Resolve version
         shell: bash
         run: |
-          VERSION="${{ inputs.version }}"
-          if [ -z "$VERSION" ] && [ "${GITHUB_EVENT_NAME}" = "release" ]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          fi
-          if [ -z "$VERSION" ]; then
-            VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"
-          fi
-          [ -n "$VERSION" ] || VERSION="0.0.0"
+          # Only the verified release tag may determine the published version.
+          VERSION="${RELEASE_TAG#v}"
           echo "ARIA_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Publishing version=$VERSION"
+          echo "Publishing version=$VERSION from ${RELEASE_TAG} (${PUBLISHED_SHA})"
       - name: Build
         run: gradle -p bindings/kotlin/agent-sdk build
       - name: Publish to Maven Central

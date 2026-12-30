@@ -568,8 +568,10 @@ Tracked in `docs/followups/`:
   decoded, reduced to one safe workspace path segment, de-duplicated, and staged
   into the turn's workspace **before** the prompt — `/aria/session/cwd` inside
   the dsh sandbox volume (uploaded as an ownership-rewritten tar), the session
-  workspace directory in host mode, and the policy workspace root in the native
-  loop — with an `[Attached files saved in the workspace: …]` note appended to
+  workspace directory in host mode, and a per-session subdirectory of the policy
+  workspace root in the native loop (so separate native sessions cannot overwrite
+  each other's same-named files) — with an `[Attached files saved in the
+  workspace: …]` note plus a native `[Attachment directory: …]` hint appended to
   the prompt. A file-only message is accepted. URI-only parts are never fetched;
   a missing/invalid base64 payload or a decoded file over 1 MiB is `-32602`.
   Cards advertise `defaultInputModes: ["text", "file"]`.

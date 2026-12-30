@@ -704,6 +704,20 @@ fn dockerfile_stage<'a>(dockerfile: &'a str, marker: &str) -> &'a str {
     &dockerfile[start..end]
 }
 
+/// Dockerfile instructions in order, dropping comments, blank lines and
+/// continuations so stage/global-scope relationships can be checked directly.
+fn dockerfile_instructions(body: &str) -> Vec<String> {
+    body.lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !line.starts_with(char::is_whitespace)
+        })
+        .map(|line| line.trim().to_string())
+        .collect()
+}
+
 /// A dpkg package name — which is also how the `&& rm -rf …` tail is rejected.
 fn is_package_name(token: &str) -> bool {
     !token.is_empty()
@@ -1723,13 +1737,36 @@ fn the_two_bridge_mutating_tool_lists_stay_in_sync() {
 fn the_air_gap_base_bakes_node_and_offline_skips_the_download() {
     let base = read("Dockerfile.sandbox-base");
     let dockerfile = read("Dockerfile");
+    // Counting `\nARG DSH_BASE_IMAGE=` / `\nFROM ${DSH_BASE_IMAGE}` is not
+    // enough (v35 N35-3): an ARG declared inside a stage is stage-local and
+    // cannot be supplied by a global `--build-arg`. Each declaration must sit
+    // in global scope, immediately before the FROM that consumes it, so a
+    // single `--build-arg DSH_BASE_IMAGE=...` reaches both stages.
+    let instructions = dockerfile_instructions(&dockerfile);
+    let base_arg_positions: Vec<usize> = instructions
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("ARG DSH_BASE_IMAGE="))
+        .map(|(index, _)| index)
+        .collect();
     assert_eq!(
-        dockerfile.matches("\nARG DSH_BASE_IMAGE=").count(),
+        base_arg_positions.len(),
         2,
         "both the sandbox and cloud runtime stages must declare DSH_BASE_IMAGE"
     );
+    for index in base_arg_positions {
+        assert!(
+            instructions
+                .get(index + 1)
+                .is_some_and(|line| line.starts_with("FROM ${DSH_BASE_IMAGE}")),
+            "ARG DSH_BASE_IMAGE= must be in global scope immediately before its FROM"
+        );
+    }
     assert_eq!(
-        dockerfile.matches("\nFROM ${DSH_BASE_IMAGE}").count(),
+        instructions
+            .iter()
+            .filter(|line| line.starts_with("FROM ${DSH_BASE_IMAGE}"))
+            .count(),
         2,
         "both the sandbox and cloud runtime stages must build from DSH_BASE_IMAGE"
     );
@@ -1756,10 +1793,40 @@ fn the_air_gap_base_bakes_node_and_offline_skips_the_download() {
             stage.contains("requires Node >= ") && stage.contains("DSH_BASE_IMAGE"),
             "DSH_OFFLINE=1 in the {label} stage must explain how to supply Node via DSH_BASE_IMAGE"
         );
+        assert!(
+            stage.contains("\nARG DSH_OFFLINE=0\n"),
+            "the {label} stage must re-declare DSH_OFFLINE so a global --build-arg is visible"
+        );
     }
     assert!(
         base.contains("/opt/dsh/bin") && base.contains("node-v${NODE_VERSION}"),
         "Dockerfile.sandbox-base must bake Node into /opt/dsh/bin"
+    );
+}
+
+/// v35 N35-2: the ARG quick-reference block claimed `DSH_BASE_IMAGE` can be
+/// used "to skip apt too", but only the sandbox stage gates apt behind
+/// `DSH_OFFLINE`; the cloud runtime stage runs `apt-get update` unconditionally.
+#[test]
+fn the_dockerfile_arg_quick_ref_matches_the_cloud_apt_behavior() {
+    let dockerfile = read("Dockerfile");
+    assert!(
+        !dockerfile.contains("to skip apt too"),
+        "the ARG quick-ref must not claim the cloud runtime stage skips apt"
+    );
+    let runtime_start = dockerfile
+        .find("\n# ---- Runtime stage ----\n")
+        .expect("Dockerfile has no runtime stage");
+    let cloud = &dockerfile[runtime_start..];
+    assert!(
+        cloud
+            .lines()
+            .any(|line| line.trim().starts_with("RUN apt-get update")),
+        "the cloud runtime stage must run apt unconditionally"
+    );
+    assert!(
+        dockerfile.contains("cloud runtime stage runs apt"),
+        "the ARG quick-ref must state that the cloud runtime stage still runs apt"
     );
 }
 
@@ -1779,6 +1846,80 @@ fn the_release_gate_checks_the_coverage_snapshot() {
         assert!(
             workflow_job(&release, job).contains("coverage-snapshot"),
             "`{job}` must wait for the coverage snapshot contract"
+        );
+    }
+}
+
+/// v35 N35-4: a floating compiler / `cargo-llvm-cov` pair shifts the measured
+/// lines and used to block three release surfaces even with 100% coverage.
+/// Pin both in CI, in the release gate and in `rust-toolchain.toml`, and keep
+/// the snapshot check tolerant of minor toolchain drift.
+#[test]
+fn the_coverage_gate_pins_its_toolchain_pair() {
+    let pin = "1.100.1";
+    assert!(
+        read("rust-toolchain.toml").contains(&format!("channel = \"{pin}\"")),
+        "rust-toolchain.toml must pin the verified compiler version"
+    );
+    for file in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/publish-cargo.yml",
+    ] {
+        let body = read(file);
+        assert!(
+            !body.contains("dtolnay/rust-toolchain@stable"),
+            "{file} must not use the floating stable toolchain"
+        );
+        assert!(
+            body.contains(&format!("dtolnay/rust-toolchain@{pin}")),
+            "{file} must pin the verified compiler version"
+        );
+    }
+    let coverage = workflow_job(&read(".github/workflows/release.yml"), "coverage-snapshot");
+    assert!(
+        coverage.contains("tool: cargo-llvm-cov@0.9.4"),
+        "the release coverage gate must pin cargo-llvm-cov"
+    );
+    assert!(
+        read("scripts/cov_snapshot.py").contains("TOTAL_TOLERANCE_RATIO"),
+        "cov_snapshot.py must tolerate small toolchain-driven line-count drift"
+    );
+}
+
+/// v36 N36-3: registry 1.25.0 was published from main's HEAD (`7d49d8e`) before
+/// tag `v1.25.0` (`e402735`) existed, so the published packages did not match
+/// the release. Every publish workflow must check out an existing release tag
+/// and assert HEAD == tag before touching a registry.
+#[test]
+fn publish_workflows_only_publish_the_verified_release_tag() {
+    for name in [
+        "publish-cargo.yml",
+        "publish-npm.yml",
+        "publish-pypi.yml",
+        "publish-maven.yml",
+    ] {
+        let path = format!(".github/workflows/{name}");
+        let body = read(&path);
+        assert!(
+            body.contains("ref: ${{ github.event.release.tag_name || inputs.ref }}"),
+            "{path} must check out the release tag (or inputs.ref on dispatch)"
+        );
+        assert!(
+            body.contains("git rev-parse --verify \"refs/tags/${TAG}^{commit}\""),
+            "{path} must verify the tag exists before publishing"
+        );
+        assert!(
+            body.contains("[ \"${HEAD_SHA}\" != \"${TAG_SHA}\" ]"),
+            "{path} must assert checkout HEAD equals the tag commit"
+        );
+        assert!(
+            body.contains("VERSION=\"${RELEASE_TAG#v}\""),
+            "{path} must derive the published version from the verified tag"
+        );
+        assert!(
+            !body.contains("inputs.version") && !body.contains("git describe --tags --abbrev=0"),
+            "{path} must not fall back to a floating or caller-supplied version"
         );
     }
 }
@@ -1808,4 +1949,89 @@ fn target_arch_has_no_default_in_the_node_dockerfiles() {
         2,
         "both the sandbox and cloud runtime stages must declare ARG TARGETARCH"
     );
+}
+
+/// v35 N35-1 / v36 N36-1: `docs/sandbox-dsh-feasibility.md` cites hand-written
+/// `Dockerfile:<line>` evidence; two consecutive rounds of Dockerfile edits
+/// left every citation stale (offset +8..+17). Recompute each anchor from the
+/// current Dockerfile and assert the documented numbers still match. When the
+/// Dockerfile moves, update the document — not this guard (v35 recommendation).
+#[test]
+fn feasibility_doc_dockerfile_evidence_tracks_the_current_anchors() {
+    let dockerfile = read("Dockerfile");
+    let doc = read("docs/sandbox-dsh-feasibility.md");
+    let lines: Vec<&str> = dockerfile.lines().collect();
+    let anchor = |needle: &str, last: bool| -> usize {
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(index, _)| index + 1)
+            .collect();
+        assert!(!hits.is_empty(), "Dockerfile has no anchor `{needle}`");
+        if last {
+            *hits.last().unwrap()
+        } else {
+            hits[0]
+        }
+    };
+    let citations = [
+        (
+            anchor("ARG DSH_BASE_IMAGE=debian:bookworm-slim", true),
+            anchor("FROM ${DSH_BASE_IMAGE}", true),
+        ),
+        (
+            anchor("ENV DSH_BIN=/opt/dsh/bin/dsh", false),
+            anchor("DSH_HOME_ROOT=/app/.aria/dsh", false),
+        ),
+        (
+            anchor("RUN groupadd -g ${DOCKER_GID} docker", false),
+            anchor("--uid 10001 --groups docker aria", false),
+        ),
+        (anchor("USER aria", true), anchor("USER aria", true)),
+        (
+            anchor("# `dsh` is the npm CLI", false),
+            anchor("&& ln -sf /opt/dsh/bin/dsh /usr/local/bin/dsh", false),
+        ),
+        (
+            anchor("ARG DSH_OFFLINE=0", true),
+            anchor("&& ln -sf /opt/dsh/bin/node /usr/local/bin/node", true),
+        ),
+        (
+            anchor("WORKDIR /aria", false),
+            anchor("WORKDIR /aria", false),
+        ),
+        (
+            anchor("# Build-time args (all optional", false),
+            anchor("#                 `DSH_OFFLINE=1` in either stage.", false),
+        ),
+    ];
+    for (start, end) in citations {
+        let expected = if start == end {
+            format!("Dockerfile:{start}")
+        } else {
+            format!("Dockerfile:{start}-{end}")
+        };
+        assert!(
+            doc.contains(&expected),
+            "docs/sandbox-dsh-feasibility.md must cite `{expected}` (recomputed from Dockerfile)"
+        );
+    }
+}
+
+/// v36 N36-6: both READMEs piped `tar -xJ -C .dsh-node` without ever creating
+/// `.dsh-node`, so the local dsh install snippet failed on a clean checkout.
+#[test]
+fn both_readmes_create_the_dsh_node_directory_before_extracting() {
+    for file in ["README.md", "README_cn.md"] {
+        let body = read(file);
+        let needle = "mkdir -p .dsh-node\n";
+        let pos = body
+            .find(needle)
+            .unwrap_or_else(|| panic!("{file} must create .dsh-node before extracting Node"));
+        assert!(
+            body[pos + needle.len()..].starts_with("curl -fsSL https://nodejs.org/dist/"),
+            "{file}: mkdir -p .dsh-node must immediately precede the Node tarball download"
+        );
+    }
 }

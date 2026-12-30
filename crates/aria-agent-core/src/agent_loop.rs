@@ -781,6 +781,23 @@ async fn native_run(
     Ok(Box::pin(wrapped))
 }
 
+/// Per-session subdirectory of the policy workspace root where the native loop
+/// stages attachments. `workspace_root` defaults to the process cwd, so writing
+/// directly into it makes every native session share one directory where
+/// same-named attachments overwrite each other (v36 N36-5).
+pub(crate) fn native_attachment_root(
+    config: &AgentConfig,
+) -> Result<std::path::PathBuf, CoreError> {
+    let root = crate::workspace_root(config)?;
+    let session = config.session.trim();
+    let segment = if session.is_empty() {
+        "default".to_string()
+    } else {
+        crate::seams::safe_workspace_file_name(session)
+    };
+    Ok(root.join(segment))
+}
+
 /// The native loop: a single Rust implementation of the [`AgentLoop`] contract.
 pub struct NativeLoop;
 
@@ -792,10 +809,14 @@ impl crate::seams::AgentLoop for NativeLoop {
         input: &str,
     ) -> Result<BoxStream<'static, Result<AgentEvent, CoreError>>, CoreError> {
         if !ctx.attachments.is_empty() {
-            let root = crate::workspace_root(&ctx.config)?;
+            let root = native_attachment_root(&ctx.config)?;
             crate::seams::write_workspace_files(&root, &ctx.attachments)?;
+            let dir = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let input = format!("{input}\n\n[Attachment directory: {dir}/]");
+            native_run(ctx, &input).await
+        } else {
+            native_run(ctx, input).await
         }
-        native_run(ctx, input).await
     }
 
     /// The historical one-shot path: a single `complete` call with recalled

@@ -243,8 +243,12 @@ fn inbound_files(message: &Message) -> Result<Vec<WorkspaceFile>, String> {
                      (URI-only parts are not fetched)"
                 )
             })?;
+        // MIME-style base64 wraps lines every 76 columns (Python's
+        // base64.encodebytes, Java's Base64.getMimeEncoder, ...). STANDARD
+        // rejects whitespace, so strip it before decoding (v36 N36-2).
+        let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
+            .decode(&compact)
             .map_err(|_| format!("file part `{raw_name}` has invalid base64 `bytes`"))?;
         if bytes.len() > MAX_ATTACHMENT_BYTES {
             return Err(format!(
@@ -877,6 +881,46 @@ mod tests {
         assert_eq!(files[0].bytes, b"# note");
         assert_eq!(files[1].name, "test-2.md");
         assert_eq!(files[2].name, "attachment.bin");
+    }
+
+    #[test]
+    fn inbound_files_accepts_mime_wrapped_base64() {
+        // 76-column MIME wrapping with both LF and CRLF (as produced by
+        // Python's base64.encodebytes / Java's Base64.getMimeEncoder).
+        let payload: Vec<u8> = (0..300).map(|value| (value % 256) as u8).collect();
+        let compact = encode(&payload);
+        let wrapped: String = compact
+            .as_bytes()
+            .chunks(76)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let line = std::str::from_utf8(chunk).unwrap();
+                if i % 2 == 0 {
+                    format!("{line}\n")
+                } else {
+                    format!("{line}\r\n")
+                }
+            })
+            .collect();
+        let files = inbound_files(&message(vec![file_part(
+            Some("blob.bin"),
+            Some(&wrapped),
+            None,
+        )]))
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "blob.bin");
+        assert_eq!(files[0].bytes, payload);
+
+        // Interior whitespace is tolerated, but invalid base64 characters are
+        // still rejected.
+        let invalid = inbound_files(&message(vec![file_part(
+            Some("a.txt"),
+            Some("ab cd!!"),
+            None,
+        )]))
+        .unwrap_err();
+        assert!(invalid.contains("invalid base64"), "{invalid}");
     }
 
     #[test]

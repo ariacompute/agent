@@ -640,6 +640,7 @@ echo "DOCKER_GID set to $DOCKER_GID"
 ```bash
 cd <仓库根目录>
 # 下载 Node 24.22.3+，将指定版本 npm CLI 安装到 .venv-dsh
+mkdir -p .dsh-node
 curl -fsSL https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz \
   | tar -xJ -C .dsh-node --strip-components=1
 PATH="$PWD/.dsh-node/bin:$PATH" .dsh-node/bin/npm install --prefix "$PWD/.venv-dsh" -g \

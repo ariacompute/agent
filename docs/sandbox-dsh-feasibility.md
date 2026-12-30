@@ -115,7 +115,7 @@
 | 启动即强制 | `internal_egress::bootstrap()` 失败 → 进程启动失败（不允许"看似强制"） | `crates/aria-agent-cloud/src/main.rs:392-406` |
 | 装饰器 | `NetworkingSandbox` 只填补调用方留空的 `network`/`labels`/`env`，显式值优先 | `egress_net.rs:520-566` |
 | 第二道装饰 | `AgentConfig` 侧 `governed_sandbox()` 也包一层，防止新调用方遗忘 | `crates/aria-agent-core/src/lib.rs:1290-1308` |
-| 配置校验 | `egress_enforcement=network` 要求 `egress_network` 与 `egress_proxy_url` 均非空 | `crates/aria-agent-core/src/lib.rs:1176-1184` |
+| 配置校验 | `egress_enforcement=network` 要求 `egress_network` 与 `egress_proxy_url` 均非空 | `crates/aria-agent-core/src/lib.rs:1174-1191` |
 | 配额 | `QuotaGuardSandbox` 在 `spawn`/`restore` 前 `reserve`，拒绝则回滚 destroy | `crates/aria-agent-governance/src/sandbox.rs:16-70` |
 
 ### 1.6 镜像与二进制可得性
@@ -123,8 +123,8 @@
 | 项 | 事实 | 证据 |
 | --- | --- | --- |
 | 沙箱默认镜像 | `alpine:latest`（musl） | `lib.rs:638-641` |
-| 云镜像 | `debian:bookworm-slim`，非 root 用户 `aria`（uid 10001） | `Dockerfile:295`、`Dockerfile:372-374`、`Dockerfile:399-400`、`Dockerfile:413` |
-| dsh 安装 | Node >= 24.22.3 解压到 `/opt/dsh` 后 `npm install -g @deepseek-ai/dsh@0.4.0-rc.2`，`DSH_BIN=/opt/dsh/bin/dsh`、`DSH_HOME_ROOT=/app/.aria/dsh`；独立沙箱镜像把 `dsh` 软链到 `/usr/local/bin/dsh` | `Dockerfile:66-96`、`Dockerfile:372-374` |
+| 云镜像 | `debian:bookworm-slim`，非 root 用户 `aria`（uid 10001） | `Dockerfile:308-309`、`Dockerfile:391-393`、`Dockerfile:418-419`、`Dockerfile:432` |
+| dsh 安装 | Node >= 24.22.3 解压到 `/opt/dsh` 后 `npm install -g @deepseek-ai/dsh@0.4.0-rc.2`，`DSH_BIN=/opt/dsh/bin/dsh`、`DSH_HOME_ROOT=/app/.aria/dsh`；独立沙箱镜像把 `dsh` 软链到 `/usr/local/bin/dsh` | `Dockerfile:63-100`、`Dockerfile:350-390`、`Dockerfile:391-393` |
 | 结论 | **沙箱容器不是云服务镜像**，容器内没有 dsh；且 dsh 依赖 glibc 版 Node 24，不能直接塞进 alpine【推，前提：官方 Node tarball 是 glibc 构建，`Dockerfile` 选 debian 基础镜像即为此】 | 同上 |
 
 ### 1.7 当前"工具在哪个世界"（native 循环）
@@ -132,7 +132,7 @@
 | 工具族 | 实际执行位置 | 证据 |
 | --- | --- | --- |
 | `shell` / `jobs` | 沙箱容器，**每条命令 spawn→exec→destroy** | `crates/aria-agent-core/src/seams/shell.rs:96-121`（`destroy` 结果被丢弃，`shell.rs:113`） |
-| `shell` 的 workdir | `SandboxPolicy::root()`（`workspace_root` 为空则进程 cwd，云容器内即 `/app`），**宿主路径原样写进容器** | `crates/aria-agent-core/src/lib.rs:1311-1320`、`shell.rs:103`、`lib.rs:654` |
+| `shell` 的 workdir | `SandboxPolicy::root()`（`workspace_root` 为空则进程 cwd，云容器内即 `/app`），**宿主路径原样写进容器** | `crates/aria-agent-core/src/lib.rs:1310-1318`、`shell.rs:103`、`lib.rs:654` |
 | `fs_*` | **宿主本地** `LocalFs`（`tokio::fs`），不经过 `Sandbox` | `crates/aria-agent-core/src/seams/fs.rs:35-51`、`fs.rs:79-85`、`crates/aria-agent-tools/src/lib.rs:83` |
 | `skills` | 宿主目录 `shared_skill_catalog()`（`AGENT_RSI_SKILLS_DIR` → `$ARIA_COMPUTE_HOME/skills` → `$HOME/.ariacompute/skills`） | `crates/aria-agent-core/src/seams/skills.rs:54-98`、`tools/src/lib.rs:89` |
 | `web_*` | 宿主进程内 `reqwest`（受 `EgressSeam` 策略约束，不受沙箱网络约束） | `crates/aria-agent-tools/src/web.rs:216-230`、`web.rs:266-269` |
@@ -238,7 +238,7 @@
 
 同时要处理的既有语义：
 
-- `SandboxPolicy::root()` 是宿主路径（`core/lib.rs:1311-1320`），容器里需要同名目录；
+- `SandboxPolicy::root()` 是宿主路径（`core/lib.rs:1310-1318`），容器里需要同名目录；
 - `fs` 的写后读、`shell` 的 `cwd` 参数、`jobs` 的后台生命周期都要绑到同一个句柄；
 - 网络治理下要在会话创建时一次性注入 `network`/`labels`/`proxy_env`（`tools/src/lib.rs:139-149` 已有雏形）。
 
@@ -289,7 +289,7 @@
 - dsh 会话（默认配置）在宿主进程内执行工具，隔离只到 `read-only | workspace-write | danger-full-access`
   三档权限（`crates/aria-agent-dsh/src/runtime.rs:30-34`、`crates/aria-agent-cloud/src/main.rs:221-228`）；
   这是 dsh 自己的策略判断，不是内核/容器边界【证】。
-- 云进程以非 root `aria` 运行（`Dockerfile:163-179`），所以 dsh 的工具调用至少不是 root——但能读该用户的全部可读文件
+- 云进程以非 root `aria` 运行（`Dockerfile:418-432`），所以 dsh 的工具调用至少不是 root——但能读该用户的全部可读文件
   （含 `DSH_HOME` 之外的 `/app`、挂载的 docker socket 视权限而定）【推】。
 - 沙箱容器以镜像默认用户运行，`alpine` 下即 root，且无 `readonly_rootfs`/cap 裁剪（`lib.rs:649-661`）【证】。
 - 两类沙箱不可混用：harness=dsh 时 aria pipeline 空闲，harness=native 时 dsh 不参与（ADR-0019 §6）【证】。
@@ -433,7 +433,7 @@
 | `SandboxShell`（每命令一容器） | `crates/aria-agent-core/src/seams/shell.rs:96-121` |
 | `LocalFs` | `crates/aria-agent-core/src/seams/fs.rs:35-85` |
 | `shared_skill_catalog` | `crates/aria-agent-core/src/seams/skills.rs:54-98` |
-| `build_policy`（root 来源） | `crates/aria-agent-core/src/lib.rs:1311-1320` |
+| `build_policy`（root 来源） | `crates/aria-agent-core/src/lib.rs:1320-1336` |
 | `governed_sandbox` | `crates/aria-agent-core/src/lib.rs:1290-1308` |
 | `ToolSet::local` / `with_sandbox_transport` | `crates/aria-agent-tools/src/lib.rs:74-149` |
 | `QuotaGuardSandbox` | `crates/aria-agent-governance/src/sandbox.rs:16-70` |
@@ -446,7 +446,7 @@
 | 云端 sandbox 装配与 provider 分派 | `crates/aria-agent-cloud/src/app.rs:219-238`（`governed`）、`:297-344`（provider 分派）、`:352-355`（`ToolSet` 装配） |
 | egress bootstrap（失败即拒绝启动） | `crates/aria-agent-cloud/src/main.rs:392-406` |
 | RSI 的 tool-free re-run（不触碰 sandbox） | `crates/aria-agent-cloud/src/rsi_rerun.rs:18-19`、`.env.example:143-144` |
-| 镜像与 dsh 安装 | `Dockerfile:120`、`:151-179` |
+| 镜像与 dsh 安装 | `Dockerfile:121`、`Dockerfile:164-200` |
 | 工具归属边界（权威表述） | `docs/adr/0019-dsh-runtime.md:131-138`、`docs/architecture.md:84-88` |
 
 ## 附录 B：术语
