@@ -43,7 +43,10 @@ RUN apt-get update \
 # the version/mirror/arch defaults in sync with `Dockerfile`.
 ARG NODE_VERSION=24.22.3
 ARG NODE_MIRROR=https://nodejs.org/dist
-ARG TARGETARCH=amd64
+# No `=amd64` default: a declared default overrides BuildKit's automatic
+# TARGETARCH, so an arm64 build would bake the x64 Node binary into the base.
+# `${TARGETARCH:-amd64}` in the RUN below keeps the legacy builder on amd64.
+ARG TARGETARCH
 RUN if [ -n "${BUILD_PROXY}" ]; then \
         export HTTP_PROXY="${BUILD_PROXY}" HTTPS_PROXY="${BUILD_PROXY}" \
                http_proxy="${BUILD_PROXY}" https_proxy="${BUILD_PROXY}"; \

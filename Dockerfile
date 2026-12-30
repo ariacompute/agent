@@ -54,7 +54,10 @@ COPY vendor/dsh-npm-cache /opt/npm-cache
 
 ARG NODE_VERSION=24.22.3
 ARG NODE_MIRROR=https://nodejs.org/dist
-ARG TARGETARCH=amd64
+# No `=amd64` default: a declared default overrides BuildKit's automatic
+# TARGETARCH, so an arm64 build would download the x64 Node tarball.
+# `${TARGETARCH:-amd64}` in the RUN below keeps the legacy builder on amd64.
+ARG TARGETARCH
 ARG DSH_NPM_SPEC=@deepseek-ai/dsh@0.4.0-rc.1
 ARG NPM_REGISTRY=https://registry.npmjs.org
 # `dsh` is the npm CLI `@deepseek-ai/dsh`; it needs Node >= 24.22.3. Pin with
@@ -81,7 +84,8 @@ RUN mkdir -p /opt/dsh \
             *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
         esac; \
         curl -fsSL --retry 3 "${NODE_MIRROR%/}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
-            | tar -xJ -C /opt/dsh --strip-components=1; \
+            | tar -xJ -C /opt/dsh --strip-components=1 \
+        && /opt/dsh/bin/node --version; \
     fi \
     && if [ "${DSH_OFFLINE}" = "1" ]; then \
         /opt/dsh/bin/npm install --offline --cache /opt/npm-cache --prefix /opt/dsh -g \
@@ -344,7 +348,10 @@ RUN apt-get update \
 ARG DSH_OFFLINE=0
 ARG NODE_VERSION=24.22.3
 ARG NODE_MIRROR=https://nodejs.org/dist
-ARG TARGETARCH=amd64
+# No `=amd64` default: a declared default overrides BuildKit's automatic
+# TARGETARCH, so an arm64 build would download the x64 Node tarball.
+# `${TARGETARCH:-amd64}` in the RUN below keeps the legacy builder on amd64.
+ARG TARGETARCH
 ARG DSH_NPM_SPEC=@deepseek-ai/dsh@0.4.0-rc.1
 ARG NPM_REGISTRY=https://registry.npmjs.org
 COPY vendor/dsh-npm-cache /opt/npm-cache
@@ -366,7 +373,8 @@ RUN mkdir -p /opt/dsh \
             *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
         esac; \
         curl -fsSL --retry 3 "${NODE_MIRROR%/}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
-            | tar -xJ -C /opt/dsh --strip-components=1; \
+            | tar -xJ -C /opt/dsh --strip-components=1 \
+        && /opt/dsh/bin/node --version; \
     fi \
     && if [ "${DSH_OFFLINE}" = "1" ]; then \
         /opt/dsh/bin/npm install --offline --cache /opt/npm-cache --prefix /opt/dsh -g \

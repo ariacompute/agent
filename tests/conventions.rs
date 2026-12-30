@@ -1782,3 +1782,30 @@ fn the_release_gate_checks_the_coverage_snapshot() {
         );
     }
 }
+
+/// BuildKit ignores its automatic `TARGETARCH` when the Dockerfile declares
+/// `ARG TARGETARCH=<default>`. Pinning `=amd64` made the arm64 release job
+/// download the x64 Node tarball, so `/bin/sh` tried to run the foreign ELF as
+/// a shell script (`Syntax error: ")" unexpected`). Leave the ARG undefaulted
+/// and fall back to amd64 only in the shell (`${TARGETARCH:-amd64}`).
+#[test]
+fn target_arch_has_no_default_in_the_node_dockerfiles() {
+    for file in ["Dockerfile", "Dockerfile.sandbox-base"] {
+        let body = read(file);
+        for line in body.lines() {
+            assert!(
+                !line.trim().starts_with("ARG TARGETARCH="),
+                "{file} must not pin a default on TARGETARCH (breaks arm64 builds)"
+            );
+        }
+        assert!(
+            body.contains("\nARG TARGETARCH\n"),
+            "{file} must declare ARG TARGETARCH so BuildKit supplies the target arch"
+        );
+    }
+    assert_eq!(
+        read("Dockerfile").matches("\nARG TARGETARCH\n").count(),
+        2,
+        "both the sandbox and cloud runtime stages must declare ARG TARGETARCH"
+    );
+}
