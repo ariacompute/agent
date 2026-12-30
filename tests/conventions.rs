@@ -1713,40 +1713,60 @@ fn the_two_bridge_mutating_tool_lists_stay_in_sync() {
     );
 }
 
-/// v33 N33-1: the `--network=none` recipe in `docs/intranet-deployment.md`
-/// starts from `Dockerfile.sandbox-base`. That base must bake Node, and the
-/// sandbox stage must gate its Node download behind the online branch so an
-/// air-gapped build makes no network request and fails with an actionable
-/// message when given a Node-less base.
+/// v33 N33-1 / v34 N34-1: the `--network=none` recipe in
+/// `docs/intranet-deployment.md` starts from `Dockerfile.sandbox-base`. That
+/// base must bake Node, and both the `sandbox` and cloud runtime stages must
+/// gate their Node download behind the online branch and accept
+/// `DSH_BASE_IMAGE`, so an offline build makes no network request and can
+/// actually be given a Node-baked base (instead of hitting a dead-end guard).
 #[test]
 fn the_air_gap_base_bakes_node_and_offline_skips_the_download() {
     let base = read("Dockerfile.sandbox-base");
     let dockerfile = read("Dockerfile");
-    let stage = dockerfile_stage(&dockerfile, " AS sandbox\n");
+    assert_eq!(
+        dockerfile.matches("\nARG DSH_BASE_IMAGE=").count(),
+        2,
+        "both the sandbox and cloud runtime stages must declare DSH_BASE_IMAGE"
+    );
+    assert_eq!(
+        dockerfile.matches("\nFROM ${DSH_BASE_IMAGE}").count(),
+        2,
+        "both the sandbox and cloud runtime stages must build from DSH_BASE_IMAGE"
+    );
 
-    let offline = stage
-        .find("if [ \"${DSH_OFFLINE}\" = \"1\" ]; then")
-        .expect("sandbox stage has no DSH_OFFLINE branch");
-    let download = stage
-        .find("curl -fsSL --retry 3 \"${NODE_MIRROR")
-        .expect("sandbox stage has no Node download");
-    assert!(
-        download > offline,
-        "the Node download must sit inside the online branch of DSH_OFFLINE"
-    );
-    assert!(
-        stage.contains("requires Node >= "),
-        "DSH_OFFLINE=1 must explain a missing Node in DSH_BASE_IMAGE"
-    );
+    let runtime_start = dockerfile
+        .find("\n# ---- Runtime stage ----\n")
+        .expect("Dockerfile has no runtime stage");
+    let stages = [
+        ("sandbox", dockerfile_stage(&dockerfile, " AS sandbox\n")),
+        ("cloud runtime", &dockerfile[runtime_start..]),
+    ];
+    for (label, stage) in stages {
+        let offline = stage
+            .find("if [ \"${DSH_OFFLINE}\" = \"1\" ]; then")
+            .unwrap_or_else(|| panic!("{label} stage has no DSH_OFFLINE branch"));
+        let download = stage
+            .find("curl -fsSL --retry 3 \"${NODE_MIRROR")
+            .unwrap_or_else(|| panic!("{label} stage has no Node download"));
+        assert!(
+            download > offline,
+            "the Node download in the {label} stage must sit inside the online branch of DSH_OFFLINE"
+        );
+        assert!(
+            stage.contains("requires Node >= ") && stage.contains("DSH_BASE_IMAGE"),
+            "DSH_OFFLINE=1 in the {label} stage must explain how to supply Node via DSH_BASE_IMAGE"
+        );
+    }
     assert!(
         base.contains("/opt/dsh/bin") && base.contains("node-v${NODE_VERSION}"),
         "Dockerfile.sandbox-base must bake Node into /opt/dsh/bin"
     );
 }
 
-/// v33 N33-3: a release must not ship a stale `docs/coverage.md` snapshot.
-/// The release workflow's own gate runs the same check as CI, and publishing
-/// jobs depend on it.
+/// v33 N33-3 / v34 N34-2: a release must not ship a stale `docs/coverage.md`
+/// snapshot. The release workflow's own gate runs the same check as CI, and
+/// every publishing job (including the binary uploads in `build`) depends on
+/// it.
 #[test]
 fn the_release_gate_checks_the_coverage_snapshot() {
     let release = read(".github/workflows/release.yml");
@@ -1755,7 +1775,7 @@ fn the_release_gate_checks_the_coverage_snapshot() {
             .contains("./scripts/coverage.sh --check-snapshot"),
         "the release coverage job must run the snapshot contract check"
     );
-    for job in ["images", "publish-packages"] {
+    for job in ["build", "images", "publish-packages"] {
         assert!(
             workflow_job(&release, job).contains("coverage-snapshot"),
             "`{job}` must wait for the coverage snapshot contract"

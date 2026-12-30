@@ -188,8 +188,10 @@ CMD ["sh", "-c", "while true; do sleep 3600; done"]
 #                 image at `/opt/dsh/bin/node`. Combine with
 #                 `DSH_BASE_IMAGE=ariacompute/agent-dsh-sandbox-base:latest`
 #                 (`Dockerfile.sandbox-base`, which bakes Node) to skip apt too.
-#   * DSH_BASE_IMAGE  Base image for the sandbox stage (default
-#                 debian:bookworm-slim).
+#   * DSH_BASE_IMAGE  Base image for both the sandbox and cloud runtime stages
+#                 (default debian:bookworm-slim). Inject a Node-baked base such
+#                 as `ariacompute/agent-dsh-sandbox-base:latest` to use
+#                 `DSH_OFFLINE=1` in either stage.
 # ---------------------------------------------------------------------------
 
 
@@ -292,7 +294,13 @@ RUN cargo build -p aria-agent-cloud --release --locked --features web \
     && cp target/release/aria-agent /usr/local/bin/aria-agent
 
 # ---- Runtime stage ----
-FROM debian:bookworm-slim
+# Same `DSH_BASE_IMAGE` knob as the sandbox stage so `DSH_OFFLINE=1` is usable
+# here too: pass a base with Node baked into `/opt/dsh/bin/node` (as
+# `Dockerfile.sandbox-base` does) to skip the Node download and npm registry.
+# The default stays `debian:bookworm-slim`; this stage still needs apt for
+# `libssl3` and `python3`, so an air-gapped site ships it pre-built.
+ARG DSH_BASE_IMAGE=debian:bookworm-slim
+FROM ${DSH_BASE_IMAGE}
 
 # GID of the host `docker` group owning /var/run/docker.sock, so the non-root
 # `aria` user can reach the mounted socket. Override at build time to match the
@@ -329,7 +337,8 @@ RUN apt-get update \
 # `--build-arg DSH_NPM_SPEC=@deepseek-ai/dsh@X.Y`.
 #
 # `DSH_OFFLINE=1` installs strictly from `vendor/dsh-npm-cache` (see the sandbox
-# stage). The cloud image itself still needs apt; the air-gapped delivery ships
+# stage) and expects Node baked into `DSH_BASE_IMAGE` at `/opt/dsh/bin/node`.
+# The cloud image itself still needs apt; the air-gapped delivery ships
 # this image pre-built — rebuilding it inside the air-gap also needs an apt
 # mirror and `cargo vendor`, which are deliberately out of scope.
 ARG DSH_OFFLINE=0
@@ -347,7 +356,7 @@ RUN mkdir -p /opt/dsh \
     fi \
     && if [ "${DSH_OFFLINE}" = "1" ]; then \
         if [ ! -x /opt/dsh/bin/node ] || [ ! -x /opt/dsh/bin/npm ]; then \
-            echo "DSH_OFFLINE=1 requires Node >= ${NODE_VERSION} baked into the base image at /opt/dsh/bin/node" >&2; \
+            echo "DSH_OFFLINE=1 requires Node >= ${NODE_VERSION} baked into DSH_BASE_IMAGE at /opt/dsh/bin/node; build Dockerfile.sandbox-base on a connected host first" >&2; \
             exit 1; \
         fi; \
     else \

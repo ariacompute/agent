@@ -36,8 +36,9 @@ name: Release
 #    The images are built with `APT_MIRROR=` and `NPM_REGISTRY=https://registry.npmjs.org`
 #    so runners use deb.debian.org and public npm instead of the Aliyun defaults
 #    in the Dockerfiles. Image failures are fatal (`continue-on-error` is not used) and
-#    `images` needs both `build` and `coverage-snapshot`, so a failing test run
-#    or a stale coverage snapshot never publishes anything.
+#    every publishing job (`build`, `images`, `publish-packages`) waits on
+#    `coverage-snapshot`, so a failing test run or a stale coverage snapshot
+#    never publishes binaries, images or language packages.
 #
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
 #   - ARIACOMPUTE_TOKEN:  GitHub PAT with `packages:write` (GHCR) and write
@@ -60,6 +61,7 @@ env:
 jobs:
   build:
     name: Build & Test (${{ matrix.name }})
+    needs: coverage-snapshot
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
