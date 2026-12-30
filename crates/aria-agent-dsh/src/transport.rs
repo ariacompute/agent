@@ -15,12 +15,13 @@
 //!   bad credential or unreachable agenthub is visible under `RUST_LOG=info`.
 
 use async_trait::async_trait;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+use agent_core::seams::WorkspaceFile;
 use agent_core::CoreError;
 
 /// Upper bound on one JSON-RPC line (8 MiB).
@@ -51,6 +52,15 @@ pub trait RpcTransport: Send + Sync {
     async fn recv_line(&self) -> Result<Option<String>, CoreError>;
     /// Terminate the runtime and release the pipes (idempotent).
     async fn close(&self) -> Result<(), CoreError>;
+    /// Make `files` visible in the harness workspace before a prompt.
+    ///
+    /// The default fails closed: a transport that owns no workspace must not
+    /// silently drop the caller's attachments.
+    async fn stage_files(&self, _files: &[WorkspaceFile]) -> Result<(), CoreError> {
+        Err(CoreError::Config(
+            "this dsh transport cannot stage workspace files".into(),
+        ))
+    }
 }
 
 /// `dsh --profile sdk` over a real child process.
@@ -59,6 +69,7 @@ pub struct StdioTransport {
     stdin: tokio::sync::Mutex<ChildStdin>,
     stdout: tokio::sync::Mutex<BufReader<ChildStdout>>,
     max_frame: usize,
+    cwd: PathBuf,
 }
 
 impl StdioTransport {
@@ -145,6 +156,7 @@ impl StdioTransport {
             stdin: tokio::sync::Mutex::new(stdin),
             stdout: tokio::sync::Mutex::new(BufReader::new(stdout)),
             max_frame,
+            cwd: cwd.to_path_buf(),
         })
     }
 }
@@ -195,6 +207,10 @@ impl RpcTransport for StdioTransport {
             )));
         }
         Ok(Some(line.trim_end_matches(['\n', '\r']).to_string()))
+    }
+
+    async fn stage_files(&self, files: &[WorkspaceFile]) -> Result<(), CoreError> {
+        agent_core::seams::write_workspace_files(&self.cwd, files)
     }
 }
 

@@ -37,7 +37,10 @@ fn card_for_agent_advertises_the_standard_surface() {
     assert!(card.capabilities.streaming);
     assert!(card.capabilities.push_notifications);
     assert!(card.capabilities.state_transition_history);
-    assert_eq!(card.default_input_modes, vec!["text".to_string()]);
+    assert_eq!(
+        card.default_input_modes,
+        vec!["text".to_string(), "file".to_string()]
+    );
     assert_eq!(
         card.default_output_modes,
         vec!["text".to_string(), "data".to_string()]

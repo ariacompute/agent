@@ -183,6 +183,14 @@ impl RpcClient {
         self.inner.transport.close().await
     }
 
+    /// Stage files into the harness workspace (host directory or container).
+    pub async fn stage_files(
+        &self,
+        files: &[agent_core::seams::WorkspaceFile],
+    ) -> Result<(), CoreError> {
+        self.inner.transport.stage_files(files).await
+    }
+
     async fn fail_all(&self, reason: &str) {
         let mut pending = self.inner.pending.lock().await;
         for (_, tx) in pending.drain() {
@@ -616,5 +624,19 @@ mod tests {
             err.to_string().contains("-1") || err.to_string().contains("code"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn staging_files_goes_through_the_transport() {
+        let (transport, _written, _inbound) = FakeTransport::pair();
+        let client = RpcClient::new(transport);
+        let err = client
+            .stage_files(&[agent_core::seams::WorkspaceFile {
+                name: "test.md".into(),
+                bytes: b"x".to_vec(),
+            }])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot stage"), "{err}");
     }
 }

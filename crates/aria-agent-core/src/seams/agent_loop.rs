@@ -22,6 +22,7 @@
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::context::ContextStore;
@@ -30,6 +31,48 @@ use crate::seams::ToolExecutionPipeline;
 use crate::session::{SessionPersistence, SessionTitleProvider};
 use crate::{AgentConfig, AgentEvent, CoreError, ModelClient, Tool};
 use agent_sandbox::Sandbox;
+
+/// One file delivered alongside a turn (an A2A `file` part or attachment).
+///
+/// `bytes` are the raw contents, already decoded by the caller. `name` is only
+/// a suggestion: runtimes materialise it through [`safe_workspace_file_name`],
+/// which keeps a single safe path segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Reduce a caller-supplied attachment name to one safe workspace file name.
+///
+/// Directory components are dropped (both `/` and `\`), control characters are
+/// removed, and leading dots are stripped so `.`, `..` and dotfiles cannot
+/// escape the workspace or shadow configuration. An empty result falls back to
+/// `attachment.bin`.
+pub fn safe_workspace_file_name(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = leaf.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
+}
+
+/// Write files into a host-side workspace directory (native loop and host dsh).
+pub fn write_workspace_files(root: &Path, files: &[WorkspaceFile]) -> Result<(), CoreError> {
+    std::fs::create_dir_all(root).map_err(|e| {
+        CoreError::Config(format!("cannot create workspace {}: {e}", root.display()))
+    })?;
+    for file in files {
+        let name = safe_workspace_file_name(&file.name);
+        let target = root.join(&name);
+        std::fs::write(&target, &file.bytes)
+            .map_err(|e| CoreError::Config(format!("cannot write attachment `{name}`: {e}")))?;
+    }
+    Ok(())
+}
 
 /// Everything one turn may touch, resolved once at assembly time.
 #[derive(Clone)]
@@ -44,6 +87,8 @@ pub struct LoopContext {
     pub tools: Vec<Tool>,
     pub title_pending: Arc<std::sync::atomic::AtomicBool>,
     pub title_provider: Arc<dyn SessionTitleProvider>,
+    /// Files that must be visible in the turn's workspace before the prompt.
+    pub attachments: Vec<WorkspaceFile>,
 }
 
 impl LoopContext {
@@ -87,5 +132,116 @@ pub trait AgentLoop: Send + Sync {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_names_drop_paths_dots_and_control_characters() {
+        assert_eq!(safe_workspace_file_name("test.md"), "test.md");
+        assert_eq!(
+            safe_workspace_file_name("C:\\Users\\demo\\Desktop\\test.md"),
+            "test.md"
+        );
+        assert_eq!(safe_workspace_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_workspace_file_name(".env"), "env");
+        assert_eq!(safe_workspace_file_name("a\u{0}b\n.txt"), "ab.txt");
+        assert_eq!(safe_workspace_file_name("  "), "attachment.bin");
+        assert_eq!(safe_workspace_file_name(".."), "attachment.bin");
+        assert_eq!(safe_workspace_file_name(""), "attachment.bin");
+        assert_eq!(safe_workspace_file_name(&"a".repeat(250)).len(), 200);
+    }
+
+    #[test]
+    fn write_workspace_files_creates_root_and_reports_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("nested/workspace");
+        let files = vec![WorkspaceFile {
+            name: "dir/test.md".into(),
+            bytes: b"hello".to_vec(),
+        }];
+        write_workspace_files(&root, &files).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("test.md")).unwrap(),
+            "hello"
+        );
+
+        let blocked_root = dir.path().join("blocked");
+        std::fs::write(&blocked_root, "file").unwrap();
+        let err = write_workspace_files(&blocked_root, &files)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot create workspace"), "{err}");
+
+        let blocked_target = dir.path().join("target");
+        std::fs::create_dir_all(blocked_target.join("test.md")).unwrap();
+        let err = write_workspace_files(&blocked_target, &files)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot write attachment"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn native_loop_stages_attachments_into_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::AgentConfig {
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            ..crate::AgentConfig::default()
+        };
+        let agent = crate::Agent::with_model(
+            config,
+            Box::new(crate::StubModel::new("agent")),
+            crate::in_memory_context(),
+        )
+        .unwrap();
+        let stream = agent
+            .run_event_stream_with_attachments(
+                "read test.md",
+                &[],
+                vec![WorkspaceFile {
+                    name: "../test.md".into(),
+                    bytes: b"# note".to_vec(),
+                }],
+            )
+            .await
+            .unwrap();
+        drop(stream);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("test.md")).unwrap(),
+            "# note"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_loop_fails_closed_when_the_workspace_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("not-a-dir");
+        std::fs::write(&blocked, "file").unwrap();
+        let config = crate::AgentConfig {
+            workspace_root: blocked.to_string_lossy().to_string(),
+            ..crate::AgentConfig::default()
+        };
+        let agent = crate::Agent::with_model(
+            config,
+            Box::new(crate::StubModel::new("agent")),
+            crate::in_memory_context(),
+        )
+        .unwrap();
+        let err = agent
+            .run_event_stream_with_attachments(
+                "read",
+                &[],
+                vec![WorkspaceFile {
+                    name: "test.md".into(),
+                    bytes: b"x".to_vec(),
+                }],
+            )
+            .await
+            .err()
+            .expect("staging must fail");
+        assert!(err.to_string().contains("cannot create workspace"), "{err}");
     }
 }

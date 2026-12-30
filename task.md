@@ -2033,6 +2033,49 @@ Verified：`cargo test -p aria-agent-core seams::policy`（9/9）、
 `cargo test -p agent-tests --test e2e_compose`（2/2）、
 `./scripts/coverage.sh` 两遍 `lines included: 100.00%`。
 
+## M60 — A2A 文件附件落盘到工作区（agenthub Playground 上传附件智能体读不到）
+
+现象：agenthub Playground 选择远端 Aria 智能体，上传 `test.md` 并发送「查看附件
+test.md 内容」，智能体回答工作区 `/aria/session/cwd` 里没有 `test.md`。agenthub
+已经把附件作为 A2A `file` part（内联 base64 `bytes` + `name`/`mimeType`）随
+`message/send` / `message/stream` 发过来了，问题在云侧：`a2a/executor.rs::start`
+只读 `message.text()`，`Part::File` 既不落盘也不进 prompt，纯文件消息还会被
+`StartError::Empty` 拒绝。
+
+改动：
+
+- `aria-agent-core`：新增 `seams::WorkspaceFile`、`safe_workspace_file_name`
+  （取末段路径、去控制字符与前导点、空名回落 `attachment.bin`、最长 200）、
+  `write_workspace_files`（host 目录写入，失败即配置错误）；`LoopContext` 增加
+  `attachments`，`Agent::run_event_stream_with_attachments` 把它交给运行时；
+  `NativeLoop` 在开跑前把附件写入 `workspace_root`（未配置时仍为进程工作目录）。
+- `aria-agent-dsh`：`HarnessRuntime::stage_files`（默认 no-op，供无工作区的测试
+  运行时）与 `RpcTransport::stage_files`（默认 fail closed）；`DshRuntime` 经
+  `RpcClient` 转发到 transport。host 模式 `StdioTransport` 把文件写进会话 cwd；
+  沙箱模式 `SandboxTransport` 把文件打成 tar 以一次 `copy_in` 上传到
+  `/aria/session/cwd`，沿用 `ArchiveOwner` 把属主改成容器内 harness 用户。
+  `DshAgentLoop::run` 在 `prompt` 之前暂存附件，失败则记 `TurnFailed` 并中止本轮。
+- `aria-agent-cloud`：`a2a/executor.rs` 新增 `inbound_files`：只接受内联 base64
+  `bytes`（`STANDARD`），解码后上限 1 MiB；`uri`-only / 空 `bytes` / 非法 base64
+  / 超限均以 `StartError::Invalid` 映射 `-32602`；文件名经
+  `safe_workspace_file_name` 收敛并去重（`stem-2.ext` / `README-2`）；
+  `prompt_with_attachments` 在 prompt 末尾追加
+  `[Attached files saved in the workspace: …]`。只带附件没有文本的消息同样接受；
+  `RunTask` 携带附件调用 `run_event_stream_with_attachments`。卡片
+  `defaultInputModes` 改为 `["text", "file"]`。
+- 测试：core 的名称清洗 / 写文件失败分支 / native 暂存与失败闭合；dsh 的
+  `SandboxTransport` 上传 tar 与属主、空列表不上传、copy 失败、无工作区/已关闭
+  失败闭合、`RpcClient` 与 `DshRuntime` 转发、`DshAgentLoop` 先暂存再 prompt 及
+  暂存失败不 prompt；cloud 的 `inbound_files` 解码/清洗/去重/四类拒绝、prompt
+  注记、HTTP `message/send` 带文件与纯文件消息被接收且 harness 收到附件、无可用
+  `bytes` 的文件 part 回 `-32602`。
+- 文档：`requirements.md §12`、`README.md` / `README_cn.md` A2A 小节、本条目；
+  `docs/coverage.md` 快照由 `scripts/coverage.sh --snapshot` 刷新。
+
+Verified：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D
+warnings`、`cargo test --workspace` **1740**、`./scripts/coverage.sh --snapshot`
+两遍均 `lines included: 46865/46865 (100.00%)`（measured `46865/46914`）。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

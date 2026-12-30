@@ -51,6 +51,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 serde_yaml = "0.9"
 sha2 = "0.10"
 rand = "0.8"
+base64 = "0.22"
 async-trait = "0.1"
 
 # `agent-sandbox` is a direct dependency so we can select the Docker/Kata/Cube

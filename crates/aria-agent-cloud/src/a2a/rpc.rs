@@ -627,9 +627,12 @@ fn store_error(id: Option<Value>, error: AppError) -> HttpResponse {
 
 fn start_error(id: Option<Value>, error: StartError) -> HttpResponse {
     match error {
-        StartError::Empty => {
-            method_error(id, code::INVALID_PARAMS, "the message carries no text part")
-        }
+        StartError::Empty => method_error(
+            id,
+            code::INVALID_PARAMS,
+            "the message carries no text part or attachment",
+        ),
+        StartError::Invalid(reason) => method_error(id, code::INVALID_PARAMS, reason),
         StartError::ContextBusy => method_error(
             id,
             code::INVALID_STATE_TRANSITION,

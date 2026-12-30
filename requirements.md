@@ -563,6 +563,16 @@ Tracked in `docs/followups/`:
   `agent_sessions.id`, so a context reuses its dsh session volume, and the
   conversation is mirrored into `session_turns` / `session_items` so the existing
   console shows it.
+* File attachments: `message/send` and `message/stream` accept A2A `file` parts
+  with inline base64 `bytes` (agenthub's attachment format). Each part is
+  decoded, reduced to one safe workspace path segment, de-duplicated, and staged
+  into the turn's workspace **before** the prompt — `/aria/session/cwd` inside
+  the dsh sandbox volume (uploaded as an ownership-rewritten tar), the session
+  workspace directory in host mode, and the policy workspace root in the native
+  loop — with an `[Attached files saved in the workspace: …]` note appended to
+  the prompt. A file-only message is accepted. URI-only parts are never fetched;
+  a missing/invalid base64 payload or a decoded file over 1 MiB is `-32602`.
+  Cards advertise `defaultInputModes: ["text", "file"]`.
 * Frames write both the canonical `kind` (`task|status-update|artifact-update|
   message`) and agenthub's legacy `event`
   (`task_status_update|task_artifact_update|message`), and `parts` carry both

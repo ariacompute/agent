@@ -170,6 +170,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "clap",
  "flate2",
  "futures",

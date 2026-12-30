@@ -2,12 +2,12 @@
 //! process, so the whole turn mapping runs without network, dsh or credentials.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_core::context::RecallQuery;
-use agent_core::seams::{AgentLoop, ToolExecutionPipeline};
+use agent_core::seams::{AgentLoop, ToolExecutionPipeline, WorkspaceFile};
 use agent_core::session::FallbackOnly;
 use agent_core::{
     in_memory_context, AgentConfig, AgentEvent, CoreError, ModelClient, ModelRequest, ModelResponse,
@@ -72,12 +72,16 @@ fn context(session: &str) -> agent_core::seams::LoopContext {
         title_pending: Arc::new(AtomicBool::new(true)),
         title_provider: Arc::new(FallbackOnly),
         config,
+        attachments: Vec::new(),
     }
 }
 
 /// Runtime that replays a fixed script, then closes the channel.
 struct Scripted {
     script: Vec<Value>,
+    staged: Mutex<Vec<WorkspaceFile>>,
+    prompts: AtomicUsize,
+    fail_stage: bool,
 }
 
 #[async_trait]
@@ -87,6 +91,7 @@ impl HarnessRuntime for Scripted {
         _session: &str,
         _input: &str,
     ) -> Result<tokio::sync::mpsc::Receiver<Value>, CoreError> {
+        self.prompts.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = tokio::sync::mpsc::channel(self.script.len() + 1);
         for frame in &self.script {
             tx.send(frame.clone())
@@ -96,13 +101,21 @@ impl HarnessRuntime for Scripted {
         Ok(rx)
     }
 
+    async fn stage_files(&self, files: &[WorkspaceFile]) -> Result<(), CoreError> {
+        if self.fail_stage {
+            return Err(CoreError::Config("cannot write attachment".into()));
+        }
+        self.staged.lock().unwrap().extend_from_slice(files);
+        Ok(())
+    }
+
     async fn shutdown(&self) -> Result<(), CoreError> {
         Ok(())
     }
 }
 
 struct ScriptedConnector {
-    script: Vec<Value>,
+    runtime: Arc<Scripted>,
 }
 
 #[async_trait]
@@ -112,9 +125,7 @@ impl RuntimeConnector for ScriptedConnector {
         _cfg: DshConfig,
         _handler: Arc<dyn ServerRequestHandler>,
     ) -> Result<Arc<dyn HarnessRuntime>, CoreError> {
-        Ok(Arc::new(Scripted {
-            script: self.script.clone(),
-        }))
+        Ok(self.runtime.clone())
     }
 }
 
@@ -133,16 +144,28 @@ impl RuntimeConnector for FailingConnector {
     }
 }
 
-fn harness(script: Vec<Value>) -> DshAgentLoop {
+fn harness_recording(script: Vec<Value>, fail_stage: bool) -> (DshAgentLoop, Arc<Scripted>) {
+    let runtime = Arc::new(Scripted {
+        script,
+        staged: Mutex::new(Vec::new()),
+        prompts: AtomicUsize::new(0),
+        fail_stage,
+    });
     let cfg = DshConfig::for_session(&PathBuf::from("/tmp/aria-dsh-test"), "s1", "m");
     let pool = Arc::new(DshPool::with_connector(
         cfg,
         2,
         Duration::from_secs(60),
         no_bridge(),
-        Arc::new(ScriptedConnector { script }),
+        Arc::new(ScriptedConnector {
+            runtime: runtime.clone(),
+        }),
     ));
-    DshAgentLoop::new(pool)
+    (DshAgentLoop::new(pool), runtime)
+}
+
+fn harness(script: Vec<Value>) -> DshAgentLoop {
+    harness_recording(script, false).0
 }
 
 fn frame(method: &str, params: Value) -> Value {
@@ -384,4 +407,44 @@ async fn graph_memory_stays_on_for_harness_turns() {
         .await
         .expect("recall");
     assert!(fragments.iter().any(|f| f.content == "remember me"));
+}
+
+#[tokio::test]
+async fn attachments_are_staged_before_the_prompt() {
+    let (loop_, runtime) = harness_recording(
+        vec![frame("turn/end", json!({"reason": {"kind": "completed"}}))],
+        false,
+    );
+    let mut ctx = context("attach-turn");
+    ctx.attachments = vec![WorkspaceFile {
+        name: "test.md".into(),
+        bytes: b"# note".to_vec(),
+    }];
+    let events = collect(&loop_, ctx, "read test.md").await;
+    assert!(matches!(events.last(), Some(Ok(AgentEvent::Done { .. }))));
+    let staged = runtime.staged.lock().unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].name, "test.md");
+    assert_eq!(staged[0].bytes, b"# note");
+    assert_eq!(runtime.prompts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_staging_failure_fails_the_turn_before_prompting() {
+    let (loop_, runtime) = harness_recording(
+        vec![frame("turn/end", json!({"reason": {"kind": "completed"}}))],
+        true,
+    );
+    let mut ctx = context("attach-fail");
+    ctx.attachments = vec![WorkspaceFile {
+        name: "test.md".into(),
+        bytes: b"# note".to_vec(),
+    }];
+    let err = loop_
+        .run(ctx, "read test.md")
+        .await
+        .err()
+        .expect("staging must fail closed");
+    assert!(err.to_string().contains("cannot write attachment"), "{err}");
+    assert_eq!(runtime.prompts.load(Ordering::SeqCst), 0);
 }

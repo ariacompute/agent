@@ -12,16 +12,18 @@
 //! live subscribers only. The log keeps the coarse frames (task, status,
 //! artifact, message), which is what `GET /a2a/stream` replays.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
-use agent_core::seams::PermissionPreset;
+use agent_core::seams::{PermissionPreset, WorkspaceFile};
 use agent_core::{AgentConfig, AgentEvent};
 use aria_agent_a2a::types::{
-    Artifact, Message, PushNotificationConfig, StreamFrame, Task, TaskArtifactUpdateEvent,
+    Artifact, Message, Part, PushNotificationConfig, StreamFrame, Task, TaskArtifactUpdateEvent,
     TaskStatus, TaskStatusUpdateEvent,
 };
 use aria_agent_a2a::TaskState;
+use base64::Engine as _;
 use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -49,8 +51,10 @@ pub struct Started {
 /// Why a message could not be accepted.
 #[derive(Debug)]
 pub enum StartError {
-    /// No text part at all.
+    /// No text part and no usable attachment.
     Empty,
+    /// A file part could not be decoded (`-32602`).
+    Invalid(String),
     /// Another live task already owns the context (`-32005`).
     ContextBusy,
     Store(AppError),
@@ -66,11 +70,13 @@ pub struct StartRequest {
 
 /// Accept a message: mirror the session, persist the task and spawn the run.
 pub async fn start(state: &AppState, req: StartRequest) -> Result<Started, StartError> {
-    let input = req.message.text();
+    let text = req.message.text();
+    let attachments = inbound_files(&req.message).map_err(StartError::Invalid)?;
     let mcp_resources = crate::hub_mcp::resources_from_message(&req.message);
-    if input.trim().is_empty() {
+    if text.trim().is_empty() && attachments.is_empty() {
         return Err(StartError::Empty);
     }
+    let input = prompt_with_attachments(&text, &attachments);
     let principal = req.principal.clone();
     let (context_id, created) = match req.message.context() {
         Some(existing) => match state.sessions.get_session(&principal, existing).await {
@@ -189,6 +195,7 @@ pub async fn start(state: &AppState, req: StartRequest) -> Result<Started, Start
         principal,
         cfg,
         input,
+        attachments,
         mcp_resources,
         hitl,
         task_id: task_id.clone(),
@@ -207,6 +214,87 @@ pub async fn start(state: &AppState, req: StartRequest) -> Result<Started, Start
         task,
         frames: channel.receiver,
     })
+}
+
+/// Upper bound on one decoded attachment (1 MiB, matching the hub's body cap).
+const MAX_ATTACHMENT_BYTES: usize = 1 << 20;
+
+/// Decode the inline `file` parts of an inbound message into workspace files.
+///
+/// Only inline base64 `bytes` are accepted: the control plane does not fetch a
+/// caller-supplied URI. Names are sanitized to one workspace path segment and
+/// de-duplicated so two attachments never overwrite each other.
+fn inbound_files(message: &Message) -> Result<Vec<WorkspaceFile>, String> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for part in &message.parts {
+        let Part::File(file) = part else {
+            continue;
+        };
+        let raw_name = file.name.as_deref().unwrap_or("");
+        let encoded = file
+            .bytes
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "file part `{raw_name}` needs inline base64 `bytes` \
+                     (URI-only parts are not fetched)"
+                )
+            })?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| format!("file part `{raw_name}` has invalid base64 `bytes`"))?;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "file part `{raw_name}` is too large ({} bytes; limit {MAX_ATTACHMENT_BYTES})",
+                bytes.len()
+            ));
+        }
+        let name = unique_file_name(
+            agent_core::seams::safe_workspace_file_name(raw_name),
+            &mut seen,
+        );
+        files.push(WorkspaceFile { name, bytes });
+    }
+    Ok(files)
+}
+
+/// `name`, or `stem-2.ext`, `stem-3.ext` … when the workspace name is taken.
+fn unique_file_name(name: String, seen: &mut HashSet<String>) -> String {
+    if seen.insert(name.clone()) {
+        return name;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut index = 2usize;
+    loop {
+        let candidate = format!("{stem}-{index}{ext}");
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+/// Append a short note naming the files staged into the workspace.
+fn prompt_with_attachments(input: &str, attachments: &[WorkspaceFile]) -> String {
+    if attachments.is_empty() {
+        return input.to_string();
+    }
+    let names: Vec<&str> = attachments.iter().map(|file| file.name.as_str()).collect();
+    let mut out = input.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!(
+        "[Attached files saved in the workspace: {}]",
+        names.join(", ")
+    ));
+    out
 }
 
 /// Create the session (only when new) and open the turn, so the existing console
@@ -273,6 +361,7 @@ struct RunTask {
     principal: Principal,
     cfg: AgentConfig,
     input: String,
+    attachments: Vec<WorkspaceFile>,
     mcp_resources: Vec<String>,
     hitl: Arc<PausingHitl>,
     task_id: String,
@@ -320,7 +409,10 @@ impl RunTask {
         )));
 
         let tools = agent.tools().to_vec();
-        let mut stream = match agent.run_event_stream(&self.input, &tools).await {
+        let mut stream = match agent
+            .run_event_stream_with_attachments(&self.input, &tools, self.attachments.clone())
+            .await
+        {
             Ok(stream) => stream,
             Err(e) => {
                 self.fail(&e.to_string()).await;
@@ -740,5 +832,114 @@ fn map_store(e: AppError) -> TaskFailure {
     match e {
         AppError::NotFound => TaskFailure::NotFound,
         other => TaskFailure::Store(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aria_agent_a2a::types::{FileContent, Role};
+
+    fn file_part(name: Option<&str>, bytes: Option<&str>, uri: Option<&str>) -> Part {
+        Part::File(FileContent {
+            name: name.map(str::to_string),
+            mime_type: None,
+            bytes: bytes.map(str::to_string),
+            uri: uri.map(str::to_string),
+            metadata: None,
+        })
+    }
+
+    fn message(parts: Vec<Part>) -> Message {
+        Message::new(Role::User, parts)
+    }
+
+    fn encode(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn inbound_files_decodes_inline_bytes_and_sanitizes_names() {
+        let encoded = encode(b"# note");
+        let files = inbound_files(&message(vec![
+            Part::text("look"),
+            file_part(
+                Some("C:\\Users\\demo\\Desktop\\test.md"),
+                Some(&encoded),
+                None,
+            ),
+            file_part(Some("test.md"), Some(&encoded), None),
+            file_part(None, Some(&encoded), None),
+        ]))
+        .unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].name, "test.md");
+        assert_eq!(files[0].bytes, b"# note");
+        assert_eq!(files[1].name, "test-2.md");
+        assert_eq!(files[2].name, "attachment.bin");
+    }
+
+    #[test]
+    fn inbound_files_dedupes_names_without_an_extension() {
+        let encoded = encode(b"x");
+        let files = inbound_files(&message(vec![
+            file_part(Some("README"), Some(&encoded), None),
+            file_part(Some("README"), Some(&encoded), None),
+            file_part(Some("README"), Some(&encoded), None),
+        ]))
+        .unwrap();
+        let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, ["README", "README-2", "README-3"]);
+    }
+
+    #[test]
+    fn inbound_files_rejects_missing_invalid_and_oversized_bytes() {
+        let uri_only = inbound_files(&message(vec![file_part(
+            Some("a.txt"),
+            None,
+            Some("file:///etc/passwd"),
+        )]))
+        .unwrap_err();
+        assert!(uri_only.contains("inline base64"), "{uri_only}");
+
+        let blank =
+            inbound_files(&message(vec![file_part(Some("a.txt"), Some("   "), None)])).unwrap_err();
+        assert!(blank.contains("inline base64"), "{blank}");
+
+        let invalid = inbound_files(&message(vec![file_part(
+            Some("a.txt"),
+            Some("not base64!!"),
+            None,
+        )]))
+        .unwrap_err();
+        assert!(invalid.contains("invalid base64"), "{invalid}");
+
+        let big = encode(&vec![0u8; MAX_ATTACHMENT_BYTES + 1]);
+        let oversized = inbound_files(&message(vec![file_part(Some("big.bin"), Some(&big), None)]))
+            .unwrap_err();
+        assert!(oversized.contains("too large"), "{oversized}");
+    }
+
+    #[test]
+    fn prompt_with_attachments_names_staged_files() {
+        let files = vec![
+            WorkspaceFile {
+                name: "a.txt".into(),
+                bytes: vec![],
+            },
+            WorkspaceFile {
+                name: "b.txt".into(),
+                bytes: vec![],
+            },
+        ];
+        assert_eq!(prompt_with_attachments("hi", &[]), "hi");
+        assert_eq!(
+            prompt_with_attachments("hi", &files),
+            "hi\n\n[Attached files saved in the workspace: a.txt, b.txt]"
+        );
+        assert_eq!(
+            prompt_with_attachments("  ", &files),
+            "[Attached files saved in the workspace: a.txt, b.txt]"
+        );
     }
 }

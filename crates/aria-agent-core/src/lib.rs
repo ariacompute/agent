@@ -1307,6 +1307,16 @@ fn governed_sandbox(config: &AgentConfig, sandbox: Arc<dyn Sandbox>) -> Arc<dyn 
     ))
 }
 
+/// Resolve the workspace root the fs/shell tools and staged attachments use
+/// (`AgentConfig::workspace_root`, falling back to the process directory).
+pub(crate) fn workspace_root(config: &AgentConfig) -> Result<std::path::PathBuf, CoreError> {
+    if config.workspace_root.trim().is_empty() {
+        std::env::current_dir().map_err(workspace_root_unavailable)
+    } else {
+        Ok(std::path::PathBuf::from(config.workspace_root.trim()))
+    }
+}
+
 /// Resolve the deployment policy from [`AgentConfig`] (fail-closed on bad input).
 pub fn build_policy(config: &AgentConfig) -> Result<Option<Arc<seams::SandboxPolicy>>, CoreError> {
     let preset = seams::PermissionPreset::parse(&config.permission_preset).ok_or_else(|| {
@@ -1315,11 +1325,7 @@ pub fn build_policy(config: &AgentConfig) -> Result<Option<Arc<seams::SandboxPol
             config.permission_preset
         ))
     })?;
-    let root = if config.workspace_root.trim().is_empty() {
-        std::env::current_dir().map_err(workspace_root_unavailable)?
-    } else {
-        std::path::PathBuf::from(config.workspace_root.trim())
-    };
+    let root = workspace_root(config)?;
     let policy = seams::SandboxPolicy::new(root, preset)
         .map_err(|e| CoreError::Config(format!("sandbox policy: {e}")))?
         // Only explicitly listed agentmem resource ids contribute `(resource,

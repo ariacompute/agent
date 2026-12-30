@@ -32,6 +32,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
+use agent_core::seams::WorkspaceFile;
 use agent_core::CoreError;
 use agent_sandbox::{
     AttachedExec, AttachedSpec, ExecSpec, LogChunk, MountKind, MountSpec, Sandbox, SandboxHandle,
@@ -276,6 +277,27 @@ fn volume_name(prefix: &str, tenant: &str, leaf: &str) -> String {
         .collect()
 }
 
+/// Pack workspace files as a tar whose entries sit at the workspace root.
+///
+/// Names are sanitized by [`agent_core::seams::safe_workspace_file_name`], so
+/// every entry is a single plain path segment and the in-memory writer cannot
+/// fail.
+pub fn workspace_files_tar(files: &[WorkspaceFile]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for file in files {
+        let name = agent_core::seams::safe_workspace_file_name(&file.name);
+        let mut header = tar::Header::new_gnu();
+        header.set_path(&name).expect("sanitized attachment name");
+        header.set_size(file.bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append(&header, file.bytes.as_slice())
+            .expect("in-memory tar");
+    }
+    builder.into_inner().expect("in-memory tar")
+}
+
 /// Pack the shared skill catalog as a tar whose top level is `.dsh/skills/`, so
 /// it extracts into `<cwd>` and lands where dsh 0.3 discovers project skills.
 pub fn skill_catalog_tar(catalog: &Path) -> Option<Vec<u8>> {
@@ -369,6 +391,14 @@ pub struct SandboxTransport {
     max_frame: usize,
     idle: Duration,
     teardown: Mutex<Option<Teardown>>,
+    /// Set by [`sandbox_transport`]: where attachments are uploaded.
+    workspace: Option<SandboxWorkspace>,
+}
+
+/// The session volume an attachment upload targets.
+struct SandboxWorkspace {
+    sandbox: DshSandbox,
+    cwd: String,
 }
 
 /// What `close` has to tear down.
@@ -391,7 +421,17 @@ impl SandboxTransport {
             max_frame,
             idle,
             teardown: Mutex::new(teardown),
+            workspace: None,
         }
+    }
+
+    /// Point attachment uploads at the session workspace (`cwd` on the volume).
+    pub fn with_workspace(mut self, sandbox: DshSandbox, cwd: impl Into<String>) -> Self {
+        self.workspace = Some(SandboxWorkspace {
+            sandbox,
+            cwd: cwd.into(),
+        });
+        self
     }
 
     /// Next stdout bytes, logging stderr (never model content) at debug level.
@@ -471,6 +511,34 @@ impl RpcTransport for SandboxTransport {
         }
         Ok(())
     }
+
+    /// Upload attachments as a tar into the session workspace.
+    ///
+    /// The container cannot see the control plane's filesystem, so files are
+    /// staged exactly like the skill catalog: one `copy_in` into `<cwd>` with
+    /// ownership rewritten to the harness user.
+    async fn stage_files(&self, files: &[WorkspaceFile]) -> Result<(), CoreError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let Some(workspace) = &self.workspace else {
+            return Err(CoreError::Config(
+                "this dsh sandbox transport has no workspace".into(),
+            ));
+        };
+        let teardown = self.teardown.lock().await;
+        let Some(teardown) = teardown.as_ref() else {
+            return Err(CoreError::Model("dsh sandbox transport is closed".into()));
+        };
+        let mut owner = ArchiveOwner::new(&workspace.sandbox, &teardown.handle);
+        let tar = owner.own(&workspace_files_tar(files)).await?;
+        workspace
+            .sandbox
+            .sandbox
+            .copy_in(&teardown.handle, &workspace.cwd, tar.as_ref().clone())
+            .await
+            .map_err(|e| CoreError::Config(format!("dsh sandbox attachments: {e}")))
+    }
 }
 
 /// The session container's spawn spec.
@@ -515,15 +583,19 @@ pub async fn sandbox_transport(
         .await
         .map_err(|e| CoreError::Config(format!("dsh sandbox spawn failed: {e}")))?;
     match prepare(cfg, sandbox, &handle).await {
-        Ok(attached) => Ok(SandboxTransport::new(
-            attached,
-            Some(Teardown {
-                sandbox: sandbox.sandbox.clone(),
-                handle,
-            }),
-            cfg.max_frame_bytes,
-            cfg.request_timeout,
-        )),
+        Ok(attached) => {
+            let cwd = sandbox.paths().1;
+            Ok(SandboxTransport::new(
+                attached,
+                Some(Teardown {
+                    sandbox: sandbox.sandbox.clone(),
+                    handle,
+                }),
+                cfg.max_frame_bytes,
+                cfg.request_timeout,
+            )
+            .with_workspace(sandbox.clone(), cwd))
+        }
         Err(e) => {
             if let Err(cleanup) = sandbox.sandbox.destroy(handle).await {
                 tracing::warn!(error = %cleanup, "cannot destroy a failed dsh sandbox");
@@ -2172,5 +2244,112 @@ mod tests {
             .execs
             .iter()
             .all(|cmd| !cmd.iter().any(|part| part.contains(".aria/dsh/.aria/dsh"))));
+    }
+
+    #[tokio::test]
+    async fn attachments_are_uploaded_as_a_tar_into_the_session_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let stub = Arc::new(StubSandbox::with_answer());
+        let cfg = sandbox_cfg(stub.clone(), temp.path());
+        let runtime = crate::runtime::DshRuntime::connect(cfg, crate::runtime::no_bridge())
+            .await
+            .unwrap();
+        let files = vec![WorkspaceFile {
+            name: "../test.md".into(),
+            bytes: b"# note".to_vec(),
+        }];
+        let before = stub.snapshot().copies.len();
+        runtime.stage_files(&files).await.unwrap();
+        let after_upload = stub.snapshot().copies.len();
+        assert_eq!(after_upload, before + 1);
+        runtime.stage_files(&[]).await.unwrap();
+        assert_eq!(stub.snapshot().copies.len(), after_upload);
+        let record = stub.snapshot();
+        let (target, tar) = record.copies.last().unwrap();
+        assert_eq!(target, "/aria/session/cwd");
+        let mut archive = tar::Archive::new(tar.as_slice());
+        let mut entries = archive.entries().unwrap();
+        let mut entry = entries.next().unwrap().unwrap();
+        assert_eq!(entry.path().unwrap().to_string_lossy(), "test.md");
+        assert_eq!(entry.header().uid().unwrap(), 10001);
+        assert_eq!(entry.header().gid().unwrap(), 10001);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        assert_eq!(bytes, b"# note");
+        drop(record);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_attachment_upload_is_a_config_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let failing = Arc::new(StubSandbox {
+            copy_fail: true,
+            ..Default::default()
+        });
+        let cfg = sandbox_cfg(failing.clone(), temp.path());
+        let sandbox = cfg.sandbox.clone().unwrap();
+        let transport = SandboxTransport::new(
+            AttachedExec {
+                exec_id: "e".into(),
+                stdin: Box::pin(tokio::io::sink()),
+                output: line_stream(tokio::io::empty()),
+            },
+            Some(Teardown {
+                sandbox: failing.clone(),
+                handle: SandboxHandle { id: "sbx-1".into() },
+            }),
+            1024,
+            Duration::from_millis(50),
+        )
+        .with_workspace(sandbox, "/aria/session/cwd");
+        let err = transport
+            .stage_files(&[WorkspaceFile {
+                name: "test.md".into(),
+                bytes: b"x".to_vec(),
+            }])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("dsh sandbox attachments"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn staging_without_a_workspace_or_after_close_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let stub = Arc::new(StubSandbox::with_answer());
+        let cfg = sandbox_cfg(stub.clone(), temp.path());
+        let attached = || AttachedExec {
+            exec_id: "e".into(),
+            stdin: Box::pin(tokio::io::sink()),
+            output: line_stream(tokio::io::empty()),
+        };
+        let no_workspace = SandboxTransport::new(
+            attached(),
+            Some(Teardown {
+                sandbox: stub.clone(),
+                handle: SandboxHandle { id: "sbx-1".into() },
+            }),
+            1024,
+            Duration::from_millis(50),
+        );
+        let err = no_workspace
+            .stage_files(&[WorkspaceFile {
+                name: "test.md".into(),
+                bytes: b"x".to_vec(),
+            }])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no workspace"), "{err}");
+
+        let closed = SandboxTransport::new(attached(), None, 1024, Duration::from_millis(50))
+            .with_workspace(cfg.sandbox.clone().unwrap(), "/aria/session/cwd");
+        let err = closed
+            .stage_files(&[WorkspaceFile {
+                name: "test.md".into(),
+                bytes: b"x".to_vec(),
+            }])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
     }
 }

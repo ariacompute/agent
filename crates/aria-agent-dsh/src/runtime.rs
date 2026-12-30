@@ -584,6 +584,16 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 pub trait HarnessRuntime: Send + Sync {
     /// Queue `input` into `session` and return the notification stream.
     async fn prompt(&self, session: &str, input: &str) -> Result<mpsc::Receiver<Value>, CoreError>;
+    /// Make files visible in this runtime's workspace before a prompt.
+    ///
+    /// The default is a no-op for runtimes that own no workspace; `DshRuntime`
+    /// writes them to the host directory or uploads them into the container.
+    async fn stage_files(
+        &self,
+        _files: &[agent_core::seams::WorkspaceFile],
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
     /// Terminate the runtime.
     async fn shutdown(&self) -> Result<(), CoreError>;
 }
@@ -718,6 +728,13 @@ impl HarnessRuntime for DshRuntime {
             )
             .await?;
         Ok(rx)
+    }
+
+    async fn stage_files(
+        &self,
+        files: &[agent_core::seams::WorkspaceFile],
+    ) -> Result<(), CoreError> {
+        self.client.stage_files(files).await
     }
 
     async fn shutdown(&self) -> Result<(), CoreError> {
@@ -2370,5 +2387,63 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(sandbox.removed.load(Ordering::SeqCst), 1);
+    }
+
+    struct StagingTransport {
+        staged: std::sync::Mutex<Vec<agent_core::seams::WorkspaceFile>>,
+    }
+
+    #[async_trait]
+    impl crate::transport::RpcTransport for StagingTransport {
+        async fn send_line(&self, _line: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn recv_line(&self) -> Result<Option<String>, CoreError> {
+            Ok(None)
+        }
+
+        async fn close(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn stage_files(
+            &self,
+            files: &[agent_core::seams::WorkspaceFile],
+        ) -> Result<(), CoreError> {
+            self.staged.lock().unwrap().extend_from_slice(files);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn dsh_runtime_stages_files_through_its_transport() {
+        let transport = Arc::new(StagingTransport {
+            staged: std::sync::Mutex::new(Vec::new()),
+        });
+        let runtime = DshRuntime {
+            client: crate::rpc::RpcClient::new(transport.clone()),
+            cfg: DshConfig::for_session(Path::new("/srv"), "s1", "m"),
+        };
+        runtime
+            .stage_files(&[agent_core::seams::WorkspaceFile {
+                name: "test.md".into(),
+                bytes: b"# note".to_vec(),
+            }])
+            .await
+            .unwrap();
+        let staged = transport.staged.lock().unwrap().clone();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].name, "test.md");
+
+        // The trait's default is a no-op for runtimes that own no workspace.
+        let plain = FakeRuntime {
+            prompts: AtomicUsize::new(0),
+            shutdowns: AtomicUsize::new(0),
+        };
+        plain.stage_files(&[]).await.unwrap();
+        transport.send_line("").await.unwrap();
+        assert!(transport.recv_line().await.unwrap().is_none());
+        transport.close().await.unwrap();
     }
 }

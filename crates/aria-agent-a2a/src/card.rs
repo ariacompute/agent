@@ -69,7 +69,7 @@ impl AgentCard {
                 push_notifications: true,
                 state_transition_history: true,
             },
-            default_input_modes: vec!["text".to_string()],
+            default_input_modes: vec!["text".to_string(), "file".to_string()],
             default_output_modes: vec!["text".to_string(), "data".to_string()],
             skills: vec![AgentSkill {
                 id: "chat".to_string(),

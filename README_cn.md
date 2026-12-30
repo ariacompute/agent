@@ -975,6 +975,12 @@ push `get`、续看流用 `read`）。
   答案与挂起请求不匹配时返回 `-32602` 且任务**保持挂起**，绝不当作隐性拒绝。两条运行时
   路径都接上了：native 把同一个对象注入 `ApprovalBroker`/`UserQuestions`；dsh 通过
   `SessionTag` 注入的 `sessionId` 与 `RoutingBridge` 抵达同一个挂起通道。
+- **文件附件落到工作区。** `message/send` 与 `message/stream` 接受带内联 base64
+  `bytes` 的 A2A `file` part（即 agenthub 的附件格式）；每个文件在 prompt 之前被写入
+  会话工作区（沙箱 dsh 容器为 `/aria/session/cwd`，host 模式为该会话工作区，native
+  循环为工作区根目录），文件名收敛为单个安全路径段并去重，prompt 末尾追加一行
+  `[Attached files saved in the workspace: …]`。只带文件没有文本的消息同样接受。
+  只有 `uri` 的 part 不会去抓取；`bytes` 缺失/非法或解码后超过 1 MiB 返回 `-32602`。
 - **没有哨兵。** 帧同时写 `kind` 与旧 `event` 名，`final: true` 即流结束。token 增量只在
   广播里，不落库，所以断线重连拿到的是状态、工具 span 与终稿 artifact；全文在 `tasks/get`。
 - **方法级错误走 HTTP 200**（非 2xx 会被 agenthub 判成 `resource_unreachable`）：只有信封

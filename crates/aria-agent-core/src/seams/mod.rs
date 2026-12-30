@@ -33,7 +33,9 @@ pub mod web;
 
 use thiserror::Error;
 
-pub use agent_loop::{AgentLoop, LoopContext};
+pub use agent_loop::{
+    safe_workspace_file_name, write_workspace_files, AgentLoop, LoopContext, WorkspaceFile,
+};
 pub use approvals::{ApprovalBroker, ApprovalDecision, ApprovalRequest, AutoAllow, DenyAll};
 pub use audit::{now_ms, AuditEvent, AuditKind, AuditSink, NoAudit, NoAuditConfigured};
 pub use credentials::{

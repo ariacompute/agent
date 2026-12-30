@@ -1080,6 +1080,15 @@ Methods: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
   never an implicit denial. Both harness paths are wired: native injects the same
   object as `ApprovalBroker`/`UserQuestions`; dsh reaches it through the
   `sessionId` that `SessionTag` injects and the `RoutingBridge`.
+- **File parts land in the workspace.** `message/send` and `message/stream`
+  accept A2A `file` parts with inline base64 `bytes` (agenthub's attachment
+  format); each file is staged into the session workspace before the prompt
+  (`/aria/session/cwd` in the sandboxed dsh container, the session workspace in
+  host mode, the workspace root in the native loop), its name reduced to one
+  safe path segment and de-duplicated, and a short `[Attached files saved in the
+  workspace: …]` note appended to the prompt. A file-only message is accepted.
+  URI-only parts are not fetched, and a part with missing/invalid base64 or over
+  1 MiB is `-32602`.
 - **No sentinel.** Frames carry both `kind` and the legacy `event`; the
   `final: true` frame ends the stream. Token deltas are broadcast only and never
   persisted, so a reconnect gets status, tool spans and the final artifact —

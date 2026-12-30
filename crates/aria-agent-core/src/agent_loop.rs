@@ -398,8 +398,20 @@ impl Agent {
         input: &str,
         tools: &[Tool],
     ) -> Result<BoxStream<'static, Result<AgentEvent, CoreError>>, CoreError> {
+        self.run_event_stream_with_attachments(input, tools, Vec::new())
+            .await
+    }
+
+    /// [`Self::run_event_stream`] with files staged into the turn's workspace
+    /// before the runtime sees the prompt (A2A `file` parts, attachments).
+    pub async fn run_event_stream_with_attachments(
+        &self,
+        input: &str,
+        tools: &[Tool],
+        attachments: Vec<crate::seams::WorkspaceFile>,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, CoreError>>, CoreError> {
         self.agent_loop
-            .run(self.loop_context(tools.to_vec()), input)
+            .run(self.loop_context_with(tools.to_vec(), attachments), input)
             .await
     }
 
@@ -422,6 +434,14 @@ impl Agent {
     /// Seams are resolved once at assembly, so this only clones handles
     /// (ADR-0014); it is never called per tool call.
     pub(crate) fn loop_context(&self, tools: Vec<Tool>) -> LoopContext {
+        self.loop_context_with(tools, Vec::new())
+    }
+
+    pub(crate) fn loop_context_with(
+        &self,
+        tools: Vec<Tool>,
+        attachments: Vec<crate::seams::WorkspaceFile>,
+    ) -> LoopContext {
         LoopContext {
             config: self.config.clone(),
             model: self.model.clone(),
@@ -433,6 +453,7 @@ impl Agent {
             tools,
             title_pending: self.title_pending.clone(),
             title_provider: self.title_provider.clone(),
+            attachments,
         }
     }
 }
@@ -770,6 +791,10 @@ impl crate::seams::AgentLoop for NativeLoop {
         ctx: LoopContext,
         input: &str,
     ) -> Result<BoxStream<'static, Result<AgentEvent, CoreError>>, CoreError> {
+        if !ctx.attachments.is_empty() {
+            let root = crate::workspace_root(&ctx.config)?;
+            crate::seams::write_workspace_files(&root, &ctx.attachments)?;
+        }
         native_run(ctx, input).await
     }
 

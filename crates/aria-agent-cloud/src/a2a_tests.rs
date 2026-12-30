@@ -3441,3 +3441,148 @@ impl ModelClient for AskModel {
         }
     }
 }
+
+#[tokio::test]
+async fn message_send_stages_file_parts_into_the_workspace() {
+    use agent_core::seams::{AgentLoop, LoopContext, WorkspaceFile};
+    use base64::Engine as _;
+
+    struct RecordingHarness {
+        seen: Seen,
+    }
+
+    type Seen = Arc<std::sync::Mutex<Vec<(String, Vec<WorkspaceFile>)>>>;
+
+    #[async_trait]
+    impl AgentLoop for RecordingHarness {
+        async fn run(
+            &self,
+            ctx: LoopContext,
+            input: &str,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<agent_core::AgentEvent, CoreError>>,
+            CoreError,
+        > {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((input.to_string(), ctx.attachments));
+            let stream = async_stream::stream! {
+                yield Ok(agent_core::AgentEvent::Done { text: "saw test.md".into() });
+            };
+            Ok(Box::pin(stream))
+        }
+    }
+
+    let _env = env_admin().await;
+    struct HarnessFlag(&'static str);
+    impl Drop for HarnessFlag {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+    std::env::set_var("AGENT_HARNESS", "dsh");
+    let _flag = HarnessFlag("AGENT_HARNESS");
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    let mut h = harness_a2a(None);
+    h.state.harness = Some(Arc::new(move |_p, _cfg| {
+        Arc::new(RecordingHarness {
+            seen: recorder.clone(),
+        }) as Arc<dyn AgentLoop>
+    }));
+    h.app = build_router(h.state.clone());
+    let agent = create_agent(&h, "file-agent").await;
+    let path = format!("/v1/agents/{agent}/a2a");
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode("# 附件内容".as_bytes());
+    let message = json!({
+        "kind": "message",
+        "role": "user",
+        "messageId": "m-file",
+        "parts": [
+            {"kind": "text", "type": "text", "text": "查看附件 test.md 内容"},
+            {"kind": "file", "type": "file",
+             "file": {"name": "test.md", "mimeType": "text/markdown", "bytes": encoded}},
+        ],
+    });
+    let (status, body) = send(
+        &h.app,
+        "POST",
+        &path,
+        Some(ADMIN_KEY),
+        Some(call(1, "message/send", json!({"message": message}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["status"]["state"], "completed");
+    assert_eq!(
+        body["result"]["artifacts"][0]["parts"][0]["text"],
+        "saw test.md"
+    );
+
+    // A file-only message is accepted as well.
+    let message = json!({
+        "kind": "message",
+        "role": "user",
+        "messageId": "m-file-only",
+        "parts": [
+            {"kind": "file", "type": "file",
+             "file": {"name": "only.txt", "bytes": encoded}},
+        ],
+    });
+    let (status, body) = send(
+        &h.app,
+        "POST",
+        &path,
+        Some(ADMIN_KEY),
+        Some(call(1, "message/send", json!({"message": message}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["status"]["state"], "completed");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].0.starts_with("查看附件 test.md 内容"));
+    assert!(seen[0]
+        .0
+        .contains("[Attached files saved in the workspace: test.md]"));
+    assert_eq!(seen[0].1.len(), 1);
+    assert_eq!(seen[0].1[0].name, "test.md");
+    assert_eq!(seen[0].1[0].bytes, "# 附件内容".as_bytes());
+    assert_eq!(
+        seen[1].0,
+        "[Attached files saved in the workspace: only.txt]"
+    );
+    assert_eq!(seen[1].1[0].name, "only.txt");
+}
+
+#[tokio::test]
+async fn message_send_rejects_a_file_part_without_usable_bytes() {
+    let _env = env_admin().await;
+    let h = harness_a2a(None);
+    let agent = create_agent(&h, "bad-file").await;
+    let path = format!("/v1/agents/{agent}/a2a");
+    for file in [
+        json!({"name": "test.md", "uri": "file:///etc/passwd"}),
+        json!({"name": "test.md", "bytes": "not-base64!!"}),
+        json!({"name": "test.md"}),
+    ] {
+        let message = json!({
+            "role": "user",
+            "parts": [{"kind": "file", "type": "file", "file": file}],
+        });
+        let (status, body) = send(
+            &h.app,
+            "POST",
+            &path,
+            Some(ADMIN_KEY),
+            Some(call(1, "message/send", json!({"message": message}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], code::INVALID_PARAMS, "{body}");
+    }
+}

@@ -133,6 +133,12 @@ impl AgentLoop for DshAgentLoop {
                 return Err(e);
             }
         };
+        if !ctx.attachments.is_empty() {
+            if let Err(e) = runtime.stage_files(&ctx.attachments).await {
+                fail_turn(&recorder, &turn_id, &e).await;
+                return Err(e);
+            }
+        }
         let rx = match runtime.prompt(&session, input).await {
             Ok(rx) => rx,
             Err(e) => {
