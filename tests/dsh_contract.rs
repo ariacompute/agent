@@ -21,9 +21,25 @@ fn repo() -> PathBuf {
         .to_path_buf()
 }
 
+/// CRLF → LF. `windows-latest` checks the tree out with `core.autocrlf=true`,
+/// while `function_body` matches on `"\n}\n"`. Normalise once at the read
+/// boundary, as `tests/conventions.rs::read` does.
+fn normalize_newlines(text: &str) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    }
+}
+
+fn read_in(root: &Path, relative: &str) -> String {
+    let body = std::fs::read_to_string(root.join(relative))
+        .unwrap_or_else(|e| panic!("cannot read {relative}: {e}"));
+    normalize_newlines(&body)
+}
+
 fn read(relative: &str) -> String {
-    std::fs::read_to_string(repo().join(relative))
-        .unwrap_or_else(|e| panic!("cannot read {relative}: {e}"))
+    read_in(&repo(), relative)
 }
 
 fn function_body(source: &str, name: &str) -> String {
@@ -92,6 +108,33 @@ const FORBIDDEN_UPSTREAM_SURFACES: &[&str] = &[
     "fiber.inject",
     "setInject",
 ];
+
+/// `windows-latest` checks `event_map.rs` out with CRLF, so `function_body`'s
+/// `find("\n}\n")` panicked with `unterminated function \`map_event\`` there
+/// while Linux stayed green. `read()` normalises at the boundary; pin it with a
+/// real CRLF file so dropping `normalize_newlines` fails on every platform.
+#[test]
+fn dsh_contract_readers_survive_a_crlf_checkout() {
+    let root = std::env::temp_dir().join(format!("dsh-contract-crlf-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("temp dir is creatable");
+    let lf = read("crates/aria-agent-dsh/src/event_map.rs");
+    std::fs::write(root.join("event_map.rs"), lf.replace('\n', "\r\n"))
+        .expect("CRLF fixture is writable");
+
+    // Read before cleanup so a failing assertion leaves no directory behind.
+    let crlf = read_in(&root, "event_map.rs");
+    std::fs::remove_dir_all(&root).expect("temp dir is removable");
+
+    assert!(
+        !crlf.contains('\r'),
+        "read_in must hand the readers LF text"
+    );
+    assert_eq!(crlf, lf);
+    assert_eq!(
+        mapped_event_names(&function_body(&crlf, "map_event")),
+        mapped_event_names(&function_body(&lf, "map_event")),
+    );
+}
 
 #[test]
 fn aria_consumed_dsh_events_match_the_frozen_contract() {
