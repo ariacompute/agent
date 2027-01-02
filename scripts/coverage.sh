@@ -234,7 +234,11 @@ echo "$PASS2"
 snapshot_totals() {
     printf '%s\n' "$1" | grep -E '^(lines measured:|excluded by|closing-delimiter artifacts \(this run\):|lines included:|OK:)'
 }
-SNAPSHOT="$(printf '==> pass 1/2: workspace under coverage (default features)\n%s\n==> pass 2/2: workspace with the web feature explicitly on (feature-gated lines)\n%s\n' "$(snapshot_totals "$PASS1")" "$(snapshot_totals "$PASS2")")"
+# The source fingerprint pins the actual `.rs` files under `crates/`. The
+# line-count tolerance absorbs compiler / llvm-cov drift only; a real source
+# edit always changes this fingerprint and forces a snapshot refresh (v38 N38-5).
+SOURCE_FINGERPRINT="$(python3 scripts/cov_snapshot.py fingerprint)"
+SNAPSHOT="$(printf '==> pass 1/2: workspace under coverage (default features)\n%s\n==> pass 2/2: workspace with the web feature explicitly on (feature-gated lines)\n%s\n%s\n' "$(snapshot_totals "$PASS1")" "$(snapshot_totals "$PASS2")" "$SOURCE_FINGERPRINT")"
 case "$SNAPSHOT_MODE" in
     --snapshot) python3 scripts/cov_snapshot.py update docs/coverage.md <<< "$SNAPSHOT" ;;
     --check-snapshot) python3 scripts/cov_snapshot.py check docs/coverage.md <<< "$SNAPSHOT" ;;

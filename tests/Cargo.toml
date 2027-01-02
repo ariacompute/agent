@@ -33,6 +33,11 @@ path = "e2e_dsh_pool.rs"
 name = "conventions"
 path = "conventions.rs"
 
+# Frozen semantic contract for the external dsh runtime (v38 N38-2).
+[[test]]
+name = "dsh_contract"
+path = "dsh_contract.rs"
+
 [dev-dependencies]
 aria-agent-memo.workspace = true
 aria-agent-sandbox.workspace = true
@@ -41,6 +46,8 @@ aria-agent-orchestrator.workspace = true
 aria-agent-browser.workspace = true
 aria-agent-cloud = { path = "../crates/aria-agent-cloud" }
 aria-agent-dsh = { path = "../crates/aria-agent-dsh" }
+aria-agent-a2a.workspace = true
+base64 = "0.22"
 tempfile = "3"
 uuid.workspace = true
 tokio.workspace = true

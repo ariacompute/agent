@@ -638,6 +638,12 @@ config, unknown}`，`api`/`auth` 带 HTTP `status`。401/403 → `auth`，其他
   references; `the_browser_images_are_published_agent_names` does the same for
   the six catalog defaults (including each `ENGINE=` arg);
   `tests/test_offline_bundle.py` pins `DEFAULT_IMAGES`.
+  The `dsh-channel` job (`scripts/check_dsh_channel.py`) gates every publish
+  job: the pinned dsh npm version in `Dockerfile` and `offline_bundle.py` must
+  match `npm dist-tags.latest`, or be an exact entry in
+  `.github/dsh-prerelease-allowlist.json` with a reason and a release-note
+  disclosure warning (v38 N38-1). `tests/dsh_contract.rs` freezes the aria
+  event/profile/Node contract against upstream dsh upgrades (v38 N38-2).
   `images` needs `build` and no step is `continue-on-error`, so a broken image
   fails the release. Secrets:
   `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`, `QUAY_USERNAME` / `QUAY_TOKEN`,

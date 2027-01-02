@@ -37,8 +37,9 @@ name: Release
 #    so runners use deb.debian.org and public npm instead of the Aliyun defaults
 #    in the Dockerfiles. Image failures are fatal (`continue-on-error` is not used) and
 #    every publishing job (`build`, `images`, `publish-packages`) waits on
-#    `coverage-snapshot`, so a failing test run or a stale coverage snapshot
-#    never publishes binaries, images or language packages.
+#    `coverage-snapshot` and `dsh-channel`, so a failing test run, a stale
+#    coverage snapshot, or an unapproved dsh npm prerelease channel never
+#    publishes binaries, images or language packages.
 #
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
 #   - ARIACOMPUTE_TOKEN:  GitHub PAT with `packages:write` (GHCR) and write
@@ -61,7 +62,7 @@ env:
 jobs:
   build:
     name: Build & Test (${{ matrix.name }})
-    needs: coverage-snapshot
+    needs: [coverage-snapshot, dsh-channel]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -272,12 +273,29 @@ jobs:
       - name: Check coverage snapshot
         run: ./scripts/coverage.sh --check-snapshot
 
+  # A release normally ships the npm `latest` dsh runtime; a prerelease channel
+  # (currently `alpha`) is allowed only via the explicit allowlist, with a
+  # warning that the release notes must disclose the prerelease runtime
+  # (v38 N38-1). All publishing jobs wait on this gate.
+  dsh-channel:
+    name: dsh npm release channel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Check pinned dsh runtime against npm dist-tags
+        run: |
+          DIST_TAGS="$(npm view @deepseek-ai/dsh dist-tags --json)"
+          python3 scripts/check_dsh_channel.py --dist-tags "$DIST_TAGS"
+
   # One row per image and architecture. Native runners instead of QEMU: the two
   # Rust images compile the workspace inside Docker, which is far too slow under
   # emulation, and the dsh images download the Node tarball for each target arch.
   images:
     name: Image ${{ matrix.image.repository }} (${{ matrix.arch }})
-    needs: [build, coverage-snapshot]
+    needs: [build, coverage-snapshot, dsh-channel]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -549,7 +567,7 @@ jobs:
   # Language package publishes are fail-pass: must not block CLI/assets.
   publish-packages:
     name: Publish language packages (fail-pass)
-    needs: [build, coverage-snapshot]
+    needs: [build, coverage-snapshot, dsh-channel]
     runs-on: ubuntu-latest
     continue-on-error: true
     permissions:

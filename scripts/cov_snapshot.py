@@ -7,26 +7,48 @@ committed block no longer matches the current tree, so refreshing the numbers
 never depends on remembering to edit a document (v25 N25-5, v27 N27-2).
 
 Usage:
+    python3 scripts/cov_snapshot.py fingerprint
     python3 scripts/cov_snapshot.py update docs/coverage.md < summary.txt
     python3 scripts/cov_snapshot.py check  docs/coverage.md < summary.txt
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
 START = "<!-- coverage-snapshot:start -->"
 END = "<!-- coverage-snapshot:end -->"
 INCLUDED = re.compile(r"lines included: (\d+)/(\d+) \(([\d.]+)%\)")
+FINGERPRINT_PREFIX = "source fingerprint: "
 # Relative tolerance for compiler / cargo-llvm-cov drift in the included-line
-# total (v35 N35-4). The exact `lines measured` and `closing-delimiter
-# artifacts` counts move with the codegen of the toolchain even when coverage
-# itself is still 100%, so they are not part of the contract; a stale snapshot
-# after real code changes is still caught by the total-line tolerance.
+# total (v35 N35-4). It absorbs *toolchain* drift only: the source fingerprint
+# below fails closed whenever a `.rs` file under `crates/` actually changed,
+# even by one line or a rustfmt wrap (v38 N38-5). Without the fingerprint the
+# tolerance also swallowed real code changes whose snapshot was not refreshed.
 TOTAL_TOLERANCE_RATIO = 0.02
 TOTAL_TOLERANCE_MIN = 100
+
+
+def source_fingerprint(root: Path = ROOT) -> str:
+    """Hash every Rust source path + content under `crates/`.
+
+    A content hash (not just a line count) catches rustfmt rewrites that keep
+    the total line count identical, and a path+digest list makes the fingerprint
+    independent of filesystem traversal order.
+    """
+    digest = hashlib.sha256()
+    files = sorted(path for path in (root / "crates").rglob("*.rs") if path.is_file())
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        digest.update(rel.encode("utf8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()[:16]
 
 
 def extract_block(doc: str) -> str:
@@ -75,12 +97,19 @@ def contract(summary: str) -> tuple[list[str], list[int]]:
             totals.append(int(match.group(1)))
         elif line.startswith("OK: "):
             canonical.append(line)
+        elif line.startswith(FINGERPRINT_PREFIX):
+            canonical.append(line)
     if len([line for line in canonical if line.startswith("==> pass ")]) != 2 or len(totals) != 2:
         raise ValueError("coverage snapshot must contain two complete passes")
+    if len([line for line in canonical if line.startswith(FINGERPRINT_PREFIX)]) != 1:
+        raise ValueError("coverage snapshot must contain exactly one source fingerprint")
     return canonical, totals
 
 
 def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == "fingerprint":
+        print(f"{FINGERPRINT_PREFIX}{source_fingerprint()}")
+        return 0
     if len(sys.argv) != 3 or sys.argv[1] not in ("update", "check"):
         print(__doc__.strip(), file=sys.stderr)
         return 2
@@ -105,8 +134,15 @@ def main() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if current_contract != summary_contract:
+        committed_fp = [line for line in current_contract if line.startswith(FINGERPRINT_PREFIX)]
+        measured_fp = [line for line in summary_contract if line.startswith(FINGERPRINT_PREFIX)]
+        reason = (
+            "source fingerprint changed (the Rust sources were edited)"
+            if committed_fp != measured_fp
+            else "coverage contract changed"
+        )
         print(
-            f"error: {path} has a stale coverage snapshot.\n"
+            f"error: {path} has a stale coverage snapshot ({reason}).\n"
             "       Run `just cov-snapshot` (./scripts/coverage.sh --snapshot) to refresh it.",
             file=sys.stderr,
         )

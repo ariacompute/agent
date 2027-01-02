@@ -217,14 +217,15 @@ pub async fn start(state: &AppState, req: StartRequest) -> Result<Started, Start
 }
 
 /// Upper bound on one decoded attachment (1 MiB, matching the hub's body cap).
-const MAX_ATTACHMENT_BYTES: usize = 1 << 20;
+pub const MAX_ATTACHMENT_BYTES: usize = 1 << 20;
 
 /// Decode the inline `file` parts of an inbound message into workspace files.
 ///
 /// Only inline base64 `bytes` are accepted: the control plane does not fetch a
 /// caller-supplied URI. Names are sanitized to one workspace path segment and
-/// de-duplicated so two attachments never overwrite each other.
-fn inbound_files(message: &Message) -> Result<Vec<WorkspaceFile>, String> {
+/// de-duplicated so two attachments never overwrite each other. Public so
+/// external callers can drive the A2A attachment chain end-to-end (v37 N37-4).
+pub fn inbound_files(message: &Message) -> Result<Vec<WorkspaceFile>, String> {
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     for part in &message.parts {

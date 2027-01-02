@@ -18,7 +18,12 @@ cov_snapshot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cov_snapshot)
 
 
-def two_pass_summary(included: int = 1000, measured: int = 1000, artifacts: int = 0) -> str:
+def two_pass_summary(
+    included: int = 1000,
+    measured: int = 1000,
+    artifacts: int = 0,
+    fingerprint: str | None = None,
+) -> str:
     """Mirror the two-pass `scripts/coverage.sh` summary fed to cov_snapshot.py."""
     pass_lines = []
     for index, label in enumerate(
@@ -45,6 +50,8 @@ def two_pass_summary(included: int = 1000, measured: int = 1000, artifacts: int 
                 "OK: every included line is covered (or explicitly excluded).",
             ]
         )
+    fp = fingerprint if fingerprint is not None else cov_snapshot.source_fingerprint()
+    pass_lines.append(f"source fingerprint: {fp}")
     return "\n".join(pass_lines)
 
 
@@ -90,6 +97,24 @@ class CoverageSnapshotTest(unittest.TestCase):
             stale = self.run_script("check", path, two_pass_summary(included=1300, measured=1300))
             self.assertEqual(stale.returncode, 1)
             self.assertIn("stale coverage snapshot", stale.stderr)
+
+    def test_check_fails_when_source_fingerprint_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "coverage.md"
+            path.write_text("# Gate\n\n" + cov_snapshot.render_block(two_pass_summary()) + "\n", encoding="utf8")
+            # Same totals, but a `.rs` file changed: the tolerance must NOT
+            # absorb a real source edit (v38 N38-5).
+            changed = two_pass_summary(fingerprint="deadbeefdeadbeef")
+            stale = self.run_script("check", path, changed)
+            self.assertEqual(stale.returncode, 1)
+            self.assertIn("source fingerprint changed", stale.stderr)
+            missing = self.run_script("check", path, two_pass_summary().replace("source fingerprint: ", ""))
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("exactly one source fingerprint", missing.stderr)
+
+    def test_committed_snapshot_tracks_current_rust_sources(self):
+        block = cov_snapshot.extract_block(DOC.read_text(encoding="utf8"))
+        self.assertIn(f"source fingerprint: {cov_snapshot.source_fingerprint()}", block)
 
     def test_check_fails_closed_on_incomplete_or_red_summary(self):
         with tempfile.TemporaryDirectory() as tmp:

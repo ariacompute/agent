@@ -1885,6 +1885,15 @@ fn the_coverage_gate_pins_its_toolchain_pair() {
         read("scripts/cov_snapshot.py").contains("TOTAL_TOLERANCE_RATIO"),
         "cov_snapshot.py must tolerate small toolchain-driven line-count drift"
     );
+    // v38 N38-5: the line-count tolerance must not swallow real source edits.
+    assert!(
+        read("scripts/cov_snapshot.py").contains("def source_fingerprint("),
+        "cov_snapshot.py must pin a source fingerprint"
+    );
+    assert!(
+        read("scripts/coverage.sh").contains("scripts/cov_snapshot.py fingerprint"),
+        "coverage.sh must include the source fingerprint in the generated snapshot"
+    );
 }
 
 /// v36 N36-3: registry 1.25.0 was published from main's HEAD (`7d49d8e`) before
@@ -2034,4 +2043,133 @@ fn both_readmes_create_the_dsh_node_directory_before_extracting() {
             "{file}: mkdir -p .dsh-node must immediately precede the Node tarball download"
         );
     }
+}
+
+/// Every pinned `@deepseek-ai/dsh@<version>` spec in the shipped tree is
+/// derived from the Dockerfile's `ARG DSH_NPM_SPEC` — no historical "previous
+/// version" literal is written into this guard, so it cannot silently go stale
+/// as upstream releases new versions (v38 N38-4 / §8.4).
+#[test]
+fn every_dsh_pin_is_derived_from_the_dockerfile_without_stale_literals() {
+    const PREFIX: &str = "ARG DSH_NPM_SPEC=@deepseek-ai/dsh@";
+    let dockerfile = read("Dockerfile");
+    let pins: Vec<&str> = dockerfile
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(PREFIX))
+        .collect();
+    assert_eq!(
+        pins.len(),
+        2,
+        "both Dockerfile dsh stages must pin DSH_NPM_SPEC"
+    );
+    assert_eq!(
+        pins[0], pins[1],
+        "both Dockerfile dsh stages must pin the same version"
+    );
+    let current = pins[0];
+    assert!(
+        current.starts_with(|c: char| c.is_ascii_digit()),
+        "Dockerfile must pin a concrete dsh version, got `{current}`"
+    );
+    assert!(
+        dockerfile.contains(&format!("default @deepseek-ai/dsh@{current}")),
+        "the Dockerfile ARG quick-ref must track the current dsh pin"
+    );
+    assert!(
+        read("scripts/offline_bundle.py").contains(&format!(
+            "DEFAULT_DSH_SPEC = \"@deepseek-ai/dsh@{current}\""
+        )),
+        "the air-gap offline bundle must pin the same dsh version as the Dockerfile"
+    );
+
+    // Scan every shipped file that can pin a dsh version. The placeholder
+    // `X.Y` in Dockerfile comments documents how to override the ARG and is
+    // not a pin. `task.md` is the historical assessment log and is excluded.
+    let mut files = vec![
+        repo().join("Dockerfile"),
+        repo().join("Dockerfile.sandbox-base"),
+        repo().join(".env.example"),
+        repo().join("scripts/offline_bundle.py"),
+        repo().join(".github/dsh-prerelease-allowlist.json"),
+    ];
+    files.extend(rust_sources(&repo().join("crates")));
+    files.extend(
+        markdown_docs(&repo())
+            .into_iter()
+            .filter(|path| path.file_name().and_then(|n| n.to_str()) != Some("task.md")),
+    );
+    for path in files {
+        let body = read_in(
+            &repo(),
+            path.strip_prefix(repo()).unwrap().to_str().unwrap(),
+        );
+        let mut cursor = body.as_str();
+        while let Some(pos) = cursor.find("@deepseek-ai/dsh@") {
+            let tail = &cursor[pos + "@deepseek-ai/dsh@".len()..];
+            let version: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '+')
+                .collect();
+            assert!(
+                version == current || version == "X.Y",
+                "{} pins a stale dsh spec `@deepseek-ai/dsh@{version}` (current: {current})",
+                path.display()
+            );
+            cursor = tail;
+        }
+    }
+    for doc in [
+        "README.md",
+        "README_cn.md",
+        "docs/sandbox-dsh-feasibility.md",
+        "docs/adr/0019-dsh-runtime.md",
+        "docs/adr/0030-dsh-plugin-deployment.md",
+    ] {
+        assert!(
+            read(doc).contains(current),
+            "{doc} must cite the current dsh version `{current}` derived from Dockerfile"
+        );
+    }
+}
+
+/// v37 N37-4: keep the A2A attachment decoder publicly callable from external
+/// crates so third-party integration tests can drive the chain end-to-end.
+#[test]
+fn a2a_inbound_files_is_public() {
+    let body = read("crates/aria-agent-cloud/src/a2a/executor.rs");
+    assert!(
+        body.contains("pub fn inbound_files("),
+        "inbound_files must stay public for external A2A attachment callers"
+    );
+    assert!(
+        body.contains("pub const MAX_ATTACHMENT_BYTES"),
+        "the attachment size limit must be public so callers can test the boundary"
+    );
+}
+
+/// v38 N38-1: the release workflow must gate the pinned dsh runtime against
+/// npm dist-tags, allowing a prerelease channel only via an explicit allowlist.
+#[test]
+fn the_release_gate_checks_the_dsh_npm_channel() {
+    let release = read(".github/workflows/release.yml");
+    let dsh_channel = workflow_job(&release, "dsh-channel");
+    assert!(
+        dsh_channel.contains("python3 scripts/check_dsh_channel.py"),
+        "dsh-channel must run the dsh release-channel check"
+    );
+    assert!(
+        dsh_channel.contains("npm view @deepseek-ai/dsh dist-tags --json"),
+        "dsh-channel must read npm dist-tags rather than hardcoding a version"
+    );
+    for job in ["build", "images", "publish-packages"] {
+        assert!(
+            workflow_job(&release, job).contains("dsh-channel"),
+            "`{job}` must wait for the dsh channel gate"
+        );
+    }
+    let allowlist = read(".github/dsh-prerelease-allowlist.json");
+    assert!(
+        allowlist.contains("allowed_prereleases"),
+        "the prerelease allowlist must exist and document approved versions"
+    );
 }

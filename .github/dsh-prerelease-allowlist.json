@@ -1,0 +1,23 @@
+{
+  "policy": "A release normally pins the dsh runtime to npm dist-tags.latest. A prerelease dist-tag is allowed only when the exact version is listed here with a reason, and the release notes state that the published images and offline bundle carry a prerelease dsh runtime (v38 N38-1).",
+  "allowed_prereleases": [
+    {
+      "version": "0.4.1-alpha.2",
+      "tags": ["alpha"],
+      "reason": "npm latest is still 0.4.0-rc.2; upstream alpha.2 was published 2027-01-01T10:23:36Z, aria's consumed event/profile surface was verified unchanged against the real alpha.2 runtime (gated e2e 3/3, sdk profile dump, seed initialization), and task.md M62 records the rationale."
+    }
+  ],
+  "sdk_profile_contract": {
+    "generated_files": [
+      "profiles/sdk/cordis.patch.yml",
+      "profiles/sdk/cordis.yml",
+      "profiles/sdk/package.json"
+    ],
+    "patch_contents": "[]",
+    "registry_flags": {
+      "agent-preset-registry": false,
+      "tool-registry-ptc": false,
+      "tool-registry-native": true
+    }
+  }
+}

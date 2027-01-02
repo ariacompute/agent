@@ -43,21 +43,27 @@ numbers and not the toolchain cannot be reproduced (v19 N3).
 statement of their own: closing-delimiter artifacts and `// LCOV_EXCL_LINE`
 opt-outs (see below). The marked block below is a **generated snapshot** of the
 two-pass `scripts/coverage.sh` output, written by `just cov-snapshot` and
-verified by `./scripts/coverage.sh --check-snapshot` in CI. Do not edit its
-numbers by hand: a stale block fails the coverage job (v25 N25-5, v27 N27-2).
+verified by `./scripts/coverage.sh --check-snapshot` in CI. It also contains a
+**source fingerprint** — a SHA-256 over every `.rs` path and content under
+`crates/`. The included-line tolerance absorbs compiler / `cargo-llvm-cov`
+drift only; any edit to a Rust source file changes the fingerprint and requires
+a snapshot refresh, so "coverage snapshot is up to date." cannot hide a stale
+snapshot after a code change (v38 N38-5). Do not edit its numbers by hand: a
+stale block fails the coverage job (v25 N25-5, v27 N27-2).
 
 <!-- coverage-snapshot:start -->
 ```text
 ==> pass 1/2: workspace under coverage (default features)
-lines measured: 46984/47033 (99.90%)
+lines measured: 46986/47035 (99.90%)
 closing-delimiter artifacts (this run): 49 (no statement; not counted)
-lines included: 46984/46984 (100.00%)
+lines included: 46986/46986 (100.00%)
 OK: every included line is covered (or explicitly excluded).
 ==> pass 2/2: workspace with the web feature explicitly on (feature-gated lines)
-lines measured: 46984/47033 (99.90%)
+lines measured: 46986/47035 (99.90%)
 closing-delimiter artifacts (this run): 49 (no statement; not counted)
-lines included: 46984/46984 (100.00%)
+lines included: 46986/46986 (100.00%)
 OK: every included line is covered (or explicitly excluded).
+source fingerprint: c84140a74d985656
 ```
 <!-- coverage-snapshot:end -->
 
