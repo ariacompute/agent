@@ -60,7 +60,7 @@ ARG NODE_MIRROR=https://nodejs.org/dist
 # TARGETARCH, so an arm64 build would download the x64 Node tarball.
 # `${TARGETARCH:-amd64}` in the RUN below keeps the legacy builder on amd64.
 ARG TARGETARCH
-ARG DSH_NPM_SPEC=@deepseek-ai/dsh@0.4.0-rc.2
+ARG DSH_NPM_SPEC=@deepseek-ai/dsh@0.4.1-alpha.2
 ARG NPM_REGISTRY=https://registry.npmjs.org
 # `dsh` is the npm CLI `@deepseek-ai/dsh`; it needs Node >= 24.22.3. Pin with
 # `--build-arg DSH_NPM_SPEC=@deepseek-ai/dsh@X.Y`.
@@ -188,7 +188,7 @@ CMD ["sh", "-c", "while true; do sleep 3600; done"]
 #   * NODE_MIRROR / NODE_VERSION  Node tarball mirror and version (default
 #                 https://nodejs.org/dist and 24.22.3) for `@deepseek-ai/dsh`.
 #   * NPM_REGISTRY  npm registry for the dsh CLI (default https://registry.npmjs.org).
-#   * DSH_NPM_SPEC  Package spec to install (default @deepseek-ai/dsh@0.4.0-rc.2).
+#   * DSH_NPM_SPEC  Package spec to install (default @deepseek-ai/dsh@0.4.1-alpha.2).
 #   * DSH_OFFLINE=1  Install dsh from `vendor/dsh-npm-cache` with `--offline`
 #                 and skip the Node download, requiring Node baked into the base
 #                 image at `/opt/dsh/bin/node`. Combine with
@@ -356,7 +356,7 @@ ARG NODE_MIRROR=https://nodejs.org/dist
 # TARGETARCH, so an arm64 build would download the x64 Node tarball.
 # `${TARGETARCH:-amd64}` in the RUN below keeps the legacy builder on amd64.
 ARG TARGETARCH
-ARG DSH_NPM_SPEC=@deepseek-ai/dsh@0.4.0-rc.2
+ARG DSH_NPM_SPEC=@deepseek-ai/dsh@0.4.1-alpha.2
 ARG NPM_REGISTRY=https://registry.npmjs.org
 COPY vendor/dsh-npm-cache /opt/npm-cache
 RUN mkdir -p /opt/dsh \

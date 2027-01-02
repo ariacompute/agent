@@ -2110,6 +2110,35 @@ DSH_BIN=$PWD/.venv-dsh/bin/dsh cargo test -p aria-agent-dsh --test e2e_mock`
 warnings`、`cargo test --workspace` **1740**、`./scripts/coverage.sh --snapshot`
 两遍均 `lines included: 46879/46879 (100.00%)`（measured `46879/46928`）。
 
+## M62 — dsh 升级到 0.4.1-alpha.2
+
+npm 上 `@deepseek-ai/dsh` 的 `latest` 仍是 `0.4.0-rc.2`（仓库已固定），
+`alpha` 标签已推进到 `2027-01-01` 发布的 `0.4.1-alpha.2`，为当前最新已发布
+版本。upgrade-guide 中 v0.4.1-alpha.1 / alpha.2 的变更集中在 dsh 内部插件与
+Cordis API，aria 使用的 `sdk` profile、JSON-RPC 握手、profile patch 与事件形状
+不变；`engines.node` 仍为 `^24.22.3 || >=26.13.1`，因此 `NODE_VERSION=24.22.3`
+保持不变。
+
+改动：
+
+- 固定版本：`Dockerfile` 两个 dsh 阶段的 `DSH_NPM_SPEC`（含说明注释）、
+  `scripts/offline_bundle.py` 的 `DEFAULT_DSH_SPEC`、`.env.example` 的 provider
+  注释与 `crates/aria-agent-dsh/src/runtime.rs` 的 provider 注释。
+- 测试期望：`aria-agent-dsh` 的 `e2e_mock` / `sandbox_live` 默认期望版本、
+  `aria-agent-cloud` 的版本解析回归样例与 `tests/e2e_http.rs` 的假
+  `dsh --version` 输出。
+- 文档：`README.md` / `README_cn.md`（构建参数表、本地安装命令）、ADR-0019、
+  ADR-0030、`docs/sandbox-dsh-feasibility.md`、本条目。
+
+Verified：本地 `.venv-dsh` 重装为 `@deepseek-ai/dsh@0.4.1-alpha.2` 后
+`dsh --version` 输出 `0.4.1-alpha.2`，`ARIA_DSH_E2E_MOCK=1
+DSH_BIN=$PWD/.venv-dsh/bin/dsh cargo test -p aria-agent-dsh --test e2e_mock`
+**3 passed**（真实 alpha.2 握手 / profile patch / thinking filter / 两轮回合）；
+`python3 -m unittest tests/test_offline_bundle.py` **26 passed**；
+`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D
+warnings`、`cargo test --workspace` **1748**、`./scripts/coverage.sh
+--check-snapshot` 通过（两遍均 100.00% included lines）。
+
 ## Open follow-ups
 * Surface `AgentEvent` through the native SDKs (Swift / Kotlin) so in-process
   runs render the same timeline as the cloud stream.

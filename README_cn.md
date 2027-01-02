@@ -390,7 +390,7 @@ docker compose up
 | `APT_MIRROR` | `mirrors.aliyun.com` | apt 镜像源 *主机名*（如 `mirrors.tuna.tsinghua.edu.cn`、`mirrors.ustc.edu.cn`）。 |
 | `NPM_REGISTRY` | `https://registry.npmjs.org` | 两个 dsh 阶段安装 `@deepseek-ai/dsh` 使用的 npm 源。 |
 | `NODE_MIRROR` / `NODE_VERSION` | `https://nodejs.org/dist` / `24.22.3` | `dsh` 所需的 Node tarball 源与版本（>= 24.22.3）。 |
-| `DSH_NPM_SPEC` | `@deepseek-ai/dsh@0.4.0-rc.2` | `dsh` CLI 的 npm 包规格。 |
+| `DSH_NPM_SPEC` | `@deepseek-ai/dsh@0.4.1-alpha.2` | `dsh` CLI 的 npm 包规格。 |
 
 > 发布工作流显式传 `NPM_REGISTRY=https://registry.npmjs.org`，让 GitHub Runner
 > 直连公共 npm。`BUILD_PROXY` 只配置 apt/cargo/git，不影响 npm。
@@ -634,7 +634,7 @@ echo "DOCKER_GID set to $DOCKER_GID"
 | `just sandbox-image` | 构建 harness 镜像（`docker build --target sandbox -t ariacompute/agent-dsh-sandbox:latest .`）。沙箱启动前必须有；不会自动拉取。 |
 | `just dsh-sandbox-e2e` | 在真实容器里完成 `initialize` 握手（`ARIA_DSH_SANDBOX_E2E=1 cargo test -p aria-agent-dsh --test sandbox_live -- --nocapture`）；需上面的镜像与 `GATEWAY_BASE_URL`（`initialize` 不调用模型，故 `GATEWAY_API_KEY` 可选），缺前两项之一会响亮地跳过。 |
 
-**本地安装 `dsh`。** 镜像通过 npm CLI `@deepseek-ai/dsh`（0.4.0-rc.2，需 Node >= 24.22.3）
+**本地安装 `dsh`。** 镜像通过 npm CLI `@deepseek-ai/dsh`（0.4.1-alpha.2，需 Node >= 24.22.3）
 把 `dsh` 装到 `/opt/dsh/bin/dsh`。本地同样安装：
 
 ```bash
@@ -645,7 +645,7 @@ curl -fsSL https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz \
   | tar -xJ -C .dsh-node --strip-components=1
 PATH="$PWD/.dsh-node/bin:$PATH" .dsh-node/bin/npm install --prefix "$PWD/.venv-dsh" -g \
   --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs \
-  @deepseek-ai/dsh@0.4.0-rc.2
+  @deepseek-ai/dsh@0.4.1-alpha.2
 # 把 npm 生成的 `#!/usr/bin/env node` 软链替换为指向 .dsh-node/node 的包装脚本
 rm -f .venv-dsh/bin/dsh
 printf '#!/bin/sh\nSCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nAGENT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)\nexec "$AGENT_ROOT/.dsh-node/bin/node" "$SCRIPT_DIR/../lib/node_modules/@deepseek-ai/dsh/lib/bin.js" "$@"\n' \

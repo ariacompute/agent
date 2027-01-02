@@ -30,7 +30,7 @@ use std::time::Duration;
 use agent_sandbox::{ExecSpec, Sandbox, SandboxHardening, SandboxResourceLimits};
 use aria_agent_dsh::{no_bridge, DshConfig, DshRuntime, DshSandbox, HarnessRuntime, SandboxMount};
 
-const DEFAULT_EXPECTED_VERSION: &str = "0.4.0-rc.2";
+const DEFAULT_EXPECTED_VERSION: &str = "0.4.1-alpha.2";
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())

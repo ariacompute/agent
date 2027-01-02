@@ -38,7 +38,7 @@ NPM_CACHE_TAR = "npm-cache.tar"
 PLUGINS_DIR = "plugins"
 SEED_PROFILE = "profiles/sdk"
 SEED_SPECS_FILE = "plugin-specs.txt"
-DEFAULT_DSH_SPEC = "@deepseek-ai/dsh@0.4.0-rc.2"
+DEFAULT_DSH_SPEC = "@deepseek-ai/dsh@0.4.1-alpha.2"
 DEFAULT_NODE_VERSION = "24.22.3"
 ALLOW_SCRIPTS = "@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs"
 

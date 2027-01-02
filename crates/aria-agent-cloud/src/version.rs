@@ -100,7 +100,10 @@ mod tests {
     fn parse_version_accepts_plain_and_labelled_output() {
         assert_eq!(parse_version("0.2.2-rc.2\n"), Some("0.2.2-rc.2".into()));
         assert_eq!(parse_version("dsh v0.3.0rc2"), Some("0.3.0rc2".into()));
-        assert_eq!(parse_version("dsh 0.4.0-rc.2"), Some("0.4.0-rc.2".into()));
+        assert_eq!(
+            parse_version("dsh 0.4.1-alpha.2"),
+            Some("0.4.1-alpha.2".into())
+        );
         assert_eq!(
             parse_version("DeepSeek Harness 1.2.3\n"),
             Some("1.2.3".into())
@@ -187,10 +190,10 @@ mod tests {
         let _exec = EXEC_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home-npm-cli");
-        let bin = script(tmp.path(), "dsh-npm", r#"printf '0.4.0-rc.2\n'"#);
+        let bin = script(tmp.path(), "dsh-npm", r#"printf '0.4.1-alpha.2\n'"#);
         assert_eq!(
             dsh_version_at(bin.to_str().unwrap(), None, &home, Duration::from_secs(5)).await,
-            Some("0.4.0-rc.2".into()),
+            Some("0.4.1-alpha.2".into()),
             "the npm CLI prints a bare version without a `dsh ` prefix"
         );
         assert!(!home.exists(), "the temporary DSH_HOME must be cleaned up");
